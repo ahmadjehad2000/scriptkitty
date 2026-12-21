@@ -143,6 +143,9 @@ which packages need their tarball.
 | 2 | Usage or configuration error. | Read the message. In a repository with no commits yet there is no `HEAD`; commit the first time with `SKIP=scriptkitty git commit` (pre-commit) or `git commit --no-verify`. |
 | 3 | Incomplete analysis, usually a cold cache. | Warm the cache as shown above, then commit again. |
 
+pre-commit installs no `scriptkitty` command for `approve`. Use a pinned, verified release binary, as described in
+[pre-commit users: approving a package](runtimes.md#pre-commit-users-approving-a-package).
+
 The hook is a local convenience. It is not a security boundary, because anyone can skip it with `--no-verify`.
 Enforce the result in CI with the [GitHub Action](github-action.md) or the [GitLab template](gitlab.md).
 

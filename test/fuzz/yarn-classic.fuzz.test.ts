@@ -1,0 +1,62 @@
+import * as fc from 'fast-check';
+import { describe, expect, it } from 'vitest';
+import { LockfileError } from '../../src/lockfiles/types.js';
+import { parseYarnV1, yarnClassicAdapter } from '../../src/lockfiles/yarn-classic.js';
+
+const H = '# yarn lockfile v1\n\n';
+const attempt = (c: string): void => {
+  try {
+    yarnClassicAdapter.parse(c, 'yarn.lock');
+    parseYarnV1(c);
+  } catch (e) {
+    expect(e).toBeInstanceOf(LockfileError);
+    for (const l of (e as Error).message.split('\n')) expect(l.startsWith('::') || l.startsWith('##[')).toBe(false);
+  }
+};
+
+const piece = fc.constantFrom(
+  '"', '\\', ',', ':', ' ', '  ', '    ', '\t', '\r', '\n', '@', '#', 'version', 'resolved', 'integrity', 'dependencies',
+  '@kitty-fixture/x', '@^1', 'npm:', '__proto__', 'constructor', 'https://r.example/@kitty-fixture/x/-/x-1.0.0.tgz', 'file:', 'link:', 'git+ssh://', '1.0.0',
+);
+
+describe('yarn classic fuzz', () => {
+  it('arbitrary text after the header throws only LockfileError', () => {
+    fc.assert(fc.property(fc.string({ maxLength: 300 }), (s) => attempt(H + s)), { numRuns: 500 });
+  });
+
+  it('arbitrary text with or without a header throws only LockfileError', () => {
+    fc.assert(fc.property(fc.string({ unit: 'binary', maxLength: 200 }), (s) => attempt(s)), { numRuns: 300 });
+  });
+
+  it('token soup in lockfile shape throws only LockfileError', () => {
+    fc.assert(fc.property(fc.array(piece, { maxLength: 60 }), (ps) => attempt(H + ps.join(''))), { numRuns: 800 });
+  });
+
+  it('mutated valid entries throw only LockfileError', () => {
+    const valid = `${H}"@kitty-fixture/x@^1", "@kitty-fixture/x@~1.2":\n  version "1.0.0"\n  resolved "https://r.example/@kitty-fixture/x/-/x-1.0.0.tgz#0123456789abcdef0123456789abcdef01234567"\n  integrity sha512-AAAA\n  dependencies:\n    "@kitty-fixture/y" "^1"\n`;
+    fc.assert(
+      fc.property(fc.nat(valid.length), fc.nat(5), fc.string({ maxLength: 4 }), (at, del, ins) => attempt(valid.slice(0, at) + ins + valid.slice(at + del))),
+      { numRuns: 800 },
+    );
+  });
+
+  it('hostile input is linear: many lines, long lines, many specifiers', () => {
+    const cases: string[] = [
+      H + '  a\n'.repeat(100_000),
+      H + 'x\n'.repeat(100_000),
+      H + '"a@^1":\n' + '  k "v"\n'.repeat(1) + '    d "1"\n'.repeat(100_000),
+      H + '"' + 'a'.repeat(2_000_000),
+      H + '"' + '\\'.repeat(2_000_000),
+      H + '"@kitty-fixture/x@^1":\n  version "' + '1'.repeat(2_000_000) + '"\n  resolved "https://r.example/' + '/'.repeat(1_000_000) + '"\n',
+      H + Array.from({ length: 50_000 }, (_, i) => `"@kitty-fixture/n${i}@^1":\n  version "1.0.0"\n  resolved "file:../x"\n`).join('\n'),
+      H + Array.from({ length: 100_000 }, (_, i) => `"@kitty-fixture/x@${i}"`).join(', ') + ':\n  version "1.0.0"\n  resolved "file:../x"\n',
+      H + ' '.repeat(2_000_000) + 'a\n',
+      H + ':'.repeat(2_000_000) + '\n',
+    ];
+    for (const c of cases) {
+      const t = performance.now();
+      attempt(c);
+      expect(performance.now() - t).toBeLessThan(5000);
+    }
+  });
+});

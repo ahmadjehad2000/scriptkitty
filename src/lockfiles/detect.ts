@@ -2,6 +2,7 @@ import type { ReadFile } from '../util/fsread.js';
 import { LockfileError, NoLockfileError, type LockfileAdapter } from './types.js';
 import { npmAdapter } from './npm.js';
 import { pnpmAdapter } from './pnpm.js';
+import { yarnClassicAdapter } from './yarn-classic.js';
 
 /** Only a binary lockfile (bun.lockb without bun.lock) is present for a package manager. */
 export class BinaryLockfileError extends LockfileError {
@@ -27,6 +28,7 @@ export function registeredAdapters(): readonly LockfileAdapter[] {
 
 registerAdapter(npmAdapter);
 registerAdapter(pnpmAdapter);
+registerAdapter(yarnClassicAdapter);
 
 const ORDER = [
   'package-lock.json',

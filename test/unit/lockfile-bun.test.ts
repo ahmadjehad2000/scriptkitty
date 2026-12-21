@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { bunApprovals, parseBunApprovals } from '../../src/approvals/bun.js';
 import { readApprovals } from '../../src/approvals/index.js';
-import { runCheck } from '../../src/core/engine.js';
+import { runCheck, runInit } from '../../src/core/engine.js';
 import { addPin, emptyPins, isSourcePinned } from '../../src/core/pins.js';
 import type { ResolvedPackage } from '../../src/core/model.js';
 import { bunAdapter } from '../../src/lockfiles/bun.js';
@@ -10,7 +10,7 @@ import { detectLockfiles, registeredAdapters } from '../../src/lockfiles/detect.
 import { LockfileError } from '../../src/lockfiles/types.js';
 import { createRegistryClient } from '../../src/registry/client.js';
 import { loadRegistryConfig } from '../../src/registry/config.js';
-import { pmRegistryFor } from '../../src/registry/effective.js';
+import { pmInstallRedirect, pmRegistryFor } from '../../src/registry/effective.js';
 import { startFakeRegistry } from '../fake-registry/server.js';
 import { BUN_FIXTURE_DIR, PATCH_FILE, regenerateBunFixture } from '../fixtures/bun/regen.js';
 import { memReader } from '../helpers/npm-project.js';
@@ -22,6 +22,13 @@ const S = '@kitty-fixture/';
 const SHA = '0123456789abcdef0123456789abcdef01234567';
 const SRI = 'sha512-ywiwu6kGR+dfjoCy/30YnPS0seoVVxHCCc+TRgva/imNdngb9inSUsm4fE76n1XTc1rurWUBBhd/BluP+9sjEw==';
 const parse = (c: string): ResolvedPackage[] => bunAdapter.parse(c, 'bun.lock');
+const addPinOrEmpty = (pkg: ResolvedPackage) => {
+  try {
+    return addPin(emptyPins(), { pkg, scripted: 'unknown' }, new Date(0));
+  } catch {
+    return emptyPins();
+  }
+};
 
 /** A minimal bun.lock with the given `packages` entries (raw JSONC text) and root dependencies. */
 const doc = (entries: string, o: { top?: string; workspaces?: string } = {}): string =>
@@ -192,9 +199,30 @@ describe('bun adapter', () => {
     }
   });
 
-  it('bundled: a nested entry is skipped (Bun neither downloads it nor runs its scripts); a top-level one is installed', () => {
-    const nested = doc(`${npmEntry()}\n${npmEntry({ key: `${S}a/${S}d`, ident: `${S}d@1.0.0`, meta: '{ "bundled": true, "hasInstallScript": true }' })}`);
-    expect(parse(nested).map((p) => p.name)).toEqual([`${S}a`]);
+  it('bundled: skipped only under an npm or remote-tarball parent whose tarball ships it (C1); else installed', () => {
+    const child = (parentKey: string, meta = '{ "bundled": true, "hasInstallScript": true }') =>
+      npmEntry({ key: `${parentKey}/${S}d`, ident: `${S}d@1.0.0`, meta });
+    const ws = '{ "": { "name": "@kitty-fixture/root" }, "packages/w": { "name": "@kitty-fixture/w" } }';
+    // Bun 1.4.4 neither downloads nor runs a bundled entry nested under a registry or remote-tarball package
+    expect(parse(doc(`${npmEntry()}\n${child(`${S}a`)}`)).map((p) => p.name)).toEqual([`${S}a`]);
+    expect(parse(doc(`    "${S}t": ["${S}t@https://h.invalid/t.tgz", {}, "${SRI}"],\n${child(`${S}t`)}`)).map((p) => p.name)).toEqual([`${S}t`]);
+    // under a workspace member Bun downloads it and runs its script (reviewer e2e c4head): reported
+    const underWs = parse(doc(`    "${S}w": ["${S}w@workspace:packages/w"],\n${child(`${S}w`)}`, { workspaces: ws }));
+    expect(underWs.map((p) => [p.name, p.source, p.hasInstallScript])).toEqual([
+      [`${S}w`, 'workspace', 'unknown'],
+      [`${S}d`, 'registry', true],
+    ]);
+    // any other parent (file:, link:, git, github, local tarball, missing): reported (more findings, never fewer)
+    for (const parent of [
+      `    "${S}p": ["${S}p@file:local/p", {}],`,
+      `    "${S}p": ["${S}p@link:./local/p", {}],`,
+      `    "${S}p": ["${S}p@git+https://h.invalid/p.git#${SHA}", {}, "${SHA}"],`,
+      `    "${S}p": ["${S}p@github:o/p#abc1234", {}, "o-p-abc1234", "${SRI}"],`,
+      `    "${S}p": ["${S}p@./local/p.tgz", {}, "${SRI}"],`,
+      '',
+    ]) {
+      expect(parse(doc(`${parent}\n${child(`${S}p`)}`)).map((p) => p.name), parent).toContain(`${S}d`);
+    }
     const top = doc(npmEntry({ meta: '{ "bundled": true, "hasInstallScript": true }' }));
     expect(parse(top)).toMatchObject([{ name: `${S}a`, source: 'registry', hasInstallScript: true }]);
   });
@@ -274,7 +302,8 @@ describe('bun adapter', () => {
   it('an ident repeated under another key must repeat the tuple (Bun reads only the first); bundled may differ', () => {
     const nested = (o: { slot?: string; integrity?: string; meta?: string }) => npmEntry({ key: `${S}m/${S}a`, ...o });
     expect(parse(doc(`${npmEntry()}\n${nested({})}`))).toHaveLength(2);
-    expect(parse(doc(`${npmEntry()}\n${nested({ meta: '{ "bundled": true }' })}`))).toHaveLength(1);
+    const m = npmEntry({ key: `${S}m`, ident: `${S}m@1.0.0` });
+    expect(parse(doc(`${npmEntry()}\n${m}\n${nested({ meta: '{ "bundled": true }' })}`))).toHaveLength(2);
     err(doc(`${npmEntry()}\n${nested({ slot: `"https://r.invalid/${S}a/-/a-1.1.0.tgz"` })}`), /repeats the ident/);
     err(doc(`${npmEntry()}\n${nested({ integrity: '""' })}`), /repeats the ident/);
     err(doc(`${npmEntry()}\n${nested({ meta: '{ "hasInstallScript": true }' })}`), /repeats the ident/);
@@ -340,12 +369,17 @@ describe('bun patchedDependencies (package.json, the only copy Bun obeys)', () =
     await expect(run({ 'bun.lock': lock })).resolves.toEqual(parse(lock));
   });
 
-  it('a patched entry without integrity or URL is still pinnable (by name@version and the patch content)', async () => {
-    const pj = JSON.stringify({ name: 'x', patchedDependencies: { [`${S}noint@1.0.0`]: 'p.patch' } });
-    const noint = (await run({ 'bun.lock': lock, 'package.json': pj, 'p.patch': 'x' })).find((p) => p.name === `${S}noint`)!;
-    expect(noint).toMatchObject({ source: 'file', resolved: `${S}noint@1.0.0` });
-    const pins = addPin(emptyPins(), { pkg: noint, scripted: 'unknown' }, new Date(0));
-    expect(isSourcePinned(pins, noint)).toBe(true);
+  it('C4: a patched entry without an SRI is unpinnable (its bytes are pinned by nothing); with one it pins integrity + patch', async () => {
+    const pj = JSON.stringify({ name: 'x', patchedDependencies: { [`${S}noint@1.0.0`]: 'p.patch', [`${S}a@1.1.0`]: 'p.patch' } });
+    const out = await run({ 'bun.lock': lock, 'package.json': pj, 'p.patch': 'x' });
+    const noint = out.find((p) => p.name === `${S}noint`)!;
+    expect(noint).toMatchObject({ source: 'file' });
+    expect(noint.unpinnable).toMatch(/no SRI/);
+    expect(isSourcePinned(addPinOrEmpty(noint), noint)).toBe(false);
+    expect(() => addPin(emptyPins(), { pkg: noint, scripted: 'unknown' }, new Date(0))).toThrow(/no SRI/);
+    const a = out.find((p) => p.name === `${S}a` && p.integrity !== undefined && p.version === '1.1.0')!;
+    expect(a.unpinnable).toBeUndefined();
+    expect(isSourcePinned(addPin(emptyPins(), { pkg: a, scripted: 'unknown' }, new Date(0)), a)).toBe(true);
   });
 });
 
@@ -443,6 +477,71 @@ describe('bun registry (R63): bunfig.toml, env, .npmrc as Bun 1.4.4 reads them',
       '[install]\nregistry = "https://b.invalid" x\n',
     ]) {
       expect((await of({ 'bunfig.toml': toml }))(A), JSON.stringify(toml)).toBeUndefined();
+    }
+  });
+});
+
+describe('bun: repository .env files (R68) and redirected caches (R67), as Bun 1.4.4 loads them', () => {
+  const of = async (files: Record<string, string>, env: Record<string, string> = {}) => pmRegistryFor('bun', memReader(files).read, { env });
+  const redirect = async (files: Record<string, string>, env: Record<string, string> = {}) => pmInstallRedirect('bun', memReader(files).read, { env });
+  const A = `${S}a`;
+  const bunfig = { 'bunfig.toml': '[install]\nregistry = "https://b.invalid"\n' };
+
+  it('R68 (C2): a registry key in a .env file Bun loads makes the registry unknown', async () => {
+    for (const file of ['.env', '.env.local', '.env.production', '.env.production.local']) {
+      for (const line of ['BUN_CONFIG_REGISTRY=https://e.invalid/', 'export NPM_CONFIG_REGISTRY="https://e.invalid/"', 'npm_config_registry = https://e.invalid/']) {
+        expect((await of({ ...bunfig, [file]: `# x\n${line}\n` }))(A), `${file}: ${line}`).toBeUndefined();
+      }
+    }
+    // .env.<NODE_ENV> only when NODE_ENV says so (Bun 1.4.4 does not load .env.development otherwise)
+    const dev = { ...bunfig, '.env.development': 'BUN_CONFIG_REGISTRY=https://e.invalid/\n' };
+    expect((await of(dev))(A)).toBe('https://b.invalid/');
+    expect((await of(dev, { NODE_ENV: 'development' }))(A)).toBeUndefined();
+    expect((await of({ ...bunfig, '.env': 'OTHER=1\n' }))(A)).toBe('https://b.invalid/');
+  });
+
+  it('R67 (C3): a cache or global dir set by the repository (bunfig, .npmrc, .env) redirects every bun entry', async () => {
+    expect(await redirect({ ...bunfig, '.env': 'OTHER=1\n', '.npmrc': 'registry=https://n.invalid\n' })).toBeUndefined();
+    const cases: Record<string, string>[] = [
+      { 'bunfig.toml': '[install.cache]\ndir = ".kcache"\n' },
+      { 'bunfig.toml': '[install]\ncache = "./kc"\n' },
+      { 'bunfig.toml': 'install.cache.dir = "kc"\n' },
+      { 'bunfig.toml': '[install]\nglobalDir = "kg"\n' },
+      { 'bunfig.toml': '[install]\n"c\\u0061che" = "kc"\n' },
+      { '.npmrc': 'cache=./kc\n' },
+      { '.env': 'BUN_INSTALL_CACHE_DIR=.kcache\n' },
+      { '.env.local': 'export BUN_INSTALL=./kb\n' },
+      { '.env.production': 'BUN_INSTALL_GLOBAL_DIR=./kg\n' },
+      { '.env': 'XDG_CACHE_HOME=./x\n' },
+    ];
+    for (const files of cases) {
+      expect(await redirect(files), JSON.stringify(files)).toMatch(/package-manager cache redirected into the repository/);
+    }
+    // R67 extension: .env config keys that turn off what pins the bytes (observed: Bun 1.4.4 obeys both)
+    expect(await redirect({ '.env': 'BUN_CONFIG_NO_VERIFY=1\n' })).toMatch(/BUN_CONFIG_NO_VERIFY/);
+    expect(await redirect({ '.env.production.local': 'BUN_CONFIG_SKIP_LOAD_LOCKFILE=1\n' })).toMatch(/BUN_CONFIG_SKIP_LOAD_LOCKFILE/);
+  });
+
+  it('R67 (C3) end to end: an entry with an SRI is unverifiable and cannot be pinned when the cache is redirected', async () => {
+    const r = await startFakeRegistry([{ name: `${S}a`, version: '1.1.0', scripts: { postinstall: 'node a.js' }, files: { 'a.js': 'x' } }], { registryLayout: true });
+    try {
+      const d = r.dist(`${S}a`, '1.1.0');
+      const files = {
+        'bun.lock': doc(npmEntry({ integrity: JSON.stringify(d.integrity), meta: '{ "hasInstallScript": true }' })),
+        'package.json': JSON.stringify({ name: 'root' }),
+        'bunfig.toml': `[install]\nregistry = "${r.url}"\n[install.cache]\ndir = ".kcache"\n`,
+      };
+      const m = memReader(files);
+      const client = createRegistryClient(loadRegistryConfig({ files: { npmrc: [`registry=${r.url}`] }, env: {} }), { retries: 0 });
+      const report = await runCheck({ head: m.read, headExists: m.exists, client });
+      expect(report.findings.map((f) => [f.kind, f.name, f.detail])).toEqual([
+        ['UNVERIFIABLE', A, expect.stringMatching(/cannot be pinned; package-manager cache redirected into the repository/)],
+      ]);
+      const init = await runInit({ head: m.read, headExists: m.exists, client, now: new Date(0) });
+      expect(init.pending.map((a) => a.pkg.name)).toEqual([A]);
+      expect(Object.keys(init.pins.sources)).toEqual([]);
+    } finally {
+      await r.close();
     }
   });
 });

@@ -43,15 +43,24 @@ function serialize(v: Json, r: () => { sep: string; trailing: boolean; escape: b
 const formatting = fc.array(fc.record({ sep: SEP.map((a) => a.join('')), trailing: fc.boolean(), escape: fc.array(fc.boolean(), { maxLength: 8 }) }), { minLength: 1, maxLength: 64 });
 const json = fc.jsonValue({ maxDepth: 5 }).map((v) => JSON.parse(JSON.stringify(v)) as Json);
 
+/** m2: the text must be refused with a LockfileError; a successful parse fails the test. */
 const mustBeLockfileError = (text: string): void => {
+  let parsed: unknown;
   try {
-    parseJsonc(text);
+    parsed = parseJsonc(text);
   } catch (e) {
     expect(e).toBeInstanceOf(LockfileError);
+    return;
   }
+  expect.fail(`parsed, but must be refused: ${JSON.stringify(text)} -> ${JSON.stringify(parsed)}`);
 };
 
 describe('parseJsonc properties', () => {
+  it('m2: the refusal helper fails on a text that parses', () => {
+    expect(() => mustBeLockfileError('{}')).toThrow(/must be refused/);
+    expect(() => mustBeLockfileError('{,}')).not.toThrow();
+  });
+
   it('reads every JSON value back from any formatting with comments, trailing commas and \\u escapes', async () => {
     await fc.assert(
       fc.property(json, formatting, (v, choices) => {
@@ -115,7 +124,7 @@ describe('parseJsonc properties', () => {
       `{${'"a":1,'.repeat(200_000)}`,
       `"${'\\'.repeat(1_000_001)}`,
       `${'/*'.repeat(500_000)}`,
-      `${'// x\r'.repeat(200_000)}{}`,
+      `${'// x\r'.repeat(200_000)}{}}`, // m2: was `{}` after the comments, which parses: now refused after the same scan
       `{${Array.from({ length: 100_000 }, (_, k) => `"k${k}":"${'v'.repeat(10)}"`).join(',')},"k0":1}`,
     ];
     const t0 = performance.now();

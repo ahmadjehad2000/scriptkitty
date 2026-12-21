@@ -28,7 +28,7 @@
  * - Yarn classic: its `.yarnrc` is not read: its presence makes every registry unknown; else as npm, with the
  *   default https://registry.yarnpkg.com.
  */
-import type { PmId } from '../core/model.js';
+import { UsageError, type PmId } from '../core/model.js';
 import type { ReadFile } from '../util/fsread.js';
 import { isObj, parseStrictYaml } from '../util/yamlstrict.js';
 
@@ -237,6 +237,9 @@ async function npmStyleRegistry(read: ReadFile, machine: MachineRegistryConfig, 
 const BUN_ENV = ['BUN_CONFIG_REGISTRY', 'NPM_CONFIG_REGISTRY', 'npm_config_registry'] as const;
 
 async function bunRegistry(read: ReadFile, machine: MachineRegistryConfig): Promise<RegistryOf> {
+  // R68 (C2): a registry key in a .env file Bun loads changes the default registry (and dotenv syntax is not
+  // modelled here): unknown
+  if ((await bunDotenvKeys(read, machine.env)).some((k) => k.token === UNREADABLE || isBunRegistryKey(k.token))) return UNKNOWN;
   const toml = await read('bunfig.toml');
   const bunfig = toml === undefined ? { scopes: new Map<string, Value>() } : bunfigLayer(toml);
   if (bunfig === undefined) return UNKNOWN;
@@ -262,6 +265,103 @@ async function bunRegistry(read: ReadFile, machine: MachineRegistryConfig): Prom
     for (const l of layers) if (l.registry !== undefined) return pick(l.registry);
     return NPM_DEFAULT;
   };
+}
+
+/**
+ * R68: the .env files Bun 1.4.4 loads from the project directory before an install (observed with real installs:
+ * `.env`, `.env.local`, `.env.production` and `.env.production.local` with NODE_ENV unset; `.env.<NODE_ENV>` and
+ * its `.local` when NODE_ENV is set). Reading one Bun skips only adds findings.
+ */
+function bunDotenvFiles(env: Record<string, string | undefined>): string[] {
+  const files = ['.env', '.env.local', '.env.production', '.env.production.local'];
+  const nodeEnv = env['NODE_ENV'];
+  if (nodeEnv !== undefined && /^[A-Za-z0-9_-]+$/.test(nodeEnv)) files.push(`.env.${nodeEnv}`, `.env.${nodeEnv}.local`);
+  return [...new Set(files)];
+}
+
+const UNREADABLE = '\u0000unreadable';
+
+/**
+ * Every identifier-like token of each .env file Bun loads, upper-cased, wherever it stands (a key, a value, a
+ * comment): whatever Bun's dotenv parser reads as a key is among them, whatever quoting or `export` surrounds
+ * it. A file that cannot be read gives UNREADABLE.
+ */
+async function bunDotenvKeys(read: ReadFile, env: Record<string, string | undefined>): Promise<{ file: string; token: string }[]> {
+  const out: { file: string; token: string }[] = [];
+  for (const file of bunDotenvFiles(env)) {
+    let text: string | undefined;
+    try {
+      text = await read(file);
+    } catch (e) {
+      if (!(e instanceof UsageError)) throw e;
+      out.push({ file, token: UNREADABLE });
+      continue;
+    }
+    if (text === undefined) continue;
+    for (const m of text.matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)) out.push({ file, token: m[0].toUpperCase() });
+  }
+  return out;
+}
+
+const isBunConfigKey = (t: string): boolean => t.startsWith('BUN_CONFIG_') || t.startsWith('NPM_CONFIG_') || t === 'NPM_CONFIG' || t === 'BUN_CONFIG';
+const isBunRegistryKey = (t: string): boolean => isBunConfigKey(t) && t.includes('REGISTRY');
+/** Env keys that move Bun's install cache or global dir (observed: BUN_INSTALL_CACHE_DIR, BUN_INSTALL). */
+const isBunCacheKey = (t: string): boolean => t.startsWith('BUN_INSTALL') || t === 'XDG_CACHE_HOME' || t === 'BUN_MANIFEST_CACHE';
+
+export const CACHE_REDIRECT_NOTE = 'package-manager cache redirected into the repository';
+
+/** A key of one .npmrc line as npm/pnpm's ini reader sees it, lower-cased; undefined for a comment or section. */
+function npmrcKeys(text: string): string[] {
+  const out: string[] = [];
+  for (const line of text.split(/\r?\n|\r/)) {
+    const t = line.trim();
+    if (t === '' || t.startsWith('#') || t.startsWith(';') || t.startsWith('[')) continue;
+    const eq = t.indexOf('=');
+    const raw = eq < 0 ? t : t.slice(0, eq);
+    out.push(raw.includes('\\') ? '\\' : iniKey(raw).toLowerCase());
+  }
+  return out;
+}
+
+/**
+ * R67: config in the tree under review that points the package manager's package cache, store or global dir at a
+ * directory the repository can fill: what the package manager installs is then whatever that directory holds,
+ * checked against nothing scriptkitty can pin. Returns why (the finding's note), or undefined. Head trees only.
+ * - Bun 1.4.4 (observed: each of these makes it install a committed, edited cache entry without a request):
+ *   bunfig.toml `[install.cache]`, `install.cache`, `install.globalDir` (any key or table spelled with `cache` or
+ *   `global`, or a file this reader cannot read that has an escape); a project `.npmrc` `cache` key; a .env file
+ *   Bun loads (R68) setting `BUN_INSTALL*` or `XDG_CACHE_HOME`; and, as an extension, any other non-registry
+ *   `BUN_CONFIG_*`/`NPM_CONFIG_*` key there (Bun obeys `BUN_CONFIG_NO_VERIFY` and `BUN_CONFIG_SKIP_LOAD_LOCKFILE`
+ *   from a .env file, which turn off the integrity check and the lockfile).
+ * - pnpm: `store-dir` or `virtual-store-dir` (any spelling) in the project `.npmrc` or `pnpm-workspace.yaml`.
+ * - npm: exempt (cacache re-verifies the SRI of whatever its cache holds). Yarn Berry: per entry, in the engine.
+ */
+export async function pmInstallRedirect(pm: PmId, read: ReadFile, machine: MachineRegistryConfig = { env: {} }): Promise<string | undefined> {
+  if (pm === 'bun') {
+    const toml = await read('bunfig.toml');
+    if (toml !== undefined && (/cache|global/i.test(toml) || (toml.includes('\\') && bunfigLayer(toml) === undefined))) {
+      return `${CACHE_REDIRECT_NOTE} (bunfig.toml sets a cache or global directory)`;
+    }
+    const npmrc = await read('.npmrc');
+    if (npmrc !== undefined && npmrcKeys(npmrc).some((k) => k.includes('cache') || k.includes('\\'))) {
+      return `${CACHE_REDIRECT_NOTE} (.npmrc sets a cache directory)`;
+    }
+    for (const { file, token } of await bunDotenvKeys(read, machine.env)) {
+      if (token === UNREADABLE) return `${CACHE_REDIRECT_NOTE} (cannot read ${file}, which bun loads)`;
+      if (isBunCacheKey(token)) return `${CACHE_REDIRECT_NOTE} (${file} sets ${token})`;
+      if (isBunConfigKey(token) && !isBunRegistryKey(token)) return `${file} sets ${token}, which changes what bun installs`;
+    }
+    return undefined;
+  }
+  if (pm === 'pnpm') {
+    const npmrc = await read('.npmrc');
+    if (npmrc !== undefined && npmrcKeys(npmrc).some((k) => k.replace(/[-_]/g, '').includes('storedir') || k.includes('\\'))) {
+      return `${CACHE_REDIRECT_NOTE} (.npmrc sets a pnpm store directory)`;
+    }
+    const ws = await read('pnpm-workspace.yaml');
+    if (ws !== undefined && /store[-_]?dir/i.test(ws)) return `${CACHE_REDIRECT_NOTE} (pnpm-workspace.yaml sets a pnpm store directory)`;
+  }
+  return undefined;
 }
 
 const TOML_BARE = /^[A-Za-z0-9_-]+$/;

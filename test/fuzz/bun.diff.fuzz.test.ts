@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { accessSync, constants, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -8,27 +8,37 @@ import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import * as fc from 'fast-check';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { runCheck } from '../../src/core/engine.js';
 import type { ResolvedPackage } from '../../src/core/model.js';
 import { bunAdapter } from '../../src/lockfiles/bun.js';
 import { LockfileError } from '../../src/lockfiles/types.js';
+import { createRegistryClient, type RegistryClient } from '../../src/registry/client.js';
+import { loadRegistryConfig } from '../../src/registry/config.js';
 import { pmRegistryFor } from '../../src/registry/effective.js';
 import { verifySri } from '../../src/registry/integrity.js';
+import { fsExists, fsReader } from '../../src/util/fsread.js';
 import { parseJsonc } from '../../src/util/jsonc.js';
 import { startFakeRegistry, type FakePkg, type FakeRegistry } from '../fake-registry/server.js';
+import { isolatedEnv } from '../helpers/bun-env.js';
 import { memReader } from '../helpers/npm-project.js';
 import { writeTarGz } from '../helpers/tar-write.js';
 
 // R61/R62 differential oracle: real Bun (the `bun` on PATH, written against 1.4.4) installs generated bun.lock
-// variants with `bun install --frozen-lockfile --ignore-scripts` (nothing runs) from a fake registry and a fake
-// GitHub API. Whenever the adapter accepts a variant, Bun must read it the same way:
-// - if every tarball the adapter predicts is served with bytes matching the integrity it read, Bun succeeds,
-//   re-resolves nothing (no manifest request) and downloads exactly the predicted URLs; a git entry with a
-//   40-hex commit installs that commit;
-// - otherwise Bun fails (an integrity it checks, or a tarball that is not there);
-// - and Bun never succeeds after re-resolving (that would install something no lockfile entry names).
+// variants with `bun install --frozen-lockfile` from a fake registry and a fake GitHub API, running every install
+// script it decides to run (each fixture script only drops a marker file). Whenever the adapter accepts a variant,
+// Bun must read it the same way:
+// - download oracle: if every tarball the adapter predicts is served with bytes matching the integrity it read,
+//   Bun succeeds, re-resolves nothing (no manifest request) and downloads exactly the predicted URLs; a git entry
+//   with a 40-hex commit installs that commit; otherwise Bun fails (an integrity it checks, or a tarball that is
+//   not there); and Bun never succeeds after re-resolving (that would install something no lockfile entry names);
+// - script oracle (I1): every package whose install script Bun ran has a finding in `runCheck` on the same tree
+//   (or scriptkitty refuses the tree), whatever Bun fetched it from.
 // Variants: Bun's own lockfile, re-serialized with random comments, whitespace, trailing commas, \u escapes,
 // BOM and line endings, plus mutations of what Bun fetches (registry slots, integrities, versions, git commits,
-// metadata flags, tuple shapes, keys). Variants the adapter refuses are counted, not checked (stricter is fine).
+// metadata flags, tuple shapes, keys): every mutation at every key once (deterministic), then random
+// combinations. Scenario variants cover repository .env files (R68), redirected caches (R67), patches and
+// trustedDependencies; the bundled-entry rule is checked against each parent kind (C1). Variants the adapter
+// refuses are counted, not checked (stricter is fine).
 
 const S = '@kitty-fixture/';
 // SCRIPTKITTY_BUN_DIFF_RUNS=<n> for a longer run; SCRIPTKITTY_BUN_DIFF_STATS=1 prints counts and runtime.
@@ -55,37 +65,66 @@ if (BUN === undefined) {
 
 const run = promisify(execFile);
 
+/** An install script that only drops a marker file named after the package into $KITTY_MARKS. */
+const markerName = (name: string): string => name.replace('/', '+');
+const mark = (name: string): string => `touch "$KITTY_MARKS/${markerName(name)}"`;
+const marked = (name: string, version: string, rest: Partial<FakePkg> = {}, hook = 'postinstall'): FakePkg => ({
+  name,
+  version,
+  files: { 'index.js': `${name}@${version}` },
+  ...rest,
+  scripts: { [hook]: mark(name) },
+});
+
+const N_JSON = (scripts: boolean): string =>
+  `{\n  "name": "${S}n",\n  "version": "1.0.0",\n${scripts ? `  "scripts": { "postinstall": "${mark(`${S}n`).replaceAll('"', '\\"')}" },\n` : ''}  "dependencies": { "${S}dep": "^1.0.0" }\n}\n`;
+
 const PKGS: FakePkg[] = [
-  { name: `${S}a`, version: '1.0.0', scripts: { postinstall: 'node a.js' }, files: { 'a.js': 'a' } },
+  marked(`${S}a`, '1.0.0'),
   { name: `${S}a`, version: '1.1.0', files: { 'index.js': 'x' } },
   { name: `${S}b`, version: '2.0.0', files: { 'index.js': 'b' } },
-  { name: `${S}c`, version: '3.0.0', scripts: { preinstall: 'node c.js' }, files: { 'c.js': 'c' } },
+  marked(`${S}c`, '3.0.0', {}, 'preinstall'),
   { name: `${S}dep`, version: '1.0.0', files: { 'i.js': '1' } },
   { name: `${S}dep`, version: '2.0.0', files: { 'i.js': '2' } },
   { name: `${S}m`, version: '1.0.0', files: { 'm.js': 'm' }, fields: { dependencies: { [`${S}dep`]: '^1.0.0' }, bundleDependencies: [`${S}dep`] } },
-  { name: `${S}n`, version: '1.0.0', files: { 'n.js': 'n' }, fields: { dependencies: { [`${S}dep`]: '^1.0.0' } } },
+  { name: `${S}n`, version: '1.0.0', files: { 'n.js': 'n' }, fields: { dependencies: { [`${S}dep`]: '^1.0.0' } }, packageJsonRaw: N_JSON(false) },
+  // C1: e@1.0.0 (scripted) is only ever a nested dependency, under the parent kind a test puts it
+  marked(`${S}e`, '1.0.0'),
+  { name: `${S}e`, version: '2.0.0', files: { 'e.js': 'e' } },
+  { name: `${S}pe`, version: '1.0.0', files: { 'p.js': 'p' }, fields: { dependencies: { [`${S}e`]: '1.0.0' } } },
 ];
+/** The other registry serves the same names and versions, each with an install script (what an attacker serves). */
+const EVIL: FakePkg[] = PKGS.map((p) => marked(p.name, p.version, p.fields === undefined ? {} : { fields: p.fields }));
+
+const TRUSTED = ['a', 'alias', 'b', 'c', 'dep', 'm', 'n', 'e', 'pe', 'httpe', 'dir', 'linked', 'http', 'tgz', 'g', 'gh', 'ge', 'ghe', 'ws', 'pw'].map((n) => `${S}${n}`);
 
 interface Env {
   dir: string;
   reg: FakeRegistry;
-  /** The same packages, served at the flat `/-/<file>` layout on another port. */
+  /** The same packages, each with an install script, served at the flat `/-/<file>` layout on another port. */
   other: FakeRegistry;
   gh: { url: string; requests: string[]; close(): Promise<void> };
   /** commit → package.json version of the local git dependency. */
   commits: Map<string, string>;
+  /** The second git repository (a parent of e@1.0.0), as a git+file URL. */
+  repoE: string;
   lock: Record<string, unknown>;
+  /** scriptkitty's registry client: the fake registry Bun's bunfig names. */
+  client: RegistryClient;
 }
+
+const PROJECT = 'project';
 
 async function setup(): Promise<Env> {
   const reg = await startFakeRegistry(PKGS, { registryLayout: true });
-  const other = await startFakeRegistry(PKGS);
-  const ghTgz = writeTarGz({ 'package.json': JSON.stringify({ name: `${S}gh`, version: '7.0.0' }) }, { prefix: 'kitty-gh-abc1234/' });
+  const other = await startFakeRegistry(EVIL);
+  const ghTgz = writeTarGz({ 'package.json': JSON.stringify({ name: `${S}gh`, version: '7.0.0', scripts: { postinstall: mark(`${S}gh`) } }) }, { prefix: 'kitty-gh-abc1234/' });
+  const gheTgz = writeTarGz({ 'package.json': JSON.stringify({ name: `${S}ghe`, version: '7.0.0', dependencies: { [`${S}e`]: '1.0.0' } }) }, { prefix: 'kitty-ghe-abc1234/' });
   const ghRequests: string[] = [];
   const ghServer = createServer((req, res) => {
     ghRequests.push(req.url ?? '');
     res.writeHead(200, { 'content-type': 'application/x-gzip' });
-    res.end(ghTgz);
+    res.end((req.url ?? '').includes('/ghe/') ? gheTgz : ghTgz);
   });
   await new Promise<void>((resolve) => ghServer.listen(0, '127.0.0.1', resolve));
   const gh = {
@@ -98,18 +137,23 @@ async function setup(): Promise<Env> {
     mkdirSync(dirname(join(dir, rel)), { recursive: true });
     writeFileSync(join(dir, rel), text);
   };
+  const gitEnv = { ...isolatedEnv(), GIT_AUTHOR_NAME: 'k', GIT_AUTHOR_EMAIL: 'k@example.invalid', GIT_COMMITTER_NAME: 'k', GIT_COMMITTER_EMAIL: 'k@example.invalid' };
   const commits = new Map<string, string>();
   const repo = join(dir, 'repo');
-  const gitEnv = { ...process.env, GIT_AUTHOR_NAME: 'k', GIT_AUTHOR_EMAIL: 'k@example.invalid', GIT_COMMITTER_NAME: 'k', GIT_COMMITTER_EMAIL: 'k@example.invalid' };
   for (const version of ['5.0.0', '5.0.1']) {
-    put('repo/package.json', JSON.stringify({ name: `${S}g`, version }));
+    put('repo/package.json', JSON.stringify({ name: `${S}g`, version, scripts: { postinstall: mark(`${S}g`) } }));
     if (version === '5.0.0') await run('git', ['init', '-q', '-b', 'main', repo], { env: gitEnv });
     await run('git', ['-C', repo, 'add', '.'], { env: gitEnv });
     await run('git', ['-C', repo, 'commit', '-q', '-m', version], { env: gitEnv });
     commits.set((await run('git', ['-C', repo, 'rev-parse', 'HEAD'], { env: gitEnv })).stdout.trim(), version);
   }
+  const repoE = join(dir, 'repo-e');
+  put('repo-e/package.json', JSON.stringify({ name: `${S}ge`, version: '1.0.0', dependencies: { [`${S}e`]: '1.0.0' } }));
+  await run('git', ['init', '-q', '-b', 'main', repoE], { env: gitEnv });
+  await run('git', ['-C', repoE, 'add', '.'], { env: gitEnv });
+  await run('git', ['-C', repoE, 'commit', '-q', '-m', 'e'], { env: gitEnv });
   put(
-    'project/package.json',
+    `${PROJECT}/package.json`,
     JSON.stringify({
       name: `${S}root`,
       workspaces: ['packages/*'],
@@ -127,35 +171,55 @@ async function setup(): Promise<Env> {
         [`${S}g`]: `git+file://${repo}`,
         [`${S}gh`]: 'github:kitty/gh#v1',
       },
+      trustedDependencies: TRUSTED,
     }),
   );
-  put('project/packages/ws/package.json', JSON.stringify({ name: `${S}ws`, version: '1.0.0', dependencies: { [`${S}a`]: '1.0.0' } }));
-  put('project/local/dir/package.json', JSON.stringify({ name: `${S}dir`, version: '1.2.3' }));
-  put('project/local/linked/package.json', JSON.stringify({ name: `${S}linked`, version: '4.0.0' }));
-  put('project/local/t.tgz', writeTarGz({ 'package.json': JSON.stringify({ name: `${S}tgz`, version: '1.0.0' }) }));
-  put('project/bunfig.toml', `[install]\nregistry = "${reg.url}"\n`);
-  const env: Env = { dir, reg, other, gh, commits, lock: {} };
+  put(`${PROJECT}/packages/ws/package.json`, JSON.stringify({ name: `${S}ws`, version: '1.0.0', dependencies: { [`${S}a`]: '1.0.0' } }));
+  put(`${PROJECT}/local/dir/package.json`, JSON.stringify({ name: `${S}dir`, version: '1.2.3', scripts: { postinstall: mark(`${S}dir`) } }));
+  put(`${PROJECT}/local/linked/package.json`, JSON.stringify({ name: `${S}linked`, version: '4.0.0' }));
+  put(`${PROJECT}/local/t.tgz`, writeTarGz({ 'package.json': JSON.stringify({ name: `${S}tgz`, version: '1.0.0', scripts: { postinstall: mark(`${S}tgz`) } }) }));
+  put(`${PROJECT}/bunfig.toml`, `[install]\nregistry = "${reg.url}"\n`);
+  const client = createRegistryClient(loadRegistryConfig({ files: { npmrc: [`registry=${reg.url}`] }, env: {} }), { retries: 0 });
+  const env: Env = { dir, reg, other, gh, commits, repoE: `git+file://${repoE}`, lock: {}, client };
   const res = await bun(env, ['install', '--lockfile-only']);
   if (res.code !== 0) throw new Error(`bun install --lockfile-only failed: ${res.out}`);
-  env.lock = parseJsonc(readFileSync(join(dir, 'project', 'bun.lock'), 'utf8')) as Record<string, unknown>;
+  env.lock = parseJsonc(readFileSync(join(dir, PROJECT, 'bun.lock'), 'utf8')) as Record<string, unknown>;
   return env;
 }
 
-/** The test's environment without the npm/Bun config variables `npm test` and CI set (Bun reads them). */
-function isolatedEnv(): Record<string, string | undefined> {
-  const out: Record<string, string | undefined> = {};
-  for (const [k, v] of Object.entries(process.env)) if (!/^(?:npm|bun)_config_/i.test(k)) out[k] = v;
-  return out;
+interface BunOpts {
+  /** Project directory under env.dir (default PROJECT). */
+  project?: string;
+  env?: Record<string, string>;
+  /** Leave BUN_INSTALL_CACHE_DIR unset, so the project's own config picks the cache (R67 scenarios). */
+  ownCache?: boolean;
+  /** Marker directory: when set, install scripts run and drop their markers there. */
+  marks?: string;
 }
 
-async function bun(env: Env, args: string[], extraEnv: Record<string, string> = {}): Promise<{ code: number; out: string }> {
+async function bun(env: Env, args: string[], o: BunOpts = {}): Promise<{ code: number; out: string }> {
   const cache = mkdtempSync(join(env.dir, 'cache-'));
+  const home = mkdtempSync(join(env.dir, 'home-'));
   try {
     const r = await run(BUN!, args, {
-      cwd: join(env.dir, 'project'),
+      cwd: join(env.dir, o.project ?? PROJECT),
       encoding: 'utf8',
       timeout: 60_000,
-      env: { ...isolatedEnv(), HOME: env.dir, HTTP_PROXY: '', HTTPS_PROXY: '', http_proxy: '', https_proxy: '', NO_PROXY: '127.0.0.1', GITHUB_API_URL: env.gh.url, BUN_INSTALL_CACHE_DIR: cache, DO_NOT_TRACK: '1', CI: '1', ...extraEnv },
+      env: {
+        ...isolatedEnv(),
+        HOME: home,
+        HTTP_PROXY: '',
+        HTTPS_PROXY: '',
+        http_proxy: '',
+        https_proxy: '',
+        NO_PROXY: '127.0.0.1',
+        GITHUB_API_URL: env.gh.url,
+        ...(o.ownCache === true ? {} : { BUN_INSTALL_CACHE_DIR: cache }),
+        KITTY_MARKS: o.marks ?? join(env.dir, 'no-marks'),
+        DO_NOT_TRACK: '1',
+        CI: '1',
+        ...o.env,
+      },
     });
     return { code: 0, out: r.stdout + r.stderr };
   } catch (e) {
@@ -163,6 +227,38 @@ async function bun(env: Env, args: string[], extraEnv: Record<string, string> = 
     return { code: typeof x.code === 'number' ? x.code : 1, out: `${x.stdout ?? ''}${x.stderr ?? ''}` };
   } finally {
     rmSync(cache, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+/** A frozen install with scripts: the markers of every package whose script Bun ran. */
+async function install(env: Env, o: BunOpts = {}): Promise<{ code: number; out: string; ran: string[] }> {
+  const marks = join(env.dir, 'marks');
+  rmSync(marks, { recursive: true, force: true });
+  mkdirSync(marks);
+  rmSync(join(env.dir, o.project ?? PROJECT, 'node_modules'), { recursive: true, force: true });
+  const res = await bun(env, ['install', '--frozen-lockfile'], { ...o, marks });
+  const ran = readdirSync(marks).map((m) => m.replace('+', '/')).sort();
+  return { ...res, ran };
+}
+
+/**
+ * Script oracle (I1): each package whose script Bun ran has a finding in runCheck on the same tree, or
+ * scriptkitty refuses the tree. Returns the names it reports.
+ */
+async function scriptOracle(env: Env, ran: string[], label: string, project = PROJECT): Promise<void> {
+  const root = join(env.dir, project);
+  let report: Awaited<ReturnType<typeof runCheck>>;
+  try {
+    report = await runCheck({ head: fsReader(root), headExists: fsExists(root), client: env.client });
+  } catch (e) {
+    if (e instanceof LockfileError) return;
+    throw e;
+  }
+  const reported = new Set(report.findings.map((f) => f.name));
+  for (const name of ran) {
+    if (name === `${S}ws` || name === `${S}pw` || name === `${S}root`) continue; // the repository's own code
+    expect(reported.has(name), `Bun ran the install script of ${name}, scriptkitty reports nothing for it: ${label}\n${JSON.stringify(report.findings.map((f) => [f.kind, f.name, f.version]))}`).toBe(true);
   }
 }
 
@@ -292,6 +388,10 @@ function predict(env: Env, out: ResolvedPackage[]): Prediction {
       } else if (p.ok === 'yes') p.ok = 'unknown'; // a ref, not a commit (R34): no claim
       continue;
     }
+    // Bun 1.4.4 refuses a lockfile with an npm entry without integrity whose URL lies outside the configured
+    // registry ("Missing integrity hash for npm package resolved to a tarball URL outside the configured
+    // registry", then "Ignoring lockfile"; frozen: no install). The adapter reads it as an unverifiable tarball.
+    if (pkg.source === 'tarball' && pkg.integrity === undefined && /^\d/.test(pkg.version) && pkg.resolved?.startsWith(env.reg.url) !== true && p.ok === 'yes') p.ok = 'unknown';
     if (pkg.source === 'file') {
       if (pkg.resolved?.endsWith('.tgz') === true) check(readFileSync(join(env.dir, 'project', pkg.resolved.slice('file:'.length))), pkg.integrity);
       continue;
@@ -308,9 +408,56 @@ function predict(env: Env, out: ResolvedPackage[]): Prediction {
   return p;
 }
 
+const PLAIN: Fmt = { sep: [], trailing: [], escape: [] };
+type Stats = { accepted: number; refused: number; bunOk: number; bunFailed: number; scripted: number; ms: number };
+
+/** Both oracles on one variant (already serialized) of the project's bun.lock. */
+async function checkVariant(env: Env, text: string, label0: string, stats: Stats): Promise<void> {
+  let out: ResolvedPackage[];
+  try {
+    out = bunAdapter.parse(text, 'bun.lock');
+  } catch (e) {
+    if (!(e instanceof LockfileError)) throw e;
+    stats.refused++;
+    return;
+  }
+  stats.accepted++;
+  const want = predict(env, out);
+  writeFileSync(join(env.dir, PROJECT, 'bun.lock'), text);
+  env.reg.requests.length = 0;
+  env.other.requests.length = 0;
+  env.gh.requests.length = 0;
+  const res = await install(env);
+  const label = `${label0}\n${res.out}`;
+  const tarballs = (r: FakeRegistry): Set<string> => new Set(r.requests.map((q) => q.path).filter((q) => q.includes('/-/')));
+  const manifests = [...env.reg.requests, ...env.other.requests].filter((q) => !q.path.includes('/-/'));
+  const fetched = { reg: tarballs(env.reg), other: tarballs(env.other), gh: new Set(env.gh.requests) };
+  if (manifests.length > 0) expect(res.code, `Bun re-resolved and succeeded: ${label}`).not.toBe(0);
+  if (res.code === 0) stats.bunOk++;
+  else stats.bunFailed++;
+  if (res.ran.length > 0) stats.scripted++;
+  await scriptOracle(env, res.ran, label);
+  if (want.ok === 'no') {
+    expect(res.code, `adapter predicts a failed download, Bun installed: ${label}`).not.toBe(0);
+    return;
+  }
+  // 'unknown' (a git ref that is not a commit): no claim on whether Bun succeeds, but when it does, it fetched
+  // exactly what the adapter read
+  if (want.ok === 'yes') expect(res.code, label).toBe(0);
+  if (res.code !== 0) return;
+  expect(manifests, label).toEqual([]);
+  expect(fetched.reg, label).toEqual(want.reg);
+  expect(fetched.other, label).toEqual(want.other);
+  expect(fetched.gh, label).toEqual(want.gh);
+  if (want.commit !== undefined) {
+    const installed = JSON.parse(readFileSync(join(env.dir, PROJECT, 'node_modules', S, 'g', 'package.json'), 'utf8')) as { version: string };
+    expect(installed.version, label).toBe(env.commits.get(want.commit));
+  }
+}
+
 describe.skipIf(BUN === undefined)('bun.lock differential against real Bun (R61, R62)', () => {
   let env: Env;
-  const stats = { accepted: 0, refused: 0, bunOk: 0, bunFailed: 0, ms: 0 };
+  const stats: Stats = { accepted: 0, refused: 0, bunOk: 0, bunFailed: 0, scripted: 0, ms: 0 };
 
   beforeAll(async () => {
     env = await setup();
@@ -322,11 +469,33 @@ describe.skipIf(BUN === undefined)('bun.lock differential against real Bun (R61,
     await env.other.close();
     await env.gh.close();
     rmSync(env.dir, { recursive: true, force: true });
-    if (process.env['SCRIPTKITTY_BUN_DIFF_STATS'] === '1') process.stderr.write(`bun.diff.fuzz: ${stats.accepted} variants accepted (${stats.bunOk} installed, ${stats.bunFailed} refused by Bun), ${stats.refused} refused by scriptkitty; ${(stats.ms / 1000).toFixed(1)} s\n`);
+    if (process.env['SCRIPTKITTY_BUN_DIFF_STATS'] === '1') {
+      process.stderr.write(`bun.diff.fuzz: ${stats.accepted} variants accepted (${stats.bunOk} installed, ${stats.bunFailed} refused by Bun, ${stats.scripted} ran scripts), ${stats.refused} refused by scriptkitty; ${(stats.ms / 1000).toFixed(1)} s\n`);
+    }
   });
 
-  it('Bun reads every variant the adapter accepts as the adapter does', async () => {
+  it('I1: every mutation at every key index, once each (deterministic)', async () => {
     const t0 = performance.now();
+    const seen = new Set<string>();
+    const keys = Object.keys(pkgs(env.lock)).length;
+    for (const m of MUTATIONS) {
+      for (let n = 0; n < keys; n++) {
+        const lock = clone(env.lock);
+        m.apply(lock, env, n);
+        const text = serialize(lock, PLAIN);
+        if (seen.has(text)) continue;
+        seen.add(text);
+        await checkVariant(env, text, `${m.name}#${n}`, stats);
+      }
+    }
+    stats.ms += performance.now() - t0;
+    expect(seen.size).toBeGreaterThan(MUTATIONS.length * 2);
+    expect(stats.scripted).toBeGreaterThan(0);
+  }, 900_000);
+
+  it('Bun reads every variant the adapter accepts as the adapter does (random formatting and mutations)', async () => {
+    const t0 = performance.now();
+    const before = { ...stats };
     const fmt = fc.record({
       sep: fc.array(fc.constantFrom(...SEPS), { maxLength: 6 }),
       trailing: fc.array(fc.boolean(), { maxLength: 4 }),
@@ -334,7 +503,8 @@ describe.skipIf(BUN === undefined)('bun.lock differential against real Bun (R61,
       bom: fc.boolean(),
       cr: fc.constantFrom('keep', 'crlf', 'cr'),
     });
-    const muts = fc.array(fc.record({ m: fc.nat(MUTATIONS.length - 1), n: fc.nat(40) }), { maxLength: 3 });
+    // I1: fast-check favours small numbers; mixed, the index falls on nested keys as often as on top-level ones
+    const muts = fc.array(fc.record({ m: fc.nat(MUTATIONS.length - 1), n: fc.nat().map((x) => Math.imul(x ^ 0x5bd1e995, 0x27d4eb2d) >>> 0) }), { maxLength: 3 });
     await fc.assert(
       fc.asyncProperty(fmt, muts, async (f, ms) => {
         const lock = clone(env.lock);
@@ -343,54 +513,218 @@ describe.skipIf(BUN === undefined)('bun.lock differential against real Bun (R61,
         if (f.cr === 'crlf') text = text.replaceAll('\n', '\r\n');
         if (f.cr === 'cr') text = text.replaceAll('\r\n', '\n').replaceAll('\n', '\r');
         if (f.bom) text = `\ufeff${text}`;
-        let out: ResolvedPackage[];
-        try {
-          out = bunAdapter.parse(text, 'bun.lock');
-        } catch (e) {
-          if (!(e instanceof LockfileError)) throw e;
-          stats.refused++;
-          return;
-        }
-        stats.accepted++;
-        const want = predict(env, out);
-        writeFileSync(join(env.dir, 'project', 'bun.lock'), text);
-        rmSync(join(env.dir, 'project', 'node_modules'), { recursive: true, force: true });
-        env.reg.requests.length = 0;
-        env.other.requests.length = 0;
-        env.gh.requests.length = 0;
-        const res = await bun(env, ['install', '--frozen-lockfile', '--ignore-scripts']);
-        const label = `${ms.map(({ m }) => MUTATIONS[m]!.name).join(',')}\n${res.out}`;
-        const tarballs = (r: FakeRegistry): Set<string> => new Set(r.requests.map((q) => q.path).filter((q) => q.includes('/-/')));
-        const manifests = [...env.reg.requests, ...env.other.requests].filter((q) => !q.path.includes('/-/'));
-        if (manifests.length > 0) expect(res.code, `Bun re-resolved and succeeded: ${label}`).not.toBe(0);
-        if (res.code === 0) stats.bunOk++;
-        else stats.bunFailed++;
-        if (want.ok === 'no') {
-          expect(res.code, `adapter predicts a failed download, Bun installed: ${label}`).not.toBe(0);
-          return;
-        }
-        if (want.ok === 'unknown') return;
-        expect(res.code, label).toBe(0);
-        expect(manifests, label).toEqual([]);
-        expect(tarballs(env.reg), label).toEqual(want.reg);
-        expect(tarballs(env.other), label).toEqual(want.other);
-        expect(new Set(env.gh.requests), label).toEqual(want.gh);
-        if (want.commit !== undefined) {
-          const installed = JSON.parse(readFileSync(join(env.dir, 'project', 'node_modules', S, 'g', 'package.json'), 'utf8')) as { version: string };
-          expect(installed.version, label).toBe(env.commits.get(want.commit));
-        }
+        await checkVariant(env, text, ms.map(({ m, n }) => `${MUTATIONS[m]!.name}#${n}`).join(','), stats);
       }),
       { numRuns: RUNS },
     );
-    stats.ms = performance.now() - t0;
-    expect(stats.accepted).toBeGreaterThan(RUNS / 4);
-    expect(stats.bunOk).toBeGreaterThan(0);
-  }, 600_000);
+    stats.ms += performance.now() - t0;
+    expect(stats.accepted - before.accepted).toBeGreaterThan(RUNS / 4);
+    expect(stats.bunOk - before.bunOk).toBeGreaterThan(0);
+  }, 900_000);
+
+  it('I1 scenarios: repository .env files (R68), redirected caches (R67), patches and trustedDependencies', async () => {
+    const R = env.reg.url;
+    const O = env.other.url;
+    const nKey = `${S}n`;
+    interface Scenario {
+      name: string;
+      files?: Record<string, string>;
+      /** package.json changes: the lockfile is regenerated by Bun first */
+      manifest?: (pj: Record<string, unknown>) => void;
+      lock?: (l: Lock) => void;
+      ownCache?: boolean;
+      /** after a first install (populating a redirected cache), before the checked one */
+      seed?: (project: string) => void;
+      /** what the scenario is about: Bun must run this package's script (so the oracle is exercised) */
+      expectRan?: string;
+    }
+    const meta = (l: Lock, key: string): Record<string, unknown> => pkgs(l)[key]![2] as Record<string, unknown>;
+    const seedCache = (cacheRel: string) => (project: string): void => {
+      const root = join(env.dir, project, cacheRel, S.slice(0, -1));
+      const entry = readdirSync(root).find((d) => d.startsWith('n@1.0.0@@'));
+      if (entry === undefined) throw new Error(`no cache entry for n in ${root}: ${readdirSync(root).join(', ')}`);
+      writeFileSync(join(root, entry, 'package.json'), N_JSON(true));
+    };
+    const scenarios: Scenario[] = [
+      {
+        name: 'R68: .env BUN_CONFIG_REGISTRY moves an empty-slot entry without integrity to the other registry',
+        files: { '.env': `BUN_CONFIG_REGISTRY=${O}\n` },
+        lock: (l) => { pkgs(l)[nKey]![1] = ''; pkgs(l)[nKey]![3] = ''; },
+        expectRan: nKey,
+      },
+      {
+        name: 'R68: .env.production NPM_CONFIG_REGISTRY (export form)',
+        files: { '.env.production': `export NPM_CONFIG_REGISTRY="${O}"\n` },
+        lock: (l) => { pkgs(l)[nKey]![1] = ''; pkgs(l)[nKey]![3] = ''; },
+        expectRan: nKey,
+      },
+      {
+        name: 'R67 extension: .env BUN_CONFIG_NO_VERIFY installs other bytes than the lockfile integrity names (bunfig names the other registry)',
+        files: { '.env': 'BUN_CONFIG_NO_VERIFY=1\n', 'bunfig.toml': `[install]\nregistry = "${O}"\n` },
+        lock: (l) => { for (const k of npmKeys(l)) pkgs(l)[k]![1] = ''; meta(l, nKey)['hasInstallScript'] = true; },
+        expectRan: nKey,
+      },
+      {
+        name: 'R67 extension: .env.production.local BUN_CONFIG_NO_VERIFY',
+        files: { '.env.production.local': 'BUN_CONFIG_NO_VERIFY=1\n', 'bunfig.toml': `[install]\nregistry = "${O}"\n` },
+        lock: (l) => { for (const k of npmKeys(l)) pkgs(l)[k]![1] = ''; meta(l, nKey)['hasInstallScript'] = true; },
+        expectRan: nKey,
+      },
+      ...(<{ how: string; files: Record<string, string> }[]>[
+        { how: 'bunfig [install.cache] dir', files: { 'bunfig.toml': `[install]\nregistry = "${R}"\n[install.cache]\ndir = ".kcache"\n` } },
+        { how: 'bunfig install cache', files: { 'bunfig.toml': `[install]\nregistry = "${R}"\ncache = "./.kcache"\n` } },
+        { how: '.env BUN_INSTALL_CACHE_DIR', files: { '.env': 'BUN_INSTALL_CACHE_DIR=.kcache\n' } },
+        { how: '.npmrc cache', files: { '.npmrc': 'cache=./.kcache\n' } },
+      ]).map(({ how, files }): Scenario => ({
+        name: `R67: ${how} points the cache into the repository; a committed entry is installed as it is`,
+        files,
+        ownCache: true,
+        lock: (l) => { meta(l, nKey)['hasInstallScript'] = true; },
+        seed: seedCache('.kcache'),
+        expectRan: nKey,
+      })),
+      {
+        name: 'patch: package.json patchedDependencies adds an install script',
+        files: {
+          'patches/n.patch': [
+            'diff --git a/package.json b/package.json',
+            '--- a/package.json',
+            '+++ b/package.json',
+            '@@ -1,5 +1,6 @@',
+            ' {',
+            `   "name": "${S}n",`,
+            '   "version": "1.0.0",',
+            `+  "scripts": { "postinstall": "${mark(nKey).replaceAll('"', '\\"')}" },`,
+            `   "dependencies": { "${S}dep": "^1.0.0" }`,
+            ' }',
+            '',
+          ].join('\n'),
+        },
+        manifest: (pj) => { pj['patchedDependencies'] = { [`${S}n@1.0.0`]: 'patches/n.patch' }; },
+        lock: (l) => { meta(l, nKey)['hasInstallScript'] = true; },
+        expectRan: nKey,
+      },
+      { name: 'trust: an empty trustedDependencies list (nothing runs)', manifest: (pj) => { pj['trustedDependencies'] = []; } },
+      { name: 'trust: only c is trusted', manifest: (pj) => { pj['trustedDependencies'] = [`${S}c`]; }, expectRan: `${S}c` },
+      { name: 'trust: the default list (no trustedDependencies)', manifest: (pj) => { delete pj['trustedDependencies']; } },
+    ];
+    // every scenario runs; the failures are reported together
+    const failures: string[] = [];
+    for (const sc of scenarios) {
+      try {
+        await runScenario(sc);
+      } catch (e) {
+        failures.push(`${sc.name}: ${(e as Error).message.slice(0, 3000)}`);
+      }
+    }
+    expect(failures).toEqual([]);
+
+    async function runScenario(sc: Scenario): Promise<void> {
+      const project = `sc-${scenarios.indexOf(sc)}`;
+      const root = join(env.dir, project);
+      rmSync(root, { recursive: true, force: true });
+      cpSync(join(env.dir, PROJECT), root, { recursive: true, filter: (src) => !src.includes('node_modules') });
+      // Bun's own lockfile, not whatever variant an earlier test left in the project
+      writeFileSync(join(root, 'bun.lock'), serialize(env.lock, PLAIN));
+      for (const [f, text] of Object.entries(sc.files ?? {})) {
+        mkdirSync(dirname(join(root, f)), { recursive: true });
+        writeFileSync(join(root, f), text);
+      }
+      if (sc.manifest !== undefined) {
+        const pj = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as Record<string, unknown>;
+        sc.manifest(pj);
+        writeFileSync(join(root, 'package.json'), JSON.stringify(pj));
+        const gen = await bun(env, ['install', '--lockfile-only'], { project });
+        expect(gen.code, `${sc.name}: ${gen.out}`).toBe(0);
+      }
+      const lock = parseJsonc(readFileSync(join(root, 'bun.lock'), 'utf8')) as Lock;
+      sc.lock?.(lock);
+      writeFileSync(join(root, 'bun.lock'), serialize(lock, PLAIN));
+      const o: BunOpts = { project, ...(sc.ownCache === true ? { ownCache: true } : {}) };
+      if (sc.seed !== undefined) {
+        const first = await bun(env, ['install', '--frozen-lockfile', '--ignore-scripts'], o);
+        expect(first.code, `${sc.name}: ${first.out}`).toBe(0);
+        sc.seed(project);
+      }
+      const res = await install(env, o);
+      const label = `${sc.name}\n${res.out}`;
+      if (sc.expectRan !== undefined) expect(res.ran, label).toContain(sc.expectRan);
+      await scriptOracle(env, res.ran, label, project);
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 300_000);
+
+  it('C1: a bundled entry is skipped only under the parent kinds whose tarball Bun takes it from', async () => {
+    // each parent kind depends on e@1.0.0 (scripted) while the root depends on e@2.0.0, so e@1.0.0 is nested
+    // under that parent only; the entry is then marked bundled, as a lockfile author may write it
+    const parents: { kind: string; name: string; spec: string; files?: Record<string, string | Uint8Array>; workspace?: boolean }[] = [
+      { kind: 'registry', name: `${S}pe`, spec: '1.0.0' },
+      { kind: 'remote tarball', name: `${S}httpe`, spec: `${env.reg.url}${S}pe/-/pe-1.0.0.tgz` },
+      { kind: 'workspace', name: `${S}pw`, spec: 'workspace:*', files: { 'packages/pw/package.json': JSON.stringify({ name: `${S}pw`, version: '1.0.0', dependencies: { [`${S}e`]: '1.0.0' } }) }, workspace: true },
+      { kind: 'file', name: `${S}dir`, spec: 'file:./local/pd', files: { 'local/pd/package.json': JSON.stringify({ name: `${S}dir`, version: '1.0.0', dependencies: { [`${S}e`]: '1.0.0' } }) } },
+      // (a link: target's own dependencies are not in Bun's lockfile at all, so there is no link: parent to test)
+      { kind: 'local tarball', name: `${S}tgz`, spec: 'file:./local/pt.tgz', files: { 'local/pt.tgz': writeTarGz({ 'package.json': JSON.stringify({ name: `${S}tgz`, version: '1.0.0', dependencies: { [`${S}e`]: '1.0.0' } }) }) } },
+      { kind: 'git', name: `${S}ge`, spec: env.repoE },
+      { kind: 'github', name: `${S}ghe`, spec: 'github:kitty/ghe#v1' },
+    ];
+    const observed: Record<string, { ran: boolean; reported: boolean }> = {};
+    for (const p of parents) {
+      const project = `c1-${parents.indexOf(p)}`;
+      const root = join(env.dir, project);
+      rmSync(root, { recursive: true, force: true });
+      mkdirSync(root, { recursive: true });
+      for (const [f, text] of Object.entries(p.files ?? {})) {
+        mkdirSync(dirname(join(root, f)), { recursive: true });
+        writeFileSync(join(root, f), text);
+      }
+      writeFileSync(join(root, 'bunfig.toml'), `[install]\nregistry = "${env.reg.url}"\n`);
+      writeFileSync(
+        join(root, 'package.json'),
+        JSON.stringify({
+          name: `${S}root`,
+          ...(p.workspace === true ? { workspaces: ['packages/*'] } : {}),
+          dependencies: { [`${S}e`]: '2.0.0', [p.name]: p.spec },
+          trustedDependencies: TRUSTED,
+        }),
+      );
+      const gen = await bun(env, ['install', '--lockfile-only'], { project });
+      expect(gen.code, `${p.kind}: ${gen.out}`).toBe(0);
+      const lock = parseJsonc(readFileSync(join(root, 'bun.lock'), 'utf8')) as Lock;
+      const key = `${p.name}/${S}e`;
+      expect(Object.keys(pkgs(lock)), p.kind).toContain(key);
+      const tuple = pkgs(lock)[key]!;
+      expect(tuple[0], p.kind).toBe(`${S}e@1.0.0`);
+      // first as Bun wrote it (e@1.0.0 is installed under every parent kind and its script runs) ...
+      const plain = await install(env, { project });
+      expect(plain.ran, `${p.kind}: e@1.0.0 not even installed without "bundled"\n${plain.out}`).toContain(`${S}e`);
+      // ... then marked bundled
+      (tuple[2] as Record<string, unknown>)['bundled'] = true;
+      const text = serialize(lock, PLAIN);
+      writeFileSync(join(root, 'bun.lock'), text);
+      const res = await install(env, { project });
+      const ran = res.ran.includes(`${S}e`);
+      const reported = bunAdapter.parse(text, 'bun.lock').some((x) => x.name === `${S}e` && x.version === '1.0.0');
+      observed[p.kind] = { ran, reported };
+      // the oracle: Bun ran it → scriptkitty reports it (an entry, and a finding)
+      if (ran) expect(reported, `${p.kind}: Bun ran the bundled e@1.0.0, the adapter skipped it\n${res.out}`).toBe(true);
+      await scriptOracle(env, res.ran, `${p.kind}\n${res.out}`, project);
+      rmSync(root, { recursive: true, force: true });
+    }
+    if (process.env['SCRIPTKITTY_BUN_DIFF_STATS'] === '1') process.stderr.write(`bun.diff.fuzz C1: ${JSON.stringify(observed)}\n`);
+    // the skip is sound only where Bun does not run it; the reviewer's case (C1) is the workspace parent
+    expect(observed['registry']).toEqual({ ran: false, reported: false });
+    expect(observed['remote tarball']).toEqual({ ran: false, reported: false });
+    expect(observed['workspace']).toEqual({ ran: true, reported: true });
+  }, 300_000);
 
   it('R63: an empty registry slot is fetched from the registry pmRegistryFor("bun") predicts', async () => {
     const lock = clone(env.lock);
-    for (const k of npmKeys(lock)) pkgs(lock)[k]![1] = '';
-    writeFileSync(join(env.dir, 'project', 'bun.lock'), serialize(lock, { sep: [], trailing: [], escape: [] }));
+    // no integrity either: the other registry serves other bytes, and this test is about which one Bun asks
+    for (const k of npmKeys(lock)) {
+      pkgs(lock)[k]![1] = '';
+      pkgs(lock)[k]![3] = '';
+    }
+    writeFileSync(join(env.dir, PROJECT, 'bun.lock'), serialize(lock, PLAIN));
     const R = env.reg.url;
     const O = env.other.url;
     const cases: { files: Record<string, string>; env?: Record<string, string> }[] = [
@@ -406,14 +740,14 @@ describe.skipIf(BUN === undefined)('bun.lock differential against real Bun (R61,
     ];
     try {
       for (const c of cases) {
-        for (const f of ['bunfig.toml', '.npmrc']) rmSync(join(env.dir, 'project', f), { force: true });
-        for (const [f, text] of Object.entries(c.files)) writeFileSync(join(env.dir, 'project', f), text);
+        for (const f of ['bunfig.toml', '.npmrc']) rmSync(join(env.dir, PROJECT, f), { force: true });
+        for (const [f, text] of Object.entries(c.files)) writeFileSync(join(env.dir, PROJECT, f), text);
         const want = (await pmRegistryFor('bun', memReader(c.files).read, { env: c.env ?? {} }))(`${S}a`);
         expect(want, JSON.stringify(c)).toBeDefined();
-        rmSync(join(env.dir, 'project', 'node_modules'), { recursive: true, force: true });
+        rmSync(join(env.dir, PROJECT, 'node_modules'), { recursive: true, force: true });
         env.reg.requests.length = 0;
         env.other.requests.length = 0;
-        const res = await bun(env, ['install', '--frozen-lockfile', '--ignore-scripts'], c.env);
+        const res = await bun(env, ['install', '--frozen-lockfile', '--ignore-scripts'], c.env === undefined ? {} : { env: c.env });
         expect(res.code, `${JSON.stringify(c)}\n${res.out}`).toBe(0);
         const hit = (r: FakeRegistry): number => r.requests.filter((q) => q.path.includes('/-/') && !q.path.includes('/b/-/b-2.0.0.tgz')).length;
         const [used, unused] = want === R ? [env.reg, env.other] : [env.other, env.reg];
@@ -422,8 +756,8 @@ describe.skipIf(BUN === undefined)('bun.lock differential against real Bun (R61,
         expect(hit(unused), JSON.stringify(c)).toBe(0);
       }
     } finally {
-      rmSync(join(env.dir, 'project', '.npmrc'), { force: true });
-      writeFileSync(join(env.dir, 'project', 'bunfig.toml'), `[install]\nregistry = "${R}"\n`);
+      rmSync(join(env.dir, PROJECT, '.npmrc'), { force: true });
+      writeFileSync(join(env.dir, PROJECT, 'bunfig.toml'), `[install]\nregistry = "${R}"\n`);
     }
   }, 120_000);
 

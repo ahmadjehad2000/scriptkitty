@@ -23,7 +23,7 @@ import { BinaryLockfileError, detectLockfiles } from '../lockfiles/detect.js';
 import { LockfileError, NoLockfileError, type LockfileAdapter } from '../lockfiles/types.js';
 import type { RegistryClient } from '../registry/client.js';
 import { hasSri } from '../registry/integrity.js';
-import { pmRegistryFor, pmTarballUrl, sameRegistry, underRegistry, type MachineRegistryConfig, type RegistryOf } from '../registry/effective.js';
+import { pmInstallRedirect, pmRegistryFor, pmTarballUrl, sameRegistry, underRegistry, type MachineRegistryConfig, type RegistryOf } from '../registry/effective.js';
 import type { DirEntry, ReadFile } from '../util/fsread.js';
 import { quoteClip } from '../util/lines.js';
 import { VERSION } from '../version.js';
@@ -85,11 +85,10 @@ async function loadHead(o: { head: ReadFile; headExists: Exists; lockfile?: stri
       throw new UsageError(`lockfile ${quoteClip(want)} not found; detected: ${all.map((p) => quoteClip(p)).join(', ')}`);
     }
   }
-  const pkgs = await resolveEffectiveRegistries(
-    await resolveLocalShadows(await parseAll(found, o.head), o.head),
+  const pkgs = await applyInstallRedirects(
+    await resolveEffectiveRegistries(await resolveLocalShadows(await parseAll(found, o.head), o.head), found, o.head, o.client, o.machine),
     found,
     o.head,
-    o.client,
     o.machine,
   );
   const approvals = await readApprovals(pmsOf(found), o.head);
@@ -284,6 +283,28 @@ export async function resolveEffectiveRegistries(
       return out;
     }),
   );
+}
+
+/**
+ * R67: when the head tree points a package manager's cache, store or global dir somewhere it can fill
+ * (pmInstallRedirect), every entry of that package manager is UNVERIFIABLE and cannot be pinned: what it installs
+ * is whatever the redirected directory holds. Workspace and link entries are the repository's own code.
+ */
+async function applyInstallRedirects(
+  pkgs: ResolvedPackage[],
+  lockfiles: { path: string; adapter: LockfileAdapter }[],
+  read: ReadFile,
+  machine: MachineRegistryConfig | undefined,
+): Promise<ResolvedPackage[]> {
+  const why = new Map<string, string | undefined>();
+  for (const l of lockfiles) why.set(l.path, await pmInstallRedirect(l.adapter.pm, read, machine));
+  return pkgs.map((pkg) => {
+    const note = why.get(pkg.lockfile);
+    if (note === undefined || pkg.source === 'workspace' || pkg.source === 'link') return pkg;
+    const out: ResolvedPackage = { ...pkg, unpinnable: note, registryNote: pkg.registryNote === undefined ? note : `${pkg.registryNote}; ${note}` };
+    if (out.source === 'registry') out.source = 'tarball';
+    return out;
+  });
 }
 
 const pmsOf = (ls: { adapter: LockfileAdapter }[]): PmId[] => [...new Set(ls.map((l) => l.adapter.pm))];

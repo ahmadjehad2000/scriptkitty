@@ -8,6 +8,7 @@ import { readApprovals } from '../../src/approvals/index.js';
 import { yamlSectionKeyLines } from '../../src/util/lines.js';
 import { UsageError } from '../../src/core/model.js';
 import { runCheck } from '../../src/core/engine.js';
+import { pmInstallRedirect } from '../../src/registry/effective.js';
 import { createRegistryClient } from '../../src/registry/client.js';
 import { loadRegistryConfigFromDisk } from '../../src/registry/config.js';
 import { startFakeRegistry } from '../fake-registry/server.js';
@@ -426,6 +427,34 @@ describe('pnpm: what the registry config can and cannot change (R57, R59)', () =
     } finally {
       await good.close();
       await evil.close();
+    }
+  });
+
+  it('R67 (C3): a store-dir or virtual-store-dir set by the repository makes every pnpm entry unverifiable and unpinnable', async () => {
+    const good = await startFakeRegistry(EVIL);
+    try {
+      const lockfile = lockText(good.dist(`${S}sh`, '1.0.0').integrity);
+      const plain = memReader({ 'package.json': PJ, 'pnpm-lock.yaml': lockfile, '.npmrc': `registry=${good.url}\n` });
+      const r0 = await runCheck({ head: plain.read, headExists: plain.exists, client: await clientFor(plain.read) });
+      expect(r0.findings.map((f) => f.kind)).toEqual(['PENDING']);
+      const extras: Record<string, string>[] = [
+        { '.npmrc': `registry=${good.url}\nstore-dir=.pnpm-store\n` },
+        { '.npmrc': `registry=${good.url}\nvirtual-store-dir = vs\n` },
+        { '.npmrc': `registry=${good.url}\n`, 'pnpm-workspace.yaml': 'packages: []\nstoreDir: ./.store\n' },
+        { '.npmrc': `registry=${good.url}\n`, 'pnpm-workspace.yaml': 'virtualStoreDir: vs\n' },
+      ];
+      for (const extra of extras) {
+        const m = memReader({ 'package.json': PJ, 'pnpm-lock.yaml': lockfile, ...extra });
+        const report = await runCheck({ head: m.read, headExists: m.exists, client: await clientFor(m.read) });
+        expect(report.findings.map((f) => [f.kind, f.name, f.detail]), JSON.stringify(extra)).toEqual([
+          ['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/cannot be pinned; package-manager cache redirected into the repository/)],
+        ]);
+      }
+      // npm is exempt: cacache re-verifies the SRI of whatever its cache holds
+      const npmCache = await pmInstallRedirect('npm', memReader({ '.npmrc': 'cache=./c\n' }).read, { env: {} });
+      expect(npmCache).toBeUndefined();
+    } finally {
+      await good.close();
     }
   });
 

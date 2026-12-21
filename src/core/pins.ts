@@ -217,7 +217,7 @@ const sourceRef = (pkg: ResolvedPackage): string | undefined =>
 
 /** R58: a source pin covers an entry only for the same ref and the same content id (both absent, or equal). */
 export function isSourcePinned(p: PinFile, pkg: ResolvedPackage): boolean {
-  if (!has(p.sources, pkg.name)) return false;
+  if (pkg.unpinnable !== undefined || !has(p.sources, pkg.name)) return false;
   const s = p.sources[pkg.name]!;
   const ref = sourceRef(pkg);
   return ref !== undefined && s.source === pkg.source && s.ref === ref && s.contentId === pkg.contentId;
@@ -251,6 +251,7 @@ export function addPin(p: PinFile, a: Analyzed, now: Date, note?: string): PinFi
     (out.registry[pkg.name] ??= []).push(entry);
     return out;
   }
+  if (pkg.unpinnable !== undefined) throw new UsageError(`cannot pin ${key(`${pkg.name}@${pkg.version}`)}: ${pkg.unpinnable}`);
   const ref = sourceRef(pkg);
   if (ref === undefined && pkg.source === 'git') {
     throw new UsageError(`mutable git ref cannot be pinned: ${key(`${pkg.name}@${pkg.version}`)}`);

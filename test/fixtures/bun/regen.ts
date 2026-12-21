@@ -21,6 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { startFakeRegistry, type FakePkg } from '../../fake-registry/server.js';
 import { writeTarGz } from '../../helpers/tar-write.js';
+import { isolatedEnv } from '../../helpers/bun-env.js';
 
 const S = '@kitty-fixture/';
 export const BUN_FIXTURE_DIR = join(dirname(fileURLToPath(import.meta.url)), 'adapter');
@@ -125,17 +126,7 @@ export async function regenerateBunFixture(): Promise<string> {
     put(PATCH_FILE, patch);
     put('bunfig.toml', `[install]\nregistry = "${r.url}"\n`);
     // the fake registry runs in this process: spawn asynchronously, and keep proxies away from 127.0.0.1
-    const env = {
-      ...process.env,
-      HTTP_PROXY: '',
-      HTTPS_PROXY: '',
-      http_proxy: '',
-      https_proxy: '',
-      NO_PROXY: '127.0.0.1',
-      GITHUB_API_URL: `http://127.0.0.1:${(gh.address() as AddressInfo).port}`,
-      BUN_INSTALL_CACHE_DIR: join(dir, '.cache'),
-      DO_NOT_TRACK: '1',
-    };
+    const env = regenEnv(dir, `http://127.0.0.1:${(gh.address() as AddressInfo).port}`);
     await run('bun', ['install', '--lockfile-only'], { cwd: dir, env, encoding: 'utf8' });
     const port = new URL(r.url).port;
     const lock = readFileSync(join(dir, 'bun.lock'), 'utf8')
@@ -155,3 +146,23 @@ export async function regenerateBunFixture(): Promise<string> {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+/**
+ * m3: the environment of the regen's Bun child: none of the caller's npm/Bun install config (isolatedEnv), its own
+ * HOME (no ~/.npmrc or ~/.bunfig.toml), its own cache, and no proxy for the in-process fake registry.
+ */
+export function regenEnv(dir: string, githubApiUrl: string): Record<string, string | undefined> {
+  return {
+    ...isolatedEnv(),
+    HOME: dir,
+    HTTP_PROXY: '',
+    HTTPS_PROXY: '',
+    http_proxy: '',
+    https_proxy: '',
+    NO_PROXY: '127.0.0.1',
+    GITHUB_API_URL: githubApiUrl,
+    BUN_INSTALL_CACHE_DIR: join(dir, '.cache'),
+    DO_NOT_TRACK: '1',
+  };
+}
+

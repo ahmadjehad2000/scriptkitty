@@ -28,6 +28,11 @@ export interface ResolvedPackage {
    * scriptkitty checks, or one it cannot tell) or a Bun patch applied at install. Shown in the finding.
    */
   registryNote?: string;
+  /**
+   * Why no pin can cover this entry (R67, Bun C4): what the package manager installs is bound by nothing a pin
+   * can name. Such an entry is a non-registry entry that stays UNVERIFIABLE; `addPin` refuses it.
+   */
+  unpinnable?: string;
 }
 
 export type ScriptName = 'preinstall' | 'install' | 'postinstall';

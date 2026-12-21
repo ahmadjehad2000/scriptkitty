@@ -2,6 +2,7 @@ import * as path from 'node:path';
 import { sha256Hex } from '../core/canonical.js';
 import { UsageError, type ResolvedPackage, type Source } from '../core/model.js';
 import type { ReadFile } from '../util/fsread.js';
+import { hasSri } from '../registry/integrity.js';
 import { parseJsonc } from '../util/jsonc.js';
 import { objectKeyLines, quoteClip } from '../util/lines.js';
 import { LockfileError, type LockfileAdapter } from './types.js';
@@ -164,7 +165,11 @@ export const bunAdapter: LockfileAdapter = {
       const seen = byIdent.get(ident);
       if (seen === undefined) byIdent.set(ident, same);
       else if (seen !== same) throw bad(`repeats the ident ${quoteClip(ident)} of an earlier entry with a different tuple (Bun reads only the first)`);
-      if (t.meta?.['bundled'] === true && names.length > 1) continue; // ships inside its parent; Bun runs nothing
+      // C1: a bundled entry ships inside its parent's tarball, so Bun neither fetches it nor runs its scripts, but
+      // only when that parent is a registry or remote tarball (verified against the real Bun 1.4.4 for each
+      // parent kind). Under a workspace member Bun downloads it and runs its script; under anything else it is
+      // reported too (more findings, never fewer).
+      if (t.meta?.['bundled'] === true && names.length > 1 && shippedByParent(packages, names)) continue;
       const pkg: ResolvedPackage = {
         name: t.name,
         version: t.version,
@@ -183,6 +188,19 @@ export const bunAdapter: LockfileAdapter = {
   },
   refine: refinePatches,
 };
+
+/**
+ * The direct parent entry (the key without its last name) resolves to a registry version or a remote tarball:
+ * the parents whose tarball ships a bundled dependency. Every entry is validated on its own, so only the
+ * parent's resolution is looked at here.
+ */
+function shippedByParent(packages: Record<string, unknown>, names: string[]): boolean {
+  const parent = packages[names.slice(0, -1).join('/')];
+  const ident = Array.isArray(parent) ? parent[0] : undefined;
+  const id = typeof ident === 'string' ? splitIdent(ident) : undefined;
+  if (id === undefined) return false;
+  return SEMVER.test(id.res) || ((id.res.startsWith('http://') || id.res.startsWith('https://')) && REMOTE_TARBALL.test(id.res));
+}
 
 /** A tuple as JSON with `bundled` left out of its metadata: what two entries of one ident must share. */
 function sameIdentForm(raw: unknown[]): string {
@@ -357,13 +375,13 @@ async function refinePatches(pkgs: ResolvedPackage[], read: ReadFile, lockfilePa
     if (list === undefined || p.source === 'workspace') return p;
     const out: ResolvedPackage = {
       ...p,
-      // a source pin needs a ref: the integrity when there is one, else this
-      resolved: p.resolved ?? `${p.name}@${p.version}`,
       source: 'file',
       hasInstallScript: 'unknown',
       contentId: `patch:${list.length === 1 ? list[0]!.hash : sha256Hex(list.map((x) => x.hash).sort().join('\n'))}`,
       registryNote: `patched at install by ${list.map((x) => quoteClip(x.file)).join(', ')} (package.json#patchedDependencies)`,
     };
+    // C4: without an SRI the bytes Bun patches come from whatever registry its config names; nothing pins them
+    if (!hasSri(p.integrity)) out.unpinnable = 'patched, and no SRI integrity in the lockfile pins the bytes the patch applies to';
     return out;
   });
 }

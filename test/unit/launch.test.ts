@@ -79,6 +79,11 @@ describe('launchTargets', () => {
       ['node node_modules/x/i.js', opq()],
       ['node "a.js', opq()],
       ['node a.js | tee l', opq()],
+      ['node a.js\u00a0b.js', opq()],
+      ['node\u00a0a.js', opq()],
+      ['node a.js\u2003b.js', opq()],
+      ['node a.js\fb.js', opq()],
+      ['node a\u0000.js', opq()],
     ])('%s', (input, expected) => {
       expect(t(input)).toEqual(expected);
     });

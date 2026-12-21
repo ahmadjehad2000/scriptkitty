@@ -51,7 +51,7 @@ function tokenize(s: string): Token[] | null {
     } else if (ch === '"' || ch === "'") {
       quote = ch;
       has = true;
-    } else if (/\s/.test(ch)) flush();
+    } else if (ch === ' ' || ch === '\t') flush();
     else {
       if (/[$*?[\]{}~]/.test(ch)) bad = true;
       cur += ch;
@@ -84,6 +84,7 @@ function skipFlags(args: string[], i: number, allowed: (f: string) => boolean): 
 }
 
 function analyzeSegment(text: string): Segment {
+  if (/[^\x20-\x7e\t]/.test(text)) return OPAQUE;
   const toks = tokenize(text);
   if (toks === null) return OPAQUE;
   if (toks.length === 0) return NONE;

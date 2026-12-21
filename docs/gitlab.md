@@ -12,8 +12,8 @@ tarballs to fingerprint their install scripts.
 **Read [Trust model](#trust-model) before relying on the job's result.** In a merge request pipeline, the job
 result alone is not a tamper-proof merge gate.
 
-> **Not released yet.** There are no release binaries yet, so there is no `SCRIPTKITTY_SHA256` to set and the job
-> fails closed. The template works once the first release exists.
+> **Released on GitHub.** The release binaries are on GitHub Releases. Set `SCRIPTKITTY_SHA256` from the release's
+> `SHA256SUMS`; without it the job fails closed.
 
 ## Quick start
 
@@ -31,7 +31,7 @@ result alone is not a tamper-proof merge gate.
 
    scriptkitty:
      variables:
-       SCRIPTKITTY_VERSION: "0.1.0"
+       SCRIPTKITTY_VERSION: "0.1.1"
        SCRIPTKITTY_SHA256: "<64 hex digits>"
    ```
 
@@ -123,7 +123,7 @@ instance. Treat the job log as the source that always works.
 
 | Variable | Default | |
 |---|---|---|
-| `SCRIPTKITTY_VERSION` | `0.1.0` | Release to download. Change it together with `SCRIPTKITTY_SHA256`. |
+| `SCRIPTKITTY_VERSION` | `0.1.1` | Release to download. Change it together with `SCRIPTKITTY_SHA256`. |
 | `SCRIPTKITTY_SHA256` | none (required) | SHA-256 of that release's `scriptkitty-linux-x64`. |
 | `SCRIPTKITTY_FAIL_ON` | empty | A `--fail-on` list, such as `changed,new,unverifiable`. When set, it is passed through and the job stops being `allow_failure`. |
 | `SCRIPTKITTY_DEEP` | empty | `true` passes `--deep` to every check: every registry tarball is downloaded, whatever the lockfile and the registry manifest say. Entries the merge request adds or changes are downloaded either way. Any value but `true`, `false` or empty fails the job. |
@@ -148,7 +148,7 @@ Every release publishes `SHA256SUMS` with a build provenance attestation. On a t
 against the attestation, then take the digest from the `scriptkitty-linux-x64` line:
 
 ```sh
-gh release download v0.1.0 --repo ahmadjehad2000/scriptkitty --pattern SHA256SUMS
+gh release download v0.1.1 --repo ahmadjehad2000/scriptkitty --pattern SHA256SUMS
 gh attestation verify SHA256SUMS --repo ahmadjehad2000/scriptkitty
 grep ' scriptkitty-linux-x64$' SHA256SUMS
 ```

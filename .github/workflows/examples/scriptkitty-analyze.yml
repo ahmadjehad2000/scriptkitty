@@ -26,7 +26,7 @@ jobs:
           persist-credentials: false
       # Before any install step: scriptkitty reads lockfiles and git only, and an install could change what it reads.
       - id: sk
-        uses: ahmadjehad2000/scriptkitty/action@<pin-a-release-sha> # v0.1.0
+        uses: ahmadjehad2000/scriptkitty/action@<pin-a-release-sha> # v0.1.1
         with:
           mode: analyze
       - if: always() && steps.sk.outputs.findings != '' && github.event.pull_request.head.repo.full_name == github.repository

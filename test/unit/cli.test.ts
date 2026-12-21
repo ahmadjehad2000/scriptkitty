@@ -983,7 +983,7 @@ describe('usage', () => {
 
   it('--version and --help', async () => {
     const dir = newDir('usage');
-    expect(await run(['--version'], { cwd: dir })).toEqual({ code: 0, out: '0.1.0\n', err: '' });
+    expect(await run(['--version'], { cwd: dir })).toEqual({ code: 0, out: '0.1.1\n', err: '' });
     const help = await run(['--help'], { cwd: dir });
     expect(help.code).toBe(0);
     for (const w of ['check', 'init', 'approve', 'revoke', 'explain', '--base-lockfile', '--deep', '--output']) expect(help.out).toContain(w);

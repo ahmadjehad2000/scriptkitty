@@ -53,14 +53,14 @@ describe('template shape', () => {
     expect(merged['cache']).toEqual([]);
     expect(String(merged['image'])).toMatch(/^buildpack-deps:bookworm-scm@sha256:[0-9a-f]{64}$/);
     expect(merged['script']).toEqual(job['script']);
-    expect((merged['variables'] as Record<string, string>)['SCRIPTKITTY_VERSION']).toBe('0.1.0');
+    expect((merged['variables'] as Record<string, string>)['SCRIPTKITTY_VERSION']).toBe('0.1.1');
     // The model does apply defaults to a job that does not opt out.
     expect(effectiveJob(project, 'build')['before_script']).toEqual(['npm ci']);
     expect(effectiveJob(project, 'build')['cache']).toEqual({ paths: ['node_modules/'] });
   });
 
   it('pins the version, fetches full history, and does not default SCRIPTKITTY_SHA256 (it would shadow a global value)', () => {
-    expect(job['variables']).toEqual({ GIT_DEPTH: '0', SCRIPTKITTY_VERSION: '0.1.0' });
+    expect(job['variables']).toEqual({ GIT_DEPTH: '0', SCRIPTKITTY_VERSION: '0.1.1' });
   });
 
   it('uploads the code quality report from the fresh output directory, also on failure', () => {
@@ -229,7 +229,7 @@ describe.skipIf(process.platform === 'win32')('template script, run against a fa
       CI_PROJECT_DIR: project,
       CI_PIPELINE_SOURCE: 'merge_request_event',
       CI_MERGE_REQUEST_DIFF_BASE_SHA: BASE,
-      SCRIPTKITTY_VERSION: '0.1.0',
+      SCRIPTKITTY_VERSION: '0.1.1',
       FAKE_LOG: log,
       FAKE_SCRIPTKITTY: join(root, 'binary'),
     };
@@ -248,7 +248,7 @@ describe.skipIf(process.platform === 'win32')('template script, run against a fa
     const r = runJob({ ...env, SCRIPTKITTY_SHA256: DIGEST });
     expect(r.stderr).not.toContain('FAILED');
     expect(r.status).toBe(0);
-    expect(readLog(log, 'curl.log')).toEqual(['https://github.com/ahmadjehad2000/scriptkitty/releases/download/v0.1.0/scriptkitty-linux-x64']);
+    expect(readLog(log, 'curl.log')).toEqual(['https://github.com/ahmadjehad2000/scriptkitty/releases/download/v0.1.1/scriptkitty-linux-x64']);
     const dirs = readdirSync(project).filter((n) => n.startsWith('.scriptkitty.'));
     expect(dirs).toHaveLength(1);
     expect(dirs[0]).toMatch(/^\.scriptkitty\.[A-Za-z0-9]{6}$/);

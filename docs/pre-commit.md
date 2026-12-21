@@ -25,7 +25,7 @@ Add the hook to `.pre-commit-config.yaml`. Pin `rev` to a commit SHA, not a tag,
 ```yaml
 repos:
   - repo: https://github.com/ahmadjehad2000/scriptkitty
-    rev: <40-hex commit sha>  # frozen: v0.1.0
+    rev: <40-hex commit sha>  # frozen: v0.1.1
     hooks:
       - id: scriptkitty
       - id: scriptkitty-warm-cache

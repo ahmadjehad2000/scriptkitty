@@ -4,8 +4,9 @@ scriptkitty runs on Node.js 20 or newer, on Bun 1.x and on Deno 2.x, and as a st
 them. Every way runs the same CLI with the same arguments and exit codes. Whichever you use, run scriptkitty
 **before** any install: it reads the lockfile and the registry, and it never installs packages or runs their code.
 
-> **Not released yet.** The npm package, the release binaries and the commands that download them below work after
-> the first release. Until then, run scriptkitty from source as the [README](../README.md#quickstart) shows.
+> **The npm package is not published yet.** The release binaries are on GitHub Releases, so the download commands
+> below work. The `npm`/`npx`-style commands work only after the npm package is published. Until then, use a binary
+> or run from source as the [README](../README.md#quickstart) shows.
 
 | Way | Needs | Use it for |
 |---|---|---|
@@ -55,7 +56,7 @@ Deno runs scriptkitty from npm with only the permissions it needs. Never use `-A
 ```sh
 deno run --no-config --no-prompt \
   --allow-read --allow-env --allow-sys=homedir --allow-run=git --allow-net=registry.npmjs.org \
-  npm:scriptkitty@0.1.0 check
+  npm:scriptkitty@0.1.1 check
 ```
 
 | Flag | Why scriptkitty needs it | Without it |
@@ -104,7 +105,7 @@ SHA-256.
 Verify a binary before you run it. You need the [GitHub CLI](https://cli.github.com/):
 
 ```sh
-v=0.1.0
+v=0.1.1
 gh release download "v$v" --repo ahmadjehad2000/scriptkitty --pattern scriptkitty-linux-x64 --pattern SHA256SUMS
 gh attestation verify scriptkitty-linux-x64 --repo ahmadjehad2000/scriptkitty \
   --signer-workflow ahmadjehad2000/scriptkitty/.github/workflows/release.yml --source-ref "refs/tags/v$v"

@@ -54,7 +54,7 @@ function f(kind: FindingKind, extra: Partial<Finding> = {}): Finding {
 function report(findings: Finding[]): Report {
   return {
     schemaVersion: 1,
-    tool: { name: 'scriptkitty', version: '0.1.0' },
+    tool: { name: 'scriptkitty', version: '0.1.1' },
     lockfiles: [{ path: 'package-lock.json', pm: 'npm' }],
     summary: { deps: 1, scripted: 1, changed: 0, new: findings.length, unverifiable: 0, pending: 0, incomplete: 0 },
     findings,

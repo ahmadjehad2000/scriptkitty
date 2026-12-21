@@ -67,7 +67,7 @@ All seven finding kinds, the options and the output formats are in [docs/usage.m
 
 ## Quickstart
 
-> ⚠️ **Pre-release.** Nothing is published yet: no npm package, no release binaries, no Action tag. Run it from source:
+> ⚠️ **The npm package is not published yet.** Release binaries are on [GitHub Releases](https://github.com/ahmadjehad2000/scriptkitty/releases). Or run it from source:
 
 ```bash
 git clone https://github.com/ahmadjehad2000/scriptkitty && cd scriptkitty
@@ -82,8 +82,8 @@ node /path/to/scriptkitty/bin/scriptkitty.js check --base origin/main --fail-on
 node /path/to/scriptkitty/bin/scriptkitty.js approve @kitty-fixture/hairball --note "reviewed setup.js"
 ```
 
-After the first release you will install it as an exact-pinned dev dependency, or download a release binary and
-verify it. See [docs/runtimes.md](docs/runtimes.md).
+Download a release binary from GitHub Releases and verify it. After the npm package is published you can also
+install it as an exact-pinned dev dependency. See [docs/runtimes.md](docs/runtimes.md).
 
 It finds `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock` and `deno.lock` by itself. `init` imports
 each package manager's own approvals ([which ones](docs/usage.md#package-managers)).
@@ -151,8 +151,8 @@ Run it **before** any install step.
 
 ## Status
 
-Built and tested, not released: all six package managers, the GitHub Action, the GitLab template, the pre-commit hook, SARIF and Code Quality output, standalone binaries and the release workflow.
-Next is the first release: the npm package with provenance, attested binaries and an Action tag. See [docs/release.md](docs/release.md).
+Released on GitHub (binaries, `SHA256SUMS`, attestations): all six package managers, the GitHub Action, the GitLab template, the pre-commit hook, SARIF and Code Quality output, standalone binaries and the release workflow.
+Next is the npm package with provenance; it is not published yet. See [docs/release.md](docs/release.md).
 
 ---
 

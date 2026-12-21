@@ -15,7 +15,7 @@ function f(kind: FindingKind, extra: Partial<Finding> = {}): Finding {
 function report(findings: Finding[], pm: 'npm' | 'yarn-classic' = 'npm'): Report {
   return {
     schemaVersion: 1,
-    tool: { name: 'scriptkitty', version: '0.1.0' },
+    tool: { name: 'scriptkitty', version: '0.1.1' },
     lockfiles: [{ path: 'package-lock.json', pm }],
     summary: { deps: 10, scripted: 3, changed: 1, new: 1, unverifiable: 0, pending: 0, incomplete: 0 },
     findings,

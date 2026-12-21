@@ -17,7 +17,7 @@ describe('cli smoke', () => {
   it('prints the version and exits 0', async () => {
     const { io, out } = makeIo();
     expect(await main(['--version'], io)).toBe(0);
-    expect(out.join('')).toBe('0.1.0\n');
+    expect(out.join('')).toBe('0.1.1\n');
   });
 
   it('rejects an unknown command with exit 2', async () => {

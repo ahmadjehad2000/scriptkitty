@@ -446,7 +446,7 @@ describe('yarn berry end to end', () => {
   it('text output notes that Yarn Berry may run every install script', () => {
     const r: Report = {
       schemaVersion: 1,
-      tool: { name: 'scriptkitty', version: '0.1.0' },
+      tool: { name: 'scriptkitty', version: '0.1.1' },
       lockfiles: [{ path: 'yarn.lock', pm: 'yarn-berry' }],
       summary: { deps: 0, scripted: 0, changed: 0, new: 0, unverifiable: 0, pending: 0, incomplete: 0 },
       findings: [],

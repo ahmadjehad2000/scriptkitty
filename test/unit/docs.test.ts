@@ -76,7 +76,7 @@ describe('README', () => {
   it('offers no install command for the unpublished package, and says so', () => {
     expect(prose(readme)).not.toMatch(/\b(npm|pnpm|yarn|bun) (i|install|add)\b[^\n]*\bscriptkitty\b/);
     expect(readme).not.toMatch(/\bnpx (--yes )?scriptkitty\b/);
-    expect(readme).toMatch(/after the first release/i);
+    expect(readme).toMatch(/not published yet/i);
   });
 
   it('embeds the demo GIF, which exists and stays small', () => {

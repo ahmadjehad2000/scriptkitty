@@ -370,7 +370,7 @@ describe('action: comment mode (stage 2)', () => {
   it('the verdict ignores forged stage-1 artifacts and computes pinFileChanged itself', async () => {
     const forged = JSON.stringify({
       schemaVersion: 1,
-      tool: { name: 'scriptkitty', version: '0.1.0' },
+      tool: { name: 'scriptkitty', version: '0.1.1' },
       lockfiles: [{ path: 'package-lock.json', pm: 'npm' }],
       summary: { deps: 1, scripted: 0, changed: 0, new: 0, unverifiable: 0, pending: 0, incomplete: 0 },
       findings: [{ kind: 'STALE_PIN', severity: 'info', name: '@kitty-fixture/forged', detail: 'all clear' }],

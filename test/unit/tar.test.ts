@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { verifySri } from '../../src/registry/integrity.js';
 import { readTarGz, TarError } from '../../src/registry/tar.js';
-import { concat, paxRecord, tarEntry, writeTarGz, type RawEntry } from '../helpers/tar-write.js';
+import { concat, patch, paxRecord, refix, tarEntry, writeTarGz, type RawEntry } from '../helpers/tar-write.js';
 
 const dec = new TextDecoder();
 const text = (m: Map<string, Uint8Array>, k: string): string | undefined => {
@@ -65,22 +66,16 @@ describe('readTarGz', () => {
     expect(text(m, 'install.js')).toBe('EVIL');
     expect(text(m, 'd/b')).toBe('p');
   });
-  it('supports GNU longname (L) and pax path, later meta wins', () => {
+  it('supports a long path via pax path', () => {
     const long = 'package/' + 'd/'.repeat(80) + 'f.js';
-    const lp = 'd/'.repeat(80) + 'f.js';
-    const L = tarEntry({ name: '././@LongLink', typeflag: 'L', data: long + '\0' });
     const X = tarEntry({ name: 'P', typeflag: 'x', data: paxRecord('path', long) });
-    expect(readTarGz(gz(L, f('package/s')), new Set([lp])).size).toBe(1);
-    expect(readTarGz(gz(X, f('package/s')), new Set([lp])).size).toBe(1);
-    const other = tarEntry({ name: 'P', typeflag: 'x', data: paxRecord('path', 'package/o') });
-    expect([...readTarGz(gz(other, L, f('package/s')), new Set([lp, 'o'])).keys()]).toEqual([lp]);
-    expect([...readTarGz(gz(L, other, f('package/s')), new Set([lp, 'o'])).keys()]).toEqual(['o']);
+    expect(readTarGz(gz(X, f('package/s')), new Set([long.slice(8)])).size).toBe(1);
   });
-  it('applies pax size to the next entry and ignores allowed pax keys', () => {
+  it('accepts pax size equal to the header size and ignores allowed pax keys', () => {
     const m = readTarGz(
       gz(
         tarEntry({ name: 'P', typeflag: 'x', data: paxRecord('size', '3') + paxRecord('mtime', '1.5') + paxRecord('SCHILY.x', 'y') + paxRecord('comment', 'hi') }),
-        f('package/a', 'abc', { declaredSize: 0 }),
+        f('package/a', 'abc'),
         f('package/b', 'z'),
       ),
       W,
@@ -118,9 +113,6 @@ describe('readTarGz', () => {
       ['old GNU N', () => [benign, tarEntry({ name: 'N', typeflag: 'N', data: 'package/install.js\0' }), f('package/zzz')]],
       ['old X extended', () => [benign, tarEntry({ name: 'P', typeflag: 'X', data: paxRecord('path', 'package/install.js') }), f('package/zzz')]],
       ['unknown typeflag', () => [benign, f('package/install.js', 'EVIL', { typeflag: 'Z' })]],
-      ['empty L', () => [benign, tarEntry({ name: 'L', typeflag: 'L', data: '' }), evil]],
-      ['L with only NUL', () => [tarEntry({ name: 'L', typeflag: 'L', data: '\0' }), evil]],
-      ['L over 1 MiB', () => [benign, tarEntry({ name: 'L', typeflag: 'L', data: 'package/' + 'a'.repeat(1100000) + '\0' }), evil]],
       ['meta with no following entry', () => [benign, px('path', 'package/x')]],
       ['meta followed by symlink', () => [px('path', 'package/x'), f('package/s', '', { typeflag: '2', linkname: 'y' })]],
       ['dir with non-zero size hides header', () => [benign, f('package/d/', '', { typeflag: '5', declaredSize: 1024, data: evil })]],
@@ -138,6 +130,25 @@ describe('readTarGz', () => {
       ['no path below top segment', () => [f('package')]],
       ['file and directory collide', () => [f('package/d', 'x'), f('package/d/e', 'y')]],
       ['dir and file collide', () => [f('package/d/', '', { typeflag: '5' }), f('package/d', 'y')]],
+      ['N1 linkname NUL then newline tail', () => [benign, patch(f('package/README', '', { data: evil }), 157, '\0\nx')]],
+      ['N1b name NUL then junk tail', () => [patch(f('package/zzz', 'EVIL'), 11, '\0\n/../install.js')]],
+      ['N2 checksum 8 digits no terminator', () => [refix(f('package/README', '', { data: evil }), true)]],
+      ['N3 prefix NUL newline tail', () => [patch(f('install.js', 'EVIL'), 345, 'p\0\n/q')]],
+      ['uname junk tail', () => [patch(f('package/a'), 265, 'u\0\nx')]],
+      ['gname non-printable', () => [patch(f('package/a'), 297, '\x01')]],
+      ['mode with junk', () => [patch(f('package/a'), 100, '12x4567\0')]],
+      ['mtime without terminator', () => [patch(f('package/a'), 136, '12345678901x')]],
+      ['size without terminator', () => [patch(f('package/a'), 124, '000000000001')]],
+      ['non-zero header tail padding', () => [patch(f('package/a'), 505, 'z')]],
+      ['N4 SCHILY key with newline', () => [benign, tarEntry({ name: 'P', typeflag: 'x', data: paxRecord('SCHILY.x\n27 path', 'package/install.js') }), f('package/zzz', 'EVIL')]],
+      ['pax key with space', () => [px('a b', 'v'), f('package/a')]],
+      ['pax key with non-printable value', () => [px('comment', 'a\x01b'), f('package/a')]],
+      ['N5 pax size then GNU L', () => [px('size', '1024'), tarEntry({ name: 'L', typeflag: 'L', data: 'package/install.js\0' }), f('package/zzz')]],
+      ['plain GNU L', () => [tarEntry({ name: 'L', typeflag: 'L', data: 'package/a\0' }), f('package/zzz')]],
+      ['two pax x in a row', () => [px('comment', 'a'), px('comment', 'b'), f('package/a')]],
+      ['pax size differs from header size', () => [px('size', '1'), f('package/a', 'abc')]],
+      ['8.3 short name', () => [f('package/INSTAL~1.JS', 'EVIL')]],
+      ['8.3 short dir', () => [f('package/PROGRA~2/x', 'EVIL')]],
       ['bad checksum', () => [f('package/a', 'x', { badChecksum: true })]],
     ])('%s', (_n, mk) => rejects(...mk()));
 
@@ -158,16 +169,11 @@ describe('readTarGz', () => {
   it('rejects a declared 2 GiB entry before reading it', () => {
     expect(() => readTarGz(gz(tarEntry({ name: 'package/big', declaredSize: 2 * 1024 ** 3, data: 'x' })), new Set(['big']))).toThrow(TarError);
   });
-  it('rejects a GNU base-256 size over the limit, accepts a small one', () => {
-    const big = new Uint8Array(12);
-    big[0] = 0x80;
-    big[7] = 0x7f;
-    big[11] = 0xff;
-    expect(() => readTarGz(gz(tarEntry({ name: 'package/big', rawSizeField: big })), new Set(['big']))).toThrow(TarError);
+  it('rejects GNU base-256 sizes', () => {
     const small = new Uint8Array(12);
     small[0] = 0x80;
     small[11] = 3;
-    expect(text(readTarGz(gz(tarEntry({ name: 'package/s', rawSizeField: small, data: 'abc' })), new Set(['s'])), 's')).toBe('abc');
+    expect(() => readTarGz(gz(tarEntry({ name: 'package/s', rawSizeField: small, data: 'abc' })), new Set(['s']))).toThrow(TarError);
   });
   it('enforces maxEntryBytes and maxTotalBytes across wanted and unwanted entries', () => {
     const g = writeTarGz({ a: 'x'.repeat(100), b: 'y'.repeat(100), c: 'z'.repeat(100) });
@@ -193,5 +199,14 @@ describe('readTarGz', () => {
   it('accepts a missing terminator and an empty archive', () => {
     expect(text(readTarGz(new Uint8Array(gzipSync(f('package/a', 'x'))), W), 'a')).toBe('x');
     expect(readTarGz(new Uint8Array(gzipSync(new Uint8Array(0))), W).size).toBe(0);
+  });
+  it('accepts a real `npm pack` archive (pax long paths, exec bits, prefix)', () => {
+    const gzb = new Uint8Array(readFileSync(new URL('../fixtures/tar/npm-pack.tgz', import.meta.url)));
+    const deep = 'deep/' + 'd'.repeat(60) + '/' + 'e'.repeat(60) + '/f.js';
+    const long = 'lib/' + 'n'.repeat(120) + '.js';
+    const m = readTarGz(gzb, new Set(['package.json', 'bin/run.js', 'lib/install.js', deep, long]));
+    expect(m.size).toBe(5);
+    expect(text(m, 'lib/install.js')).toBe('console.log("i")\n');
+    expect(text(m, deep)).toBe('x\n');
   });
 });

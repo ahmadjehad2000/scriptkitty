@@ -90,3 +90,20 @@ export function writeTarGz(
 ): Uint8Array {
   return new Uint8Array(gzipSync(writeTar(files, opts)));
 }
+
+/** Recompute the checksum of the header at the start of `e` in place. `eightDigits` writes no terminator. */
+export function refix(e: Uint8Array, eightDigits = false): Uint8Array {
+  const h = e.subarray(0, 512);
+  h.fill(0x20, 148, 156);
+  let s = 0;
+  for (const b of h) s += b;
+  const str = eightDigits ? s.toString(8).padStart(8, '0') : s.toString(8).padStart(6, '0') + '\0 ';
+  for (let i = 0; i < 8; i++) h[148 + i] = str.charCodeAt(i);
+  return e;
+}
+
+/** Overwrite header bytes at `off` and re-checksum. */
+export function patch(e: Uint8Array, off: number, s: string, eightDigits = false): Uint8Array {
+  for (let i = 0; i < s.length; i++) e[off + i] = s.charCodeAt(i);
+  return refix(e, eightDigits);
+}

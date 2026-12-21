@@ -1,12 +1,17 @@
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createRequire } from 'node:module';
 import { gzipSync } from 'node:zlib';
 import * as fc from 'fast-check';
 import { describe, it } from 'vitest';
 import { x as untar } from 'tar';
 import { readTarGz, TarError } from '../../src/registry/tar.js';
-import { concat, paxRecord, tarEntry, writeTar, writeTarGz, type RawEntry } from '../helpers/tar-write.js';
+import { concat, patch, paxRecord, refix, tarEntry, writeTar, writeTarGz, type RawEntry } from '../helpers/tar-write.js';
+
+type Untar = (o: Record<string, unknown>) => void;
+const untar6 = createRequire(import.meta.url)('tar6').x as Untar;
+const IMPLS: [string, Untar][] = [['tar7', untar as unknown as Untar], ['tar6', untar6]];
 
 const LIMITS = { maxEntryBytes: 1 << 16, maxTotalBytes: 1 << 20 };
 
@@ -62,8 +67,8 @@ describe('readTarGz fuzz', () => {
   });
 
   it('differential vs node-tar (pacote options): throws TarError or agrees on every wanted path', () => {
-    const top = fc.constantFrom('package/', 'package/', 'package/', 'package/', './package/', 'other/', '/', 'package//');
-    const rest = fc.constantFrom('a.js', 'a.js', 'a.js', 'A.js', 'b/c.js', 'b/../a.js', './a.js', 'a.js/', 'back\\a.js', 'd', 'd/e', 'a.js ', 'a.js.');
+    const top = fc.constantFrom('package/', 'package/', 'package/', 'package/', 'package/', 'package/', 'package/', './package/', 'other/', '/', 'package//');
+    const rest = fc.constantFrom('a.js', 'a.js', 'a.js', 'b/c.js', 'b/c.js', 'd/e', 'A.js', 'b/c.js', 'b/../a.js', './a.js', 'a.js/', 'back\\a.js', 'd', 'd/e', 'a.js ', 'a.js.');
     const nameArb = fc.tuple(top, rest).map(([t, r]) => t + r);
     const dataArb = fc.constantFrom('one', 'two', '', 'x'.repeat(600));
     const entryArb: fc.Arbitrary<RawEntry[]> = fc.oneof(
@@ -76,14 +81,50 @@ describe('readTarGz fuzz', () => {
       { weight: 1, arbitrary: fc.tuple(nameArb, nameArb, dataArb).map(([name, l, data]) => [{ name: 'L', typeflag: 'L', data: l + '\0' }, { name, data }]) },
       { weight: 1, arbitrary: fc.tuple(nameArb, nameArb, dataArb).map(([name, l, data]) => [{ name: 'L', typeflag: 'L', data: l + '\0' }, { name: 'P', typeflag: 'x', data: paxRecord('path', name) }, { name: 'package/q', data }]) },
       { weight: 1, arbitrary: fc.tuple(nameArb, dataArb).map(([name, data]) => [{ name: 'P', typeflag: 'x', data: paxRecord('size', String(data.length)) }, { name, data, declaredSize: 0 }]) },
+      { weight: 1, arbitrary: fc.tuple(nameArb, dataArb).map(([name, data]) => [{ name: 'P', typeflag: 'x', data: paxRecord('a b', 'v') }, { name, data }]) },
+      { weight: 1, arbitrary: fc.tuple(nameArb, dataArb).map(([name, data]) => [{ name: 'P', typeflag: 'x', data: paxRecord('SCHILY.x\n27 path', 'package/a.js') }, { name, data }]) },
+      { weight: 1, arbitrary: fc.tuple(nameArb, dataArb).map(([name, data]) => [{ name: 'P', typeflag: 'x', data: paxRecord('size', String(data.length + 512)) }, { name, data }]) },
+      { weight: 1, arbitrary: fc.tuple(nameArb, nameArb, dataArb).map(([name, p, data]) => [{ name: 'P', typeflag: 'x', data: paxRecord('comment', 'c') }, { name: 'P', typeflag: 'x', data: paxRecord('path', p) }, { name, data }]) },
+      { weight: 1, arbitrary: fc.tuple(nameArb, dataArb).map(([name, data]) => [{ name: 'P', typeflag: 'x', data: paxRecord('size', String(data.length)) }, { name: 'L', typeflag: 'L', data: 'package/a.js\0' }, { name, data }]) },
       { weight: 1, arbitrary: nameArb.map((name) => [{ name, typeflag: 'K' }, { name: 'package/a.js', data: 'k' }]) },
+    );
+    // [offset, bytes, eight-digit checksum]; offset -1 = leave fields alone
+    const mutations: [number, string, boolean][] = [
+      [-1, '', false],
+      [-1, '', false],
+      [-1, '', false],
+      [-1, '', true],
+      [157, '\0\nx', false],
+      [158, '\0\n/q', false],
+      [345, 'p\0\n/q', false],
+      [345, 'package', false],
+      [90, '\0\n/../a.js', false],
+      [265, 'u\0\nx', false],
+      [297, 'g', false],
+      [100, '12x4567\0', false],
+      [108, '0000000', false],
+      [136, '12345', false],
+      [124, '00000000003\0', false],
+      [124, '000000000030', false],
+      [329, '0000000\0', false],
+      [476, '12345', false],
+    ];
+    const mutArb = fc.oneof(
+      { weight: 5, arbitrary: fc.constant([] as [number, [number, string, boolean]][]) },
+      { weight: 1, arbitrary: fc.array(fc.tuple(fc.nat(7), fc.constantFrom(...mutations)), { minLength: 1, maxLength: 2 }) },
     );
     const wantedList = ['a.js', 'A.js', 'b/c.js', 'd', 'd/e', 'a.js ', 'a.js.'];
     const wanted = new Set(wantedList);
     let accepted = 0;
     fc.assert(
-      fc.property(fc.array(entryArb, { minLength: 1, maxLength: 5 }), (groups) => {
-        const raw = concat([...groups.flat().map(tarEntry), new Uint8Array(1024)]);
+      fc.property(fc.array(entryArb, { minLength: 1, maxLength: 3 }), mutArb, (groups, muts) => {
+        const entries = groups.flat().map(tarEntry);
+        for (const [i, [off, str, eight]] of muts) {
+          const e = entries[i % entries.length]!;
+          if (off >= 0) patch(e, off, str, eight);
+          else if (eight) refix(e, true);
+        }
+        const raw = concat([...entries, new Uint8Array(1024)]);
         const gz = new Uint8Array(gzipSync(raw));
         let ours: Map<string, Uint8Array>;
         try {
@@ -93,6 +134,7 @@ describe('readTarGz fuzz', () => {
           throw e;
         }
         accepted++;
+        for (const [impl, extract] of IMPLS) {
         const dir = mkdtempSync(join(tmpdir(), 'sk-fuzz-'));
         try {
           const file = join(dir, 'p.tgz');
@@ -100,7 +142,7 @@ describe('readTarGz fuzz', () => {
           const cwd = join(dir, 'out');
           mkdirSync(cwd);
           try {
-            untar({
+            extract({
               file,
               cwd,
               sync: true,
@@ -129,17 +171,18 @@ describe('readTarGz fuzz', () => {
             }
             const got = ours.get(w);
             if (onDisk === null) {
-              if (got !== undefined) throw new Error(`readTarGz returned ${w} but npm extraction has no such file`);
+              if (got !== undefined) throw new Error(`[${impl}] readTarGz returned ${w} but npm extraction has no such file`);
             } else if (got === undefined || Buffer.compare(Buffer.from(got), onDisk) !== 0) {
-              throw new Error(`mismatch for ${w}: npm wrote ${JSON.stringify(onDisk.toString())}, ours ${got === undefined ? 'missing' : JSON.stringify(Buffer.from(got).toString())}`);
+              throw new Error(`[${impl}] mismatch for ${w}: npm wrote ${JSON.stringify(onDisk.toString())}, ours ${got === undefined ? 'missing' : JSON.stringify(Buffer.from(got).toString())}`);
             }
           }
         } finally {
           rmSync(dir, { recursive: true, force: true });
         }
+        }
       }),
       { numRuns: 500 },
     );
-    if (accepted < 25) throw new Error(`differential property barely exercised the extractor (${accepted} accepted)`);
+    if (accepted < 40) throw new Error(`differential property barely exercised the extractor (${accepted} accepted)`);
   });
 });

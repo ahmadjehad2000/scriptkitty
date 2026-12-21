@@ -25,9 +25,21 @@ const PAX_KEYS = new Set(['path', 'size', 'mtime', 'atime', 'ctime', 'uid', 'gid
 
 const latin1 = (b: Uint8Array): string => Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString('latin1');
 
-function cstr(b: Uint8Array): string {
-  const nul = b.indexOf(0);
-  return latin1(nul < 0 ? b : b.subarray(0, nul));
+/** String field: printable-ASCII content, then only NUL bytes to the end of the field. */
+function strField(h: Uint8Array, off: number, len: number, what: string): string {
+  const f = h.subarray(off, off + len);
+  let end = f.indexOf(0);
+  if (end < 0) end = f.length;
+  for (let i = 0; i < end; i++) if (f[i]! < 0x20 || f[i]! > 0x7e) throw new TarError(`non-printable byte in ${what}`);
+  for (let i = end; i < f.length; i++) if (f[i] !== 0) throw new TarError(`non-canonical ${what} field`);
+  return latin1(f.subarray(0, end));
+}
+
+/** Numeric field: spaces, octal digits, then 1+ NUL/space terminators, nothing else, inside the width. */
+function numField(h: Uint8Array, off: number, len: number, what: string, needDigits: boolean): bigint {
+  const m = (needDigits ? /^ *([0-7]+)[\0 ]+$/ : /^ *([0-7]*)[\0 ]+$/).exec(latin1(h.subarray(off, off + len)));
+  if (m === null) throw new TarError(`non-canonical ${what} field`);
+  return m[1] === '' ? 0n : BigInt('0o' + m[1]);
 }
 
 function isZero(b: Uint8Array): boolean {
@@ -35,26 +47,20 @@ function isZero(b: Uint8Array): boolean {
   return true;
 }
 
-/** Header size: octal, or GNU base-256 when the high bit is set. May be huge, hence bigint. */
-function parseSize(field: Uint8Array): bigint {
-  if ((field[0]! & 0x80) !== 0) {
-    if ((field[0]! & 0x40) !== 0) throw new TarError('negative size');
-    let v = BigInt(field[0]! & 0x3f);
-    for (let i = 1; i < field.length; i++) v = (v << 8n) | BigInt(field[i]!);
-    return v;
+/** Validate every header field is canonically encoded; returns the size. */
+function checkHeader(h: Uint8Array): bigint {
+  if (latin1(h.subarray(257, 265)) !== 'ustar\x0000') throw new TarError('unsupported header magic');
+  for (const [off, len, what] of [[100, 8, 'mode'], [108, 8, 'uid'], [116, 8, 'gid'], [136, 12, 'mtime'], [329, 8, 'devmajor'], [337, 8, 'devminor']] as const) {
+    numField(h, off, len, what, false);
   }
-  const s = cstr(field).trim();
-  if (s === '') return 0n;
-  if (!/^[0-7]+$/.test(s)) throw new TarError('invalid size field');
-  return BigInt('0o' + s);
-}
-
-function checksumOk(h: Uint8Array): boolean {
-  const s = cstr(h.subarray(148, 156)).trim();
-  if (!/^[0-7]{1,12}$/.test(s)) throw new TarError('invalid checksum field');
-  let sum = 0;
-  for (let i = 0; i < BLOCK; i++) sum += i >= 148 && i < 156 ? 0x20 : h[i]!;
-  return sum === parseInt(s, 8);
+  strField(h, 265, 32, 'uname');
+  strField(h, 297, 32, 'gname');
+  if (!isZero(h.subarray(500, 512))) throw new TarError('non-zero header padding');
+  const sum = numField(h, 148, 8, 'checksum', true);
+  let calc = 0;
+  for (let i = 0; i < BLOCK; i++) calc += i >= 148 && i < 156 ? 0x20 : h[i]!;
+  if (BigInt(calc) !== sum) throw new TarError('header checksum mismatch');
+  return numField(h, 124, 12, 'size', true);
 }
 
 interface Meta {
@@ -62,7 +68,7 @@ interface Meta {
   size?: number;
 }
 
-/** Strict pax parser: exact `<len> key=value\n` records, whitelisted keys, no NUL/newline in values. */
+/** Strict pax parser: exact `<len> key=value\n` records, printable ASCII, whitelisted keys. */
 function parsePax(data: Uint8Array): Meta {
   const out: Meta = {};
   let pos = 0;
@@ -74,12 +80,13 @@ function parsePax(data: Uint8Array): Meta {
     const len = parseInt(lenStr, 10);
     if (len < sp - pos + 4 || pos + len > data.length) throw new TarError('bad pax record length');
     if (data[pos + len - 1] !== 0x0a) throw new TarError('pax record not newline-terminated');
+    for (let i = pos; i < pos + len - 1; i++) if (data[i]! < 0x20 || data[i]! > 0x7e) throw new TarError('non-printable byte in pax record');
     const rec = latin1(data.subarray(sp + 1, pos + len - 1));
     const eq = rec.indexOf('=');
     if (eq < 1) throw new TarError('bad pax record');
     const key = rec.slice(0, eq);
     const val = rec.slice(eq + 1);
-    if (val.includes('\0') || val.includes('\n')) throw new TarError('pax value contains NUL or newline');
+    if (!/^[A-Za-z0-9._]+$/.test(key)) throw new TarError('bad pax key');
     if (key === 'path') out.path = val;
     else if (key === 'size') {
       if (!/^[0-9]{1,15}$/.test(val)) throw new TarError('bad pax size');
@@ -100,10 +107,11 @@ function canonical(raw: string, isDir: boolean): string {
   const segs = raw.split('/');
   const first = segs.shift()!;
   const bad = (s: string): boolean => !SEG.test(s) || s.includes('\\') || s === '.' || s === '..';
+  const bad83 = (s: string): boolean => /~[0-9]/.test(s);
   if (bad(first)) throw new TarError(`non-canonical path: ${JSON.stringify(raw)}`);
   if (isDir && segs.length > 0 && segs[segs.length - 1] === '') segs.pop();
   if (segs.length === 0 && !isDir) throw new TarError(`non-canonical path: ${JSON.stringify(raw)}`);
-  if (segs.some(bad)) throw new TarError(`non-canonical path: ${JSON.stringify(raw)}`);
+  if (segs.some((x) => bad(x) || bad83(x))) throw new TarError(`non-canonical path: ${JSON.stringify(raw)}`);
   return segs.join('/');
 }
 
@@ -153,23 +161,23 @@ export function readTarGz(
     }
     if (++count > maxEntries) throw new TarError('too many entries');
     if (latin1(h.subarray(257, 265)) !== 'ustar\x0000') throw new TarError('unsupported header magic');
-    if (!checksumOk(h)) throw new TarError('header checksum mismatch');
+    const hdrSize = checkHeader(h);
     const type = String.fromCharCode(h[156]!);
-    const isMeta = type === 'x' || type === 'L';
+    const isMeta = type === 'x';
     const isFile = type === '0' || type === '\0' || type === '7';
     const isDir = type === '5';
     if (!isMeta && !isFile && !isDir) throw new TarError(`unsupported entry type ${JSON.stringify(type)}`);
 
-    const hdrSize = parseSize(h.subarray(124, 136));
     let size: number;
     if (isMeta) {
+      if (pending !== null) throw new TarError('more than one pax header for an entry');
       if (hdrSize <= 0n || hdrSize > BigInt(MAX_META)) throw new TarError('invalid metadata entry size');
       size = Number(hdrSize);
     } else {
-      const eff = pending?.size !== undefined ? BigInt(pending.size) : hdrSize;
-      if (eff > BigInt(limits.maxEntryBytes)) throw new TarError('entry exceeds maxEntryBytes');
-      if (isDir && eff !== 0n) throw new TarError('directory with non-zero size');
-      size = Number(eff);
+      if (pending?.size !== undefined && BigInt(pending.size) !== hdrSize) throw new TarError('pax size differs from header size');
+      if (hdrSize > BigInt(limits.maxEntryBytes)) throw new TarError('entry exceeds maxEntryBytes');
+      if (isDir && hdrSize !== 0n) throw new TarError('directory with non-zero size');
+      size = Number(hdrSize);
     }
     total += size;
     if (total > limits.maxTotalBytes) throw new TarError('archive exceeds maxTotalBytes');
@@ -179,24 +187,14 @@ export function readTarGz(
     pos = dataStart + Math.ceil(size / BLOCK) * BLOCK;
 
     if (isMeta) {
-      pending ??= {};
-      if (type === 'x') {
-        const p = parsePax(data);
-        if (p.path !== undefined) pending.path = p.path;
-        if (p.size !== undefined) pending.size = p.size;
-      } else {
-        let name = latin1(data);
-        if (name.endsWith('\0')) name = name.slice(0, -1);
-        if (name.includes('\0')) throw new TarError('NUL in long name');
-        pending.path = name;
-      }
+      pending = parsePax(data);
       continue;
     }
 
-    if (cstr(h.subarray(157, 257)) !== '') throw new TarError('link name on file or directory');
-    let name = cstr(h.subarray(0, 100));
+    if (strField(h, 157, 100, 'linkname') !== '') throw new TarError('link name on file or directory');
+    let name = strField(h, 0, 100, 'name');
     if (name === '') throw new TarError('empty entry name');
-    const prefix = cstr(h.subarray(345, 500));
+    const prefix = strField(h, 345, 155, 'prefix');
     if (prefix !== '') name = `${prefix}/${name}`;
     const raw = pending?.path ?? name;
     pending = null;

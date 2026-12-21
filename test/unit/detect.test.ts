@@ -22,6 +22,13 @@ describe('detectLockfiles', () => {
   it('bun.lockb alone is an error with remedy', async () => {
     await expect(detectLockfiles(mem({ 'bun.lockb': 'x' }))).rejects.toThrow(/bun install --save-text-lockfile/);
   });
+  it('bun.lockb beside another lockfile is still an error; with bun.lock it is fine', async () => {
+    await expect(detectLockfiles(mem({ 'package-lock.json': LOCK, 'bun.lockb': 'x' }))).rejects.toThrow(/bun install --save-text-lockfile/);
+    await expect(detectLockfiles(mem({ 'package-lock.json': LOCK, 'bun.lockb': 'x', 'bun.lock': '{}' }))).rejects.toThrow(/unsupported lockfile format: "bun.lock"/);
+  });
+  it('a listed lockfile with no accepting adapter fails closed', async () => {
+    await expect(detectLockfiles(mem({ 'package-lock.json': LOCK, 'deno.lock': '{}' }))).rejects.toThrow(/unsupported lockfile format: "deno.lock"/);
+  });
   it('no lockfile', async () => {
     await expect(detectLockfiles(mem({}))).rejects.toThrow(/no supported lockfile found/);
     await expect(detectLockfiles(mem({}))).rejects.toBeInstanceOf(LockfileError);
@@ -31,7 +38,7 @@ describe('detectLockfiles', () => {
     registerAdapter(berry);
     const r = await detectLockfiles(mem({ 'yarn.lock': '__metadata:\n  version: 8' }));
     expect(r[0]?.adapter.pm).toBe('yarn-berry');
-    await expect(detectLockfiles(mem({ 'yarn.lock': '# classic' }))).rejects.toThrow(/no supported lockfile/);
+    await expect(detectLockfiles(mem({ 'yarn.lock': '# classic' }))).rejects.toThrow(/unsupported lockfile format: "yarn.lock"/);
   });
 });
 
@@ -43,6 +50,13 @@ describe('fsReader', () => {
   mkdirSync(join(root, 'sub'));
   symlinkSync(join(outside, 's.txt'), join(root, 'sub', 'link.txt'));
   const read = fsReader(root);
+  it('enforces maxBytes', async () => {
+    await expect(fsReader(root, { maxBytes: 1 })('a.txt')).rejects.toThrow(/file too large/);
+    expect(await fsReader(root, { maxBytes: 2 })('a.txt')).toBe('hi');
+  });
+  it('directories read as undefined', async () => {
+    expect(await read('sub')).toBeUndefined();
+  });
   it('reads and returns undefined for missing', async () => {
     expect(await read('a.txt')).toBe('hi');
     expect(await read('nope.txt')).toBeUndefined();

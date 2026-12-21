@@ -130,10 +130,10 @@ describe('diff', () => {
       pkg: pkg({ source: 'git', commit, hasInstallScript: 'unknown' }),
       scripted: 'unknown',
     });
-    expect(kinds(diff({ head: [g('abc')], pins: emptyPins(), pmApprovals: [] }))).toEqual(['UNVERIFIABLE']);
-    const pins = addPin(emptyPins(), g('abc'), NOW);
-    expect(diff({ head: [g('abc')], pins, pmApprovals: [] })).toEqual([]);
-    expect(kinds(diff({ head: [g('def')], pins, pmApprovals: [] }))).toEqual(['UNVERIFIABLE']);
+    expect(kinds(diff({ head: [g('a'.repeat(40))], pins: emptyPins(), pmApprovals: [] }))).toEqual(['UNVERIFIABLE']);
+    const pins = addPin(emptyPins(), g('a'.repeat(40)), NOW);
+    expect(diff({ head: [g('a'.repeat(40))], pins, pmApprovals: [] })).toEqual([]);
+    expect(kinds(diff({ head: [g('d'.repeat(40))], pins, pmApprovals: [] }))).toEqual(['UNVERIFIABLE']);
   });
 
   it('git/tarball/file are UNVERIFIABLE even when scripted:false', () => {
@@ -143,7 +143,7 @@ describe('diff', () => {
       expect(f.map((x) => [x.kind, x.detail])).toEqual([['UNVERIFIABLE', `${source} dependency: not pinned`]]);
     }
     const a = (commit: string): Analyzed => ({ pkg: pkg({ source: 'git', commit }), scripted: false });
-    const f = diff({ head: [a('def')], pins: addPin(emptyPins(), a('abc'), NOW), pmApprovals: [] });
+    const f = diff({ head: [a('d'.repeat(40))], pins: addPin(emptyPins(), a('a'.repeat(40)), NOW), pmApprovals: [] });
     expect(f[0]!.detail).toBe('git dependency: pinned ref differs');
   });
 
@@ -177,7 +177,7 @@ describe('diff', () => {
   });
 
   it('a source-only pin does not approve a registry head entry', () => {
-    const pins = addPin(emptyPins(), { pkg: pkg({ source: 'git', commit: 'c' }), scripted: 'unknown' }, NOW);
+    const pins = addPin(emptyPins(), { pkg: pkg({ source: 'git', commit: 'c'.repeat(40) }), scripted: 'unknown' }, NOW);
     expect(kinds(diff({ head: [scripted(D('a'))], base: [], pins, pmApprovals: [] }))).toEqual(['NEW_SCRIPTED']);
     expect(kinds(diff({ head: [scripted(D('a'))], base: [scripted(D('a'))], pins, pmApprovals: [] }))).toEqual(['PENDING']);
   });
@@ -205,7 +205,7 @@ describe('diff', () => {
   });
 
   it('STALE_PIN for registry and source pins absent from head', () => {
-    const pins = addPin(pinned(D('a'), '@kitty-fixture/gone'), { pkg: pkg({ name: '@kitty-fixture/g', source: 'git', commit: 'c' }), scripted: 'unknown' }, NOW);
+    const pins = addPin(pinned(D('a'), '@kitty-fixture/gone'), { pkg: pkg({ name: '@kitty-fixture/g', source: 'git', commit: 'c'.repeat(40) }), scripted: 'unknown' }, NOW);
     const f = diff({ head: [plain({ name: '@kitty-fixture/other' })], pins, pmApprovals: [] });
     expect(f.map((x) => [x.kind, x.name, x.version, x.severity])).toEqual([
       ['STALE_PIN', '@kitty-fixture/g', undefined, 'info'],
@@ -237,7 +237,7 @@ describe('diff', () => {
         scripted(D('a'), { name: '@kitty-fixture/z' }),
         scripted(D('a'), { name: '@kitty-fixture/b', version: '2.0.0' }),
         scripted(D('b'), { name: '@kitty-fixture/b', version: '1.0.0' }),
-        { pkg: pkg({ name: '@kitty-fixture/c', source: 'git', commit: 'x' }), scripted: 'unknown' },
+        { pkg: pkg({ name: '@kitty-fixture/c', source: 'git', commit: 'e'.repeat(40) }), scripted: 'unknown' },
       ],
       base: [],
       pins: pinned(D('f'), '@kitty-fixture/old'),

@@ -24,25 +24,21 @@ export async function detectLockfiles(
   read: ReadFile,
 ): Promise<{ path: string; adapter: LockfileAdapter; content: string }[]> {
   const out: { path: string; adapter: LockfileAdapter; content: string }[] = [];
-  let sawAny = false;
+  // Bun reads bun.lockb when bun.lock is absent, so it is authoritative regardless of other lockfiles.
+  if ((await read('bun.lockb')) !== undefined && (await read('bun.lock')) === undefined) {
+    throw new LockfileError(
+      'bun.lockb is a binary lockfile and cannot be read; run `bun install --save-text-lockfile` to produce bun.lock',
+    );
+  }
   for (const name of ORDER) {
     const content = await read(name);
     if (content === undefined) continue;
-    sawAny = true;
     // npm prefers shrinkwrap over package-lock when both exist.
     if (name === 'package-lock.json' && (await read('npm-shrinkwrap.json')) !== undefined) continue;
     const adapter = adapters.find((a) => a.filenames.includes(name) && (a.accepts?.(content) ?? true));
-    if (adapter) out.push({ path: name, adapter, content });
+    if (!adapter) throw new LockfileError(`unsupported lockfile format: ${JSON.stringify(name)}`);
+    out.push({ path: name, adapter, content });
   }
-  if (out.length === 0) {
-    if ((await read('bun.lockb')) !== undefined) {
-      throw new LockfileError(
-        'bun.lockb is a binary lockfile and cannot be read; run `bun install --save-text-lockfile` to produce bun.lock',
-      );
-    }
-    throw new LockfileError(
-      sawAny ? 'no supported lockfile found (found lockfile formats without an available adapter)' : 'no supported lockfile found',
-    );
-  }
+  if (out.length === 0) throw new LockfileError('no supported lockfile found');
   return out;
 }

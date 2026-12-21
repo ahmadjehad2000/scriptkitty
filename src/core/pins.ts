@@ -24,7 +24,9 @@ export interface PinFile {
 }
 
 /** The pin file is malformed. The message names the JSON path, never echoing more than 80 chars of user content. */
-export class PinFileError extends Error {}
+export class PinFileError extends Error {
+  override name = 'PinFileError';
+}
 
 const MAX_NOTE = 500;
 const MAX_ECHO = 80;
@@ -192,7 +194,15 @@ export function isDigestPinned(p: PinFile, name: string, digest: string): boolea
   return has(p.registry, name) && p.registry[name]!.some((e) => e.digest === digest);
 }
 
-const sourceRef = (pkg: ResolvedPackage): string | undefined => pkg.commit ?? pkg.integrity ?? pkg.resolved;
+const COMMIT_RE = /^[0-9a-f]{40}$/;
+
+/** Git deps are pinned by full commit only: a branch/tag ref is mutable and never pinnable. */
+const sourceRef = (pkg: ResolvedPackage): string | undefined =>
+  pkg.source === 'git'
+    ? pkg.commit !== undefined && COMMIT_RE.test(pkg.commit)
+      ? pkg.commit
+      : undefined
+    : (pkg.integrity ?? pkg.resolved);
 
 export function isSourcePinned(p: PinFile, pkg: ResolvedPackage): boolean {
   if (!has(p.sources, pkg.name)) return false;
@@ -230,6 +240,9 @@ export function addPin(p: PinFile, a: Analyzed, now: Date, note?: string): PinFi
     return out;
   }
   const ref = sourceRef(pkg);
+  if (ref === undefined && pkg.source === 'git') {
+    throw new UsageError(`mutable git ref cannot be pinned: ${key(`${pkg.name}@${pkg.version}`)}`);
+  }
   if (ref === undefined) {
     throw new UsageError(`cannot pin ${key(`${pkg.name}@${pkg.version}`)}: no commit, integrity or resolved URL`);
   }

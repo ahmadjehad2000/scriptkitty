@@ -4,7 +4,7 @@ import { npmAdapter } from '../../src/lockfiles/npm.js';
 import { LockfileError } from '../../src/lockfiles/types.js';
 import { parseAllowScripts } from '../../src/approvals/npm.js';
 import { readApprovals } from '../../src/approvals/index.js';
-import { lineOf } from '../../src/util/lines.js';
+import { lineOf, quoteClip } from '../../src/util/lines.js';
 
 const dir = new URL('../fixtures/npm/adapter/', import.meta.url);
 const lock = readFileSync(new URL('package-lock.json', dir), 'utf8');
@@ -25,7 +25,7 @@ describe('npm adapter', () => {
       { name: '@kitty-fixture/a', version: '1.0.0', source: 'registry', resolved: 'https://registry.npmjs.org/@kitty-fixture/a/-/a-1.0.0.tgz', commit: undefined, hasInstallScript: true },
       { name: '@kitty-fixture/a', version: '2.0.0', source: 'registry', resolved: 'https://registry.npmjs.org/@kitty-fixture/a/-/a-2.0.0.tgz', commit: undefined, hasInstallScript: false },
       { name: '@kitty-fixture/b', version: '1.0.0', source: 'registry', resolved: 'https://registry.npmjs.org/@kitty-fixture/b/-/b-1.0.0.tgz', commit: undefined, hasInstallScript: false },
-      { name: '@kitty-fixture/bundled', version: '1.0.0', source: 'registry', resolved: undefined, commit: undefined, hasInstallScript: true },
+      { name: '@kitty-fixture/bundled', version: '1.0.0', source: 'tarball', resolved: undefined, commit: undefined, hasInstallScript: true },
       { name: '@kitty-fixture/filedep', version: '0.2.0', source: 'file', resolved: 'file:../filedep', commit: undefined, hasInstallScript: false },
       { name: '@kitty-fixture/gitdep', version: '0.1.0', source: 'git', resolved: 'git+ssh://git@github.com/kitty-fixture/gitdep.git#0123456789abcdef0123456789abcdef01234567', commit: '0123456789abcdef0123456789abcdef01234567', hasInstallScript: true },
       { name: '@kitty-fixture/real', version: '1.2.3', source: 'registry', resolved: 'https://registry.npmjs.org/@kitty-fixture/real/-/real-1.2.3.tgz', commit: undefined, hasInstallScript: false },
@@ -33,6 +33,73 @@ describe('npm adapter', () => {
       { name: '@kitty-fixture/ws', version: '', source: 'link', resolved: 'packages/ws', commit: undefined, hasInstallScript: false },
       { name: '@kitty-fixture/ws', version: '1.0.0', source: 'workspace', resolved: undefined, commit: undefined, hasInstallScript: true },
     ]);
+  });
+
+  it('bundled deps: scripted ones take the nearest non-bundled ancestor integrity, quiet ones are skipped', () => {
+    const p = npmAdapter.parse(lock, 'package-lock.json');
+    expect(p.find((x) => x.name === '@kitty-fixture/bundled')).toMatchObject({ source: 'tarball', integrity: 'sha512-BBBB', hasInstallScript: true });
+    expect(p.find((x) => x.name === '@kitty-fixture/bundled-quiet')).toBeUndefined();
+    const orphan = '{"lockfileVersion":3,"packages":{"node_modules/x":{"version":"1.0.0","inBundle":true,"hasInstallScript":true}}}';
+    expect(() => npmAdapter.parse(orphan, 'p')).toThrow(/non-bundled ancestor/);
+  });
+
+  it('git ref without a full commit has commit undefined', () => {
+    const l = '{"lockfileVersion":3,"packages":{"node_modules/x":{"version":"1.0.0","resolved":"git+https://h/x.git#main"}}}';
+    expect(npmAdapter.parse(l, 'p')[0]).toMatchObject({ source: 'git' });
+    expect(npmAdapter.parse(l, 'p')[0]!.commit).toBeUndefined();
+  });
+
+  it('classifies workspace-looking keys with a remote resolved by that resolved', () => {
+    const l = '{"lockfileVersion":3,"packages":{"packages/x":{"version":"1.0.0","resolved":"https://h/x.tgz"}}}';
+    expect(npmAdapter.parse(l, 'p')[0]!.source).toBe('tarball');
+  });
+
+  it('strips a BOM', () => {
+    expect(npmAdapter.parse('\ufeff' + lock, 'p').length).toBe(npmAdapter.parse(lock, 'p').length);
+  });
+
+  it('rejects wrongly typed fields, naming the key', () => {
+    const mk = (f: string) => `{"lockfileVersion":3,"packages":{"node_modules/x":{"version":"1.0.0",${f}}}}`;
+    for (const f of ['"hasInstallScript":"true"', '"hasInstallScript":1', '"hasInstallScript":{}', '"resolved":5', '"integrity":[]', '"name":7', '"link":"yes"', '"inBundle":1', '"name":""']) {
+      expect(() => npmAdapter.parse(mk(f), 'p'), f).toThrow(LockfileError);
+      expect(() => npmAdapter.parse(mk(f), 'p'), f).toThrow(/"node_modules\/x"/);
+    }
+    expect(() => npmAdapter.parse('{"lockfileVersion":3,"packages":{"node_modules/":{"version":"1"}}}', 'p')).toThrow(/empty name/);
+    expect(() => npmAdapter.parse('{"lockfileVersion":3,"packages":{"node_modules/x":{"version":2}}}', 'p')).toThrow(/no version|invalid/);
+  });
+
+  it('lockfileVersion 2 reads only packages; v2/v3 without packages says so', () => {
+    const l = '{"lockfileVersion":2,"packages":{"node_modules/x":{"version":"1.0.0"}},"dependencies":{"y":{"version":"1.0.0"}}}';
+    expect(npmAdapter.parse(l, 'p').map((x) => x.name)).toEqual(['x']);
+    expect(() => npmAdapter.parse('{"lockfileVersion":3}', 'p')).toThrow(/no "packages" map/);
+    expect(() => npmAdapter.parse('{"lockfileVersion":3}', 'p')).not.toThrow(/regenerate/);
+  });
+
+  it('reports real line numbers, including the workspace key', () => {
+    const p = npmAdapter.parse(lock, 'package-lock.json');
+    const lineText = (n: number) => lock.split('\n')[n - 1]!;
+    for (const x of p) {
+      expect(x.line).toBeDefined();
+      expect(lineText(x.line!)).toMatch(/^\s*"[^"]+"\s*:\s*\{/);
+    }
+    const ws = p.find((x) => x.source === 'workspace')!;
+    expect(lineText(ws.line!)).toContain('"packages/ws"');
+    expect(lineText(p.find((x) => x.version === '2.0.0')!.line!)).toContain('b/node_modules/@kitty-fixture/a');
+  });
+
+  it('parses a 20k-entry lockfile quickly', () => {
+    const packages: Record<string, unknown> = { '': { name: 'r' } };
+    for (let i = 0; i < 20000; i++) packages[`node_modules/@kitty-fixture/p${i}`] = { version: '1.0.0', resolved: `https://r/p${i}/-/p${i}-1.0.0.tgz`, integrity: 'sha512-x' };
+    const text = JSON.stringify({ lockfileVersion: 3, packages }, null, 2);
+    const t = Date.now();
+    const got = npmAdapter.parse(text, 'package-lock.json');
+    expect(Date.now() - t).toBeLessThan(2000);
+    expect(got[19999]!.line).toBe(lineOf(text, '"node_modules/@kitty-fixture/p19999"'));
+  });
+
+  it('quoteClip clips and quotes', () => {
+    expect(quoteClip('a\nb')).toBe('"a\\nb"');
+    expect(quoteClip('x'.repeat(100))).toBe('"' + 'x'.repeat(80) + '…"');
   });
 
   it('records lockfile and 1-based line', () => {
@@ -60,7 +127,7 @@ describe('npm adapter', () => {
 });
 
 describe('npm approvals', () => {
-  it('accepts name and name@version keys, ignores false', () => {
+  it('accepts name and name@version keys, skips false entries', () => {
     expect(parseAllowScripts(pj)).toEqual([
       { name: '@kitty-fixture/a', pm: 'npm', via: 'package.json#allowScripts' },
       { name: '@kitty-fixture/b', pm: 'npm', via: 'package.json#allowScripts' },

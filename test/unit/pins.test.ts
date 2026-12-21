@@ -48,8 +48,8 @@ describe('pins', () => {
   it('serializes byte-stably regardless of insertion order and round-trips', () => {
     let a = addPin(emptyPins(), analyzed(pkg({ name: 'zeta' }), fp(D2)), NOW);
     a = addPin(a, analyzed(pkg({ name: '10' }), fp(D1)), NOW);
-    a = addPin(a, analyzed(pkg({ name: 'alpha', source: 'git', commit: 'c0ffee' })), NOW);
-    let b = addPin(emptyPins(), analyzed(pkg({ name: 'alpha', source: 'git', commit: 'c0ffee' })), NOW);
+    a = addPin(a, analyzed(pkg({ name: 'alpha', source: 'git', commit: 'c0ffee'.padEnd(40,'0') })), NOW);
+    let b = addPin(emptyPins(), analyzed(pkg({ name: 'alpha', source: 'git', commit: 'c0ffee'.padEnd(40,'0') })), NOW);
     b = addPin(b, analyzed(pkg({ name: '10' }), fp(D1)), NOW);
     b = addPin(b, analyzed(pkg({ name: 'zeta' }), fp(D2)), NOW);
     const s = serializePins(a);
@@ -115,14 +115,24 @@ describe('pins', () => {
     expect(m1).not.toContain('\n');
     expect(m1).toContain('\\n::error::x');
     const m2 = msg(() => addPin(emptyPins(), analyzed(pkg({ source: 'git', version: evil })), NOW));
-    expect(m2).toContain('no commit');
+    expect(m2).toContain('mutable git ref cannot be pinned');
     expect(m2).not.toContain('\n');
     const m3 = msg(() => addPin(emptyPins(), analyzed(pkg({ source: 'git', version: evil, commit: 'a\nb' })), NOW));
-    expect(m3).toContain('ref contains control characters');
+    expect(m3).toContain('mutable git ref cannot be pinned');
     expect(m3).not.toContain('\n');
     const m4 = msg(() => addPin(emptyPins(), analyzed(pkg({ source: 'git', version: evil, commit: 'a'.repeat(2001) })), NOW));
-    expect(m4).toContain('longer than');
+    expect(m4).toContain('mutable git ref cannot be pinned');
     expect(m4).not.toContain('\n');
+  });
+
+  it('refuses to pin a git dep without a full commit, and never matches one', () => {
+    const g = pkg({ name: '@kitty-fixture/g', source: 'git' });
+    expect(() => addPin(emptyPins(), analyzed(g), NOW)).toThrow(/mutable git ref cannot be pinned: "@kitty-fixture\/g@/);
+    expect(() => addPin(emptyPins(), analyzed({ ...g, commit: 'abc123' }), NOW)).toThrow(UsageError);
+    const p = addPin(emptyPins(), analyzed({ ...g, commit: 'a'.repeat(40) }), NOW);
+    expect(isSourcePinned(p, g)).toBe(false);
+    expect(isSourcePinned(p, { ...g, commit: 'abc123' })).toBe(false);
+    expect(isSourcePinned(p, { ...g, commit: 'a'.repeat(40) })).toBe(true);
   });
 
   it('rejects bad notes', () => {
@@ -144,11 +154,11 @@ describe('pins', () => {
   });
 
   it('source pins match only the exact ref and source', () => {
-    const g = pkg({ name: '@kitty-fixture/g', source: 'git', commit: 'abc123', resolved: 'git+https://x/y.git' });
+    const g = pkg({ name: '@kitty-fixture/g', source: 'git', commit: 'abc123'.padEnd(40,'0'), resolved: 'git+https://x/y.git' });
     const p = addPin(emptyPins(), analyzed(g), NOW);
-    expect(p.sources['@kitty-fixture/g']).toEqual({ source: 'git', ref: 'abc123' });
+    expect(p.sources['@kitty-fixture/g']).toEqual({ source: 'git', ref: 'abc123'.padEnd(40,'0') });
     expect(isSourcePinned(p, g)).toBe(true);
-    expect(isSourcePinned(p, { ...g, commit: 'abc124' })).toBe(false);
+    expect(isSourcePinned(p, { ...g, commit: 'abc124'.padEnd(40,'0') })).toBe(false);
     expect(isSourcePinned(p, { ...g, source: 'tarball' })).toBe(false);
     expect(isSourcePinned(p, { ...g, name: '@kitty-fixture/h' })).toBe(false);
     expect(hasPin(p, '@kitty-fixture/g')).toBe(true);
@@ -163,14 +173,14 @@ describe('pins', () => {
   });
 
   it('a new commit for the same git dep overwrites the source pin via addPin', () => {
-    const g = pkg({ source: 'git', commit: 'aaa' });
-    const p = addPin(addPin(emptyPins(), analyzed(g), NOW), analyzed({ ...g, commit: 'bbb' }), NOW);
-    expect(p.sources[g.name]!.ref).toBe('bbb');
+    const g = pkg({ source: 'git', commit: 'a'.repeat(40) });
+    const p = addPin(addPin(emptyPins(), analyzed(g), NOW), analyzed({ ...g, commit: 'b'.repeat(40) }), NOW);
+    expect(p.sources[g.name]!.ref).toBe('b'.repeat(40));
   });
 
   it('revokePins removes from both maps and is pure', () => {
     let p = addPin(emptyPins(), analyzed(pkg(), fp(D1)), NOW);
-    p = addPin(p, analyzed(pkg({ source: 'git', commit: 'c' }), undefined), NOW);
+    p = addPin(p, analyzed(pkg({ source: 'git', commit: 'c'.repeat(40) }), undefined), NOW);
     const r = revokePins(p, '@kitty-fixture/a');
     expect(hasPin(r, '@kitty-fixture/a')).toBe(false);
     expect(hasPin(p, '@kitty-fixture/a')).toBe(true);
@@ -179,7 +189,7 @@ describe('pins', () => {
 
   it('round-trips prototype-ish package names', () => {
     let p = addPin(emptyPins(), analyzed(pkg({ name: '__proto__' }), fp(D1)), NOW);
-    p = addPin(p, analyzed(pkg({ name: 'constructor', source: 'git', commit: 'c' })), NOW);
+    p = addPin(p, analyzed(pkg({ name: 'constructor', source: 'git', commit: 'c'.repeat(40) })), NOW);
     const s = serializePins(p);
     const back = parsePins(s);
     expect(serializePins(back)).toBe(s);

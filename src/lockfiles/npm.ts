@@ -1,5 +1,5 @@
 import type { ResolvedPackage, Source } from '../core/model.js';
-import { lineOf, quoteClip } from '../util/lines.js';
+import { objectKeyLines, quoteClip } from '../util/lines.js';
 import { LockfileError, type LockfileAdapter } from './types.js';
 
 const NM = 'node_modules/';
@@ -10,7 +10,7 @@ function nameFromKey(key: string): string {
   return i >= 0 ? key.slice(i + NM.length) : key.slice(key.lastIndexOf('/') + 1);
 }
 
-function classify(resolved: string): { source: Source; commit?: string } {
+function classify(resolved: string): { source: Source; commit?: string } | undefined {
   if (GIT_PREFIXES.some((p) => resolved.startsWith(p))) {
     const h = resolved.lastIndexOf('#');
     const c = h >= 0 ? resolved.slice(h + 1) : '';
@@ -23,7 +23,27 @@ function classify(resolved: string): { source: Source; commit?: string } {
     if (cut >= 0) p = p.slice(0, cut);
     return { source: p.includes('/-/') && p.endsWith('.tgz') ? 'registry' : 'tarball' };
   }
-  return { source: 'tarball' };
+  return undefined;
+}
+
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** Integrity of the nearest non-bundled ancestor entry: the tarball that actually ships a bundled dep. */
+function bundleParentIntegrity(
+  key: string,
+  pkgs: Record<string, unknown>,
+  where: string,
+): string | undefined {
+  let end = key.lastIndexOf('/' + NM);
+  while (end > 0) {
+    const anc = pkgs[key.slice(0, end)];
+    if (isObj(anc) && anc.inBundle !== true) {
+      return typeof anc.integrity === 'string' ? anc.integrity : undefined;
+    }
+    end = key.lastIndexOf('/' + NM, end - 1);
+  }
+  throw new LockfileError(`${where}: bundled entry ${quoteClip(key)} has no non-bundled ancestor`);
 }
 
 export const npmAdapter: LockfileAdapter = {
@@ -32,59 +52,84 @@ export const npmAdapter: LockfileAdapter = {
   parse(content, lockfilePath) {
     let doc: unknown;
     try {
-      doc = JSON.parse(content);
+      doc = JSON.parse(content.charCodeAt(0) === 0xfeff ? content.slice(1) : content);
     } catch {
       throw new LockfileError(`${lockfilePath}: invalid JSON`);
     }
-    if (typeof doc !== 'object' || doc === null || Array.isArray(doc)) {
-      throw new LockfileError(`${lockfilePath}: not a lockfile object`);
-    }
-    const d = doc as { lockfileVersion?: unknown; packages?: unknown };
-    if (d.lockfileVersion === 1 || d.packages === undefined) {
+    if (!isObj(doc)) throw new LockfileError(`${lockfilePath}: not a lockfile object`);
+    const lv = doc.lockfileVersion;
+    if (lv === 1) {
       throw new LockfileError(`${lockfilePath}: lockfileVersion 1 is not supported; regenerate with npm >=7`);
     }
-    if (typeof d.packages !== 'object' || d.packages === null || Array.isArray(d.packages)) {
-      throw new LockfileError(`${lockfilePath}: "packages" is not an object`);
+    if (doc.packages === undefined) {
+      if (typeof lv === 'number' && lv >= 2) {
+        throw new LockfileError(`${lockfilePath}: lockfileVersion ${lv} has no "packages" map`);
+      }
+      throw new LockfileError(`${lockfilePath}: no "packages" map; regenerate with npm >=7`);
     }
+    if (!isObj(doc.packages)) throw new LockfileError(`${lockfilePath}: "packages" is not an object`);
+    const pkgs = doc.packages;
+    const lines = objectKeyLines(content);
     const out: ResolvedPackage[] = [];
-    for (const [key, raw] of Object.entries(d.packages as Record<string, unknown>)) {
+    for (const [key, raw] of Object.entries(pkgs)) {
       if (key === '') continue;
-      if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-        throw new LockfileError(`${lockfilePath}: malformed entry ${quoteClip(key)}`);
-      }
-      const e = raw as Record<string, unknown>;
-      const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
-      const isLink = e.link === true;
-      const version = str(e.version);
-      if (!isLink && version === undefined) {
-        throw new LockfileError(`${lockfilePath}: entry ${quoteClip(key)} has no version`);
-      }
-      const name = str(e.name) ?? nameFromKey(key);
-      const resolved = str(e.resolved);
-      const integrity = str(e.integrity);
+      const bad = (what: string): LockfileError =>
+        new LockfileError(`${lockfilePath}: entry ${quoteClip(key)} ${what}`);
+      if (!isObj(raw)) throw bad('is malformed');
+      const e = raw;
+      const optStr = (f: string): string | undefined => {
+        const v = e[f];
+        if (v === undefined) return undefined;
+        if (typeof v !== 'string') throw bad(`has invalid "${f}"`);
+        return v;
+      };
+      const optBool = (f: string): boolean => {
+        const v = e[f];
+        if (v === undefined) return false;
+        if (typeof v !== 'boolean') throw bad(`has invalid "${f}"`);
+        return v;
+      };
+      const isLink = optBool('link');
+      const inBundle = optBool('inBundle');
+      const hasInstallScript = optBool('hasInstallScript');
+      const version = optStr('version');
+      const resolved = optStr('resolved');
+      const integrity = optStr('integrity');
+      const nameField = optStr('name');
+      if (!isLink && version === undefined) throw bad('has no version');
+      const name = nameField ?? nameFromKey(key);
+      if (name === '') throw bad('has an empty name');
+
       let source: Source;
       let commit: string | undefined;
-      let keepResolved = resolved;
+      let outResolved = resolved;
+      let outIntegrity = integrity;
       if (isLink) source = 'link';
-      else if (!key.includes(NM)) source = 'workspace';
-      else if (resolved === undefined || e.inBundle === true) {
-        // Bundled or resolved-less registry entries: npm still runs their install scripts.
-        source = 'registry';
-        keepResolved = e.inBundle === true ? undefined : resolved;
-        if (resolved !== undefined) ({ source, commit } = classify(resolved));
-        if (e.inBundle === true) source = 'registry';
-      } else ({ source, commit } = classify(resolved));
+      else if (inBundle) {
+        if (!hasInstallScript) continue; // ships inside its parent tarball; nothing runs
+        source = 'tarball';
+        outResolved = undefined;
+        outIntegrity = bundleParentIntegrity(key, pkgs, lockfilePath);
+      } else {
+        const c = resolved === undefined ? undefined : classify(resolved);
+        if (!key.includes(NM)) {
+          // Workspace member; a remote resolved still wins (fail safe).
+          if (c && c.source !== 'file') ({ source, commit } = c);
+          else source = 'workspace';
+        } else if (c) ({ source, commit } = c);
+        else source = resolved === undefined ? 'registry' : 'tarball';
+      }
       const pkg: ResolvedPackage = {
         name,
         version: version ?? '',
         source,
-        hasInstallScript: e.hasInstallScript === true,
+        hasInstallScript,
         lockfile: lockfilePath,
       };
-      if (keepResolved !== undefined) pkg.resolved = keepResolved;
-      if (integrity !== undefined) pkg.integrity = integrity;
+      if (outResolved !== undefined) pkg.resolved = outResolved;
+      if (outIntegrity !== undefined) pkg.integrity = outIntegrity;
       if (commit !== undefined) pkg.commit = commit;
-      const line = lineOf(content, JSON.stringify(key));
+      const line = lines.get(key);
       if (line !== undefined) pkg.line = line;
       out.push(pkg);
     }

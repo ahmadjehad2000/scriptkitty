@@ -78,7 +78,9 @@ export interface PmApproval {
 }
 
 /** Usage or configuration error; the CLI maps it to exit code 2. */
-export class UsageError extends Error {}
+export class UsageError extends Error {
+  override name = 'UsageError';
+}
 
 export interface Report {
   schemaVersion: 1;

@@ -8,4 +8,6 @@ export interface LockfileAdapter {
   parse(content: string, lockfilePath: string): ResolvedPackage[];
 }
 
-export class LockfileError extends Error {}
+export class LockfileError extends Error {
+  override name = 'LockfileError';
+}

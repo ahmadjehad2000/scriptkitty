@@ -96,8 +96,27 @@ describe('pins', () => {
   it('registry pin without fingerprint is a UsageError', () => {
     expect(() => addPin(emptyPins(), analyzed(pkg()), NOW)).toThrow(UsageError);
     expect(() => addPin(emptyPins(), analyzed(pkg()), NOW)).toThrow(
-      'cannot pin @kitty-fixture/a@1.0.0: no fingerprint',
+      'cannot pin "@kitty-fixture/a@1.0.0": no fingerprint',
     );
+  });
+
+  it('quotes the version in no-fingerprint and no-ref errors', () => {
+    const evil = '1.0.0\n::error::x';
+    const msg = (fn: () => unknown): string => {
+      try {
+        fn();
+      } catch (e) {
+        return (e as Error).message;
+      }
+      return '';
+    };
+    const m1 = msg(() => addPin(emptyPins(), analyzed(pkg({ version: evil })), NOW));
+    expect(m1).toContain('no fingerprint');
+    expect(m1).not.toContain('\n');
+    expect(m1).toContain('\\n::error::x');
+    const m2 = msg(() => addPin(emptyPins(), analyzed(pkg({ source: 'git', version: evil })), NOW));
+    expect(m2).toContain('no commit');
+    expect(m2).not.toContain('\n');
   });
 
   it('rejects bad notes', () => {

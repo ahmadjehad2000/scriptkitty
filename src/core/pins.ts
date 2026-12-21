@@ -215,7 +215,7 @@ export function addPin(p: PinFile, a: Analyzed, now: Date, note?: string): PinFi
   if (nWhy) throw new UsageError(`cannot pin ${clip(pkg.name)}: package name ${nWhy}`);
   const out = clonePins(p);
   if (pkg.source === 'registry') {
-    if (!a.fp) throw new UsageError(`cannot pin ${pkg.name}@${pkg.version}: no fingerprint`);
+    if (!a.fp) throw new UsageError(`cannot pin ${key(`${pkg.name}@${pkg.version}`)}: no fingerprint`);
     const vWhy = checkText(pkg.version, MAX_VERSION);
     if (vWhy) throw new UsageError(`cannot pin ${pkg.name}: version ${vWhy}`);
     if (isDigestPinned(out, pkg.name, a.fp.digest)) return out;
@@ -231,7 +231,7 @@ export function addPin(p: PinFile, a: Analyzed, now: Date, note?: string): PinFi
   }
   const ref = sourceRef(pkg);
   if (ref === undefined) {
-    throw new UsageError(`cannot pin ${pkg.name}@${pkg.version}: no commit, integrity or resolved URL`);
+    throw new UsageError(`cannot pin ${key(`${pkg.name}@${pkg.version}`)}: no commit, integrity or resolved URL`);
   }
   const rWhy = checkText(ref, MAX_REF);
   if (rWhy) throw new UsageError(`cannot pin ${pkg.name}@${pkg.version}: ref ${rWhy}`);

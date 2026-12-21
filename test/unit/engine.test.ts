@@ -590,6 +590,48 @@ describe('runCheck: only approvals already in the base count (R36)', () => {
     expect(brief(report.findings)).toEqual([{ kind: 'PENDING', name: `${S}no-change`, version: '1.0.1' }]);
   });
 
+  it('I2: a name the base allowlist approves, added by the PR as a new scripted dependency → NEW_SCRIPTED', async () => {
+    const s = SCENARIOS['bump-adds-postinstall'];
+    const r = await start(s.registry);
+    const dist = (n: string, v: string) => r.dist(n, v);
+    const name = `${S}adds-script`;
+    // the base approves the name ahead of time (or keeps a stale entry) but has no such dependency
+    const base = project(npmProject({ registry: s.registry, deps: [], allowScripts: [name], dist }));
+    const head = project(npmProject({ registry: s.registry, deps: [{ name, version: '1.1.0' }], allowScripts: [name], dist }));
+    const report = await runCheck({ head: head.read, headExists: head.exists, base: base.read, baseExists: base.exists, client: client(r) });
+    expect(brief(report.findings)).toEqual([{ kind: 'NEW_SCRIPTED', name, version: '1.1.0' }]);
+    expect(report.findings[0]!.detail).toMatch(/^approved by name; not in base/);
+    // without a base nothing changes: info
+    const headOnly = await runCheck({ head: head.read, headExists: head.exists, client: client(r) });
+    expect(brief(headOnly.findings)).toEqual([{ kind: 'PM_APPROVED_UNPINNED', name, version: '1.1.0' }]);
+  });
+
+  it("I2: another package manager's allowlist does not approve an npm entry (repo with two lockfiles)", () => withFakePnpm(async () => {
+    const s = SCENARIOS['bump-no-change'];
+    const r = await start(s.registry);
+    const dist = (n: string, v: string) => r.dist(n, v);
+    const name = `${S}no-change`;
+    const side = (deps: Dep[]): Files => {
+      const f = npmProject({ registry: s.registry, deps, dist });
+      // pnpm (the fake adapter's PM) approves the name; npm's allowScripts does not
+      const pj = JSON.parse(f['package.json']!) as Record<string, unknown>;
+      pj['pnpm'] = { onlyBuiltDependencies: [name] };
+      f['package.json'] = JSON.stringify(pj);
+      f['pnpm-lock.yaml'] = '[]';
+      return f;
+    };
+    const base = project(side(s.base));
+    const head = project(side(s.head));
+    const report = await runCheck({ head: head.read, headExists: head.exists, base: base.read, baseExists: base.exists, client: client(r) });
+    expect(brief(report.findings)).toEqual([{ kind: 'PENDING', name, version: '1.0.1' }]);
+    const headOnly = await runCheck({ head: head.read, headExists: head.exists, client: client(r) });
+    expect(brief(headOnly.findings)).toEqual([{ kind: 'PENDING', name, version: '1.0.1' }]);
+    // init does not pin it on the strength of the other package manager's approval
+    const init = await runInit({ head: head.read, headExists: head.exists, client: client(r), now: new Date('2026-12-21T00:00:00.000Z') });
+    expect(Object.keys(init.pins.registry)).toEqual([]);
+    expect(init.pending.map((a) => a.pkg.name)).toEqual([name]);
+  }));
+
   it('without a base, head approvals count', async () => {
     const { opts } = await scenario('self-approved-in-pr');
     const { base: _b, baseExists: _e, ...headOnly } = opts;

@@ -9313,11 +9313,16 @@ function newestPin(entries) {
   return entries.reduce((n, e) => cmp2(e.approvedAt, n.approvedAt) > 0 ? e : n);
 }
 function diff(input) {
-  let { head, base, pins, pmApprovals } = input, approvedByPm = /* @__PURE__ */ new Map;
-  for (let a of pmApprovals)
-    if (!approvedByPm.has(a.name))
-      approvedByPm.set(a.name, a.via);
-  let baseByName = /* @__PURE__ */ new Map;
+  let { head, base, pins, pmApprovals, lockfilePms } = input, approvedByPm = /* @__PURE__ */ new Map;
+  for (let a of pmApprovals) {
+    let k = JSON.stringify([a.pm, a.name]);
+    if (!approvedByPm.has(k))
+      approvedByPm.set(k, a.via);
+  }
+  let approvalOf = (a) => {
+    let pm = has3(lockfilePms, a.pkg.lockfile) ? lockfilePms[a.pkg.lockfile] : void 0;
+    return pm === void 0 ? void 0 : approvedByPm.get(JSON.stringify([pm, a.pkg.name]));
+  }, baseByName = /* @__PURE__ */ new Map;
   for (let b of base ?? []) {
     let l = baseByName.get(b.pkg.name);
     if (l)
@@ -9368,11 +9373,15 @@ function diff(input) {
       add(a, "CHANGED_APPROVED", `digest ${short(digest)} not in approved set (${pinned.length} approved)${sfx}`, newest.firstVersion);
       continue;
     }
-    let via = approvedByPm.get(pkg.name);
+    let via = approvalOf(a);
     if (via !== void 0) {
       let scriptedBase = baseEntries.filter(isScripted);
-      if (baseEntries.length === 0 || base === void 0) {
+      if (base === void 0) {
         add(a, "PM_APPROVED_UNPINNED", `approved via ${clip2(via)}; no scriptkitty pin`);
+        continue;
+      }
+      if (baseEntries.length === 0) {
+        add(a, "NEW_SCRIPTED", `approved by name; not in base (via ${clip2(via)})${sfx}`);
         continue;
       }
       if (baseEntries.some((b) => b.fp?.digest === digest)) {
@@ -10894,7 +10903,7 @@ async function runCheck(o) {
     let committed = await committedTree(o, h);
     h.pkgs = await applyBerryCache(h.pkgs, h.lockfiles, committed, o.base), h.pkgs = await applyCommittedNodeModules(h.pkgs, h.lockfiles, committed, o.base);
   }
-  let deepFor = approvedDeep(o.deep === !0, h.pins, approvals), analyzed = await analyzeHead(h.pkgs, o.client, deepFor), base = basePkgs === void 0 ? void 0 : await analyzeBase(basePkgs, analyzed, h.pins, o.client, deepFor), findings = diff({ head: analyzed, ...base !== void 0 ? { base } : {}, pins: h.pins, pmApprovals: approvals }), count = (k) => findings.filter((f) => f.kind === k).length;
+  let deepFor = approvedDeep(o.deep === !0, h.pins, approvals), analyzed = await analyzeHead(h.pkgs, o.client, deepFor), base = basePkgs === void 0 ? void 0 : await analyzeBase(basePkgs, analyzed, h.pins, o.client, deepFor), lockfilePms = Object.fromEntries(h.lockfiles.map((l) => [l.path, l.adapter.pm])), findings = diff({ head: analyzed, ...base !== void 0 ? { base } : {}, pins: h.pins, pmApprovals: approvals, lockfilePms }), count = (k) => findings.filter((f) => f.kind === k).length;
   return {
     schemaVersion: 1,
     tool: { name: "scriptkitty", version: VERSION },
@@ -10916,7 +10925,10 @@ async function analyzeNames(o) {
   return { analyzed: await analyzeHead(h.pkgs.filter((p) => want.has(p.name)), o.client, () => !0), pins: h.pins };
 }
 async function runInit(o) {
-  let h = await loadHead(o), analyzed = await analyzeHead(h.pkgs, o.client, approvedDeep(o.deep === !0, h.pins, h.approvals)), approved = new Set(h.approvals.map((a) => a.name)), pins = h.pins, pending = [];
+  let h = await loadHead(o), analyzed = await analyzeHead(h.pkgs, o.client, approvedDeep(o.deep === !0, h.pins, h.approvals)), pmOf = new Map(h.lockfiles.map((l) => [l.path, l.adapter.pm])), approved = new Set(h.approvals.map((a) => JSON.stringify([a.pm, a.name]))), isApproved = (p) => {
+    let pm = pmOf.get(p.lockfile);
+    return pm !== void 0 && approved.has(JSON.stringify([pm, p.name]));
+  }, pins = h.pins, pending = [];
   for (let a of analyzed) {
     let { pkg } = a, pinnable;
     if (pkg.source === "registry") {
@@ -10930,7 +10942,7 @@ async function runInit(o) {
         continue;
       pinnable = !has4(pins.sources, pkg.name);
     }
-    if (pinnable && approved.has(pkg.name))
+    if (pinnable && isApproved(pkg))
       try {
         pins = addPin(pins, a, o.now);
         continue;

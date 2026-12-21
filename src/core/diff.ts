@@ -1,4 +1,4 @@
-import { SEVERITY, type Analyzed, type Finding, type FindingKind, type PmApproval } from './model.js';
+import { SEVERITY, type Analyzed, type Finding, type FindingKind, type PmApproval, type PmId } from './model.js';
 import { isDigestPinned, isSourcePinned, type PinEntry, type PinFile } from './pins.js';
 import { quoteClip } from '../util/lines.js';
 
@@ -7,6 +7,11 @@ export interface DiffInput {
   base?: Analyzed[];
   pins: PinFile;
   pmApprovals: PmApproval[];
+  /**
+   * I2 (R104): the package manager of each lockfile path. An approval counts for an entry only when its PM is the
+   * entry's lockfile's: one PM's allowlist never approves another's install. A lockfile missing here approves nothing.
+   */
+  lockfilePms: Readonly<Record<string, PmId>>;
 }
 
 const has = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
@@ -39,9 +44,16 @@ function newestPin(entries: PinEntry[]): PinEntry {
 }
 
 export function diff(input: DiffInput): Finding[] {
-  const { head, base, pins, pmApprovals } = input;
+  const { head, base, pins, pmApprovals, lockfilePms } = input;
   const approvedByPm = new Map<string, string>();
-  for (const a of pmApprovals) if (!approvedByPm.has(a.name)) approvedByPm.set(a.name, a.via);
+  for (const a of pmApprovals) {
+    const k = JSON.stringify([a.pm, a.name]);
+    if (!approvedByPm.has(k)) approvedByPm.set(k, a.via);
+  }
+  const approvalOf = (a: Analyzed): string | undefined => {
+    const pm = has(lockfilePms, a.pkg.lockfile) ? lockfilePms[a.pkg.lockfile] : undefined;
+    return pm === undefined ? undefined : approvedByPm.get(JSON.stringify([pm, a.pkg.name]));
+  };
 
   const baseByName = new Map<string, Analyzed[]>();
   for (const b of base ?? []) {
@@ -102,11 +114,17 @@ export function diff(input: DiffInput): Finding[] {
       continue;
     }
 
-    const via = approvedByPm.get(pkg.name);
+    const via = approvalOf(a);
     if (via !== undefined) {
       const scriptedBase = baseEntries.filter(isScripted);
-      if (baseEntries.length === 0 || base === undefined) {
+      if (base === undefined) {
         add(a, 'PM_APPROVED_UNPINNED', `approved via ${clip(via)}; no scriptkitty pin`);
+        continue;
+      }
+      if (baseEntries.length === 0) {
+        // I2 (R104): an allowlist entry approves a name, not code; a dependency the base did not have is new
+        // install-time code, whatever the allowlist said ahead of time
+        add(a, 'NEW_SCRIPTED', `approved by name; not in base (via ${clip(via)})${sfx}`);
         continue;
       }
       if (baseEntries.some((b) => b.fp?.digest === digest)) {

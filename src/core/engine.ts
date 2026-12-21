@@ -5,7 +5,9 @@
  *   `lockfile`, each refined by its adapter with the tree beside it (Bun: package.json#patchedDependencies).
  *   Pins come from the head `scriptkitty.lock.json`.
  * - Approvals (R36): with a base, only PM approvals present on both base and head (name + PM)
- *   count, so a PR cannot approve its own install script; without a base, the head's.
+ *   count, so a PR cannot approve its own install script; without a base, the head's. An approval
+ *   counts only for entries of its own PM's lockfiles (I2), and with a base only for names the base
+ *   already had (diff: "approved by name; not in base" is NEW_SCRIPTED).
  * - Analysed on head (R37): every entry except link/workspace (the project itself); pinned and
  *   approved names always with deep semantics, on the base too.
  * - Base (R39, when given): lockfiles detected on the base itself and pooled; none at all means an
@@ -1076,7 +1078,8 @@ export async function runCheck(o: CheckOptions): Promise<Report> {
   const deepFor = approvedDeep(o.deep === true, h.pins, approvals);
   const analyzed = await analyzeHead(h.pkgs, o.client, deepFor);
   const base = basePkgs === undefined ? undefined : await analyzeBase(basePkgs, analyzed, h.pins, o.client, deepFor);
-  const findings = diff({ head: analyzed, ...(base !== undefined ? { base } : {}), pins: h.pins, pmApprovals: approvals });
+  const lockfilePms = Object.fromEntries(h.lockfiles.map((l) => [l.path, l.adapter.pm] as const));
+  const findings = diff({ head: analyzed, ...(base !== undefined ? { base } : {}), pins: h.pins, pmApprovals: approvals, lockfilePms });
   const count = (k: FindingKind): number => findings.filter((f) => f.kind === k).length;
   return {
     schemaVersion: 1,
@@ -1131,7 +1134,13 @@ export async function analyzeNames(o: AnalyzeNamesOptions): Promise<{ analyzed: 
 export async function runInit(o: InitOptions): Promise<{ pins: PinFile; pending: Analyzed[] }> {
   const h = await loadHead(o);
   const analyzed = await analyzeHead(h.pkgs, o.client, approvedDeep(o.deep === true, h.pins, h.approvals));
-  const approved = new Set(h.approvals.map((a) => a.name));
+  // I2: an approval counts for an entry only from the PM of the entry's own lockfile
+  const pmOf = new Map(h.lockfiles.map((l) => [l.path, l.adapter.pm] as const));
+  const approved = new Set(h.approvals.map((a) => JSON.stringify([a.pm, a.name])));
+  const isApproved = (p: ResolvedPackage): boolean => {
+    const pm = pmOf.get(p.lockfile);
+    return pm !== undefined && approved.has(JSON.stringify([pm, p.name]));
+  };
   let pins = h.pins;
   const pending: Analyzed[] = [];
   for (const a of analyzed) {
@@ -1146,7 +1155,7 @@ export async function runInit(o: InitOptions): Promise<{ pins: PinFile; pending:
       if (isSourcePinned(pins, pkg)) continue;
       pinnable = !has(pins.sources, pkg.name);
     }
-    if (pinnable && approved.has(pkg.name)) {
+    if (pinnable && isApproved(pkg)) {
       try {
         pins = addPin(pins, a, o.now);
         continue;

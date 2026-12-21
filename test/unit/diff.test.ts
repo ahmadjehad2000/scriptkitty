@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { diff } from '../../src/core/diff.js';
+import { diff as realDiff, type DiffInput } from '../../src/core/diff.js';
 import type { Analyzed, PmApproval, ResolvedPackage, ScriptFingerprint } from '../../src/core/model.js';
 import { addPin, emptyPins, type PinFile } from '../../src/core/pins.js';
 
@@ -37,6 +37,9 @@ const pinned = (digest: string, name = N): PinFile =>
   addPin(emptyPins(), scripted(digest, { name }), NOW);
 const pm = (name = N): PmApproval => ({ name, pm: 'npm', via: 'package.json#allowScripts' });
 const kinds = (fs: { kind: string }[]): string[] => fs.map((f) => f.kind);
+/** I2: approvals match by (name, PM of the entry's lockfile); these fixtures' entries are npm's unless a test says otherwise. */
+const LOCKFILE_PMS: DiffInput['lockfilePms'] = { 'package-lock.json': 'npm', 'bun.lock': 'bun' };
+const diff = (i: Omit<DiffInput, 'lockfilePms'> & Partial<Pick<DiffInput, 'lockfilePms'>>) => realDiff({ lockfilePms: LOCKFILE_PMS, ...i });
 
 describe('diff', () => {
   it('pinned + same digest -> silent; version bump with same digest -> silent', () => {
@@ -90,9 +93,30 @@ describe('diff', () => {
     expect(f[0]!.severity).toBe('info');
   });
 
-  it('PM-approved without pin: no base or name absent from base -> PM_APPROVED_UNPINNED', () => {
+  // I2 (R104): this used to be "no base or name absent from base -> PM_APPROVED_UNPINNED". A name the base's
+  // allowlist approves ahead of time (or a stale entry) let a brand-new scripted dependency pass as info under
+  // --base. Without a base nothing changes; with one, a name absent from the base is new install-time code.
+  it('PM-approved without pin: no base -> PM_APPROVED_UNPINNED; name absent from base -> NEW_SCRIPTED', () => {
     expect(kinds(diff({ head: [scripted(D('a'))], pins: emptyPins(), pmApprovals: [pm()] }))).toEqual(['PM_APPROVED_UNPINNED']);
-    expect(kinds(diff({ head: [scripted(D('a'))], base: [], pins: emptyPins(), pmApprovals: [pm()] }))).toEqual(['PM_APPROVED_UNPINNED']);
+    const f = diff({ head: [scripted(D('a'))], base: [], pins: emptyPins(), pmApprovals: [pm()] });
+    expect(kinds(f)).toEqual(['NEW_SCRIPTED']);
+    expect(f[0]!.severity).toBe('high');
+    expect(f[0]!.detail).toMatch(/^approved by name; not in base/);
+    const other = diff({ head: [scripted(D('a'))], base: [scripted(D('a'), { name: `${N}-other` })], pins: emptyPins(), pmApprovals: [pm()] });
+    expect(kinds(other)).toEqual(['NEW_SCRIPTED']);
+  });
+
+  it('I2: approvals match by (name, PM of the entry\'s lockfile); another PM\'s allowlist approves nothing here', () => {
+    const bunOnly: PmApproval = { name: N, pm: 'bun', via: 'package.json#trustedDependencies' };
+    // npm entry, bun approval: unapproved
+    expect(kinds(diff({ head: [scripted(D('a'))], pins: emptyPins(), pmApprovals: [bunOnly] }))).toEqual(['PENDING']);
+    expect(kinds(diff({ head: [scripted(D('a'))], base: [], pins: emptyPins(), pmApprovals: [bunOnly] }))).toEqual(['NEW_SCRIPTED']);
+    expect(kinds(diff({ head: [scripted(D('b'))], base: [scripted(D('a'))], pins: emptyPins(), pmApprovals: [bunOnly] }))).toEqual(['NEW_SCRIPTED']);
+    // the bun entry of the same name is approved by it
+    const bunEntry = scripted(D('a'), { lockfile: 'bun.lock' });
+    expect(kinds(diff({ head: [bunEntry], pins: emptyPins(), pmApprovals: [bunOnly] }))).toEqual(['PM_APPROVED_UNPINNED']);
+    // an entry of a lockfile with no known PM is never approved
+    expect(kinds(diff({ head: [scripted(D('a'), { lockfile: 'other/package-lock.json' })], pins: emptyPins(), pmApprovals: [pm()] }))).toEqual(['PENDING']);
   });
 
   it('PM-approved without pin: digest differs or base unscripted -> CHANGED_APPROVED', () => {

@@ -37,7 +37,9 @@ scriptkitty check --base origin/main --fail-on
 
 - **`--base <ref>`** compares with a git ref: in CI, the pull request's base SHA. The base lockfile tells a new
   package from an old one. The base's package-manager approvals are the only ones that count, so a pull request
-  cannot approve its own install scripts by editing `allowScripts`. The registry configuration (`.npmrc`,
+  cannot approve its own install scripts by editing `allowScripts`. An approval covers only the entries of that
+  package manager's own lockfile, so in a repository with `bun.lock` and `package-lock.json`, Bun's
+  `trustedDependencies` approves nothing in `package-lock.json`. The registry configuration (`.npmrc`,
   `.yarnrc.yml`) is read from the base too. Committed caches, `node_modules` and Yarn unplugged folders are
   compared with the base only when you pass `--base`.
 - **Without `--base`**, there is nothing to compare with, and only pinned digests are enforced:
@@ -63,11 +65,11 @@ scriptkitty check --base origin/main --fail-on
 | Finding | Severity | `--fail-on` | Meaning |
 |---|---|---|---|
 | `CHANGED_APPROVED` | high | `changed` | An approved package's install-time code is not what was approved. Either its digest is not among its pins, or it is approved only by the package manager and its code differs from the base version's. This includes an approved package that gains a script it did not have. |
-| `NEW_SCRIPTED` | high | `new` | Needs a base. A scripted package that is not approved and was not scripted under that name in the base, or whose install code changed since the base. |
+| `NEW_SCRIPTED` | high | `new` | Needs a base. A scripted package that is not approved and was not scripted under that name in the base, or whose install code changed since the base. Also a package that the package manager approves by name but that the base did not have ("approved by name; not in base"): an allowlist entry approves a name, not code. |
 | `UNVERIFIABLE` | high | `unverifiable` | A git, tarball, file or patched source whose commit or integrity is not pinned. Also any package that the package manager would install from a committed cache, `node_modules` or unplugged folder that the pull request changed. |
 | `PENDING` | warn | `pending` | A scripted package that nobody has approved, and that the base already had. This is the backlog `init` lists. |
 | `INCOMPLETE` | warn | `incomplete` | It could not be analysed: the registry was unreachable, metadata was missing, offline mode had no cached copy, or the tarball did not match the lockfile integrity. |
-| `PM_APPROVED_UNPINNED` | info | | Your package manager approves it and it has no scriptkitty pin yet. With a base, its install code is the same as the base version's, or the base did not have the package. Without a base, every such package, changed or not. |
+| `PM_APPROVED_UNPINNED` | info | | Your package manager approves it and it has no scriptkitty pin yet. With a base, its install code is the same as the base version's. Without a base, every such package, changed or not. |
 | `STALE_PIN` | info | | A pin for a package that is no longer in the lockfile. |
 
 Notes on a finding:

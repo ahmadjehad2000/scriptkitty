@@ -117,7 +117,7 @@ Run it **before** any install step.
 > Changed or new install-time code is detected against a **pin** in `scriptkitty.lock.json` or against a **base** (`--base <ref>`, which every CI integration passes). Without either, only pinned digests are enforced. A package that only your package manager approves is then just info, and a new scripted dependency is just `PENDING`, so `--fail-on` still exits 0.
 
 - A pinned package whose scripts or launched files changed, on every run.
-- With `--base`: a new scripted dependency, or a package that your package manager approves whose install code differs from the base's.
+- With `--base`: a new scripted dependency (even one your package manager's allowlist already names), or a package that your package manager approves whose install code differs from the base's.
 - Tarballs that don't match the lockfile integrity. Those come out `INCOMPLETE`, never trusted.
 - git, tarball, file and patched sources. They are `UNVERIFIABLE` until you pin the exact commit or integrity.
 - Scripts too complex to map to the files they launch (`opaque`). These are flagged as "launched files unknown" and pinned to the whole tarball. They are never passed silently.

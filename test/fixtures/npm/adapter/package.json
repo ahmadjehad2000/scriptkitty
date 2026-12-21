@@ -1,0 +1,10 @@
+{
+  "name": "@kitty-fixture/root",
+  "version": "1.0.0",
+  "workspaces": ["packages/*"],
+  "allowScripts": {
+    "@kitty-fixture/a": true,
+    "@kitty-fixture/b@1.0.0": true,
+    "@kitty-fixture/denied": false
+  }
+}

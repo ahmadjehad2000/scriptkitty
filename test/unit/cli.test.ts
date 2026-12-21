@@ -215,8 +215,9 @@ describe('check', () => {
     expect(ok).toEqual({ code: 0, out: '', err: '' });
     const file = join(dir, 'out/report.json');
     expect(validateReport(JSON.parse(readFileSync(file, 'utf8'))).summary.new).toBe(1);
-    const umask = process.umask();
-    expect(statSync(file).mode & 0o777).toBe(0o644 & ~umask);
+    // Windows has no POSIX permission bits: Node reports 0o666 for any file without the read-only attribute.
+    if (process.platform === 'win32') expect(statSync(file).mode & 0o777).toBe(0o666);
+    else expect(statSync(file).mode & 0o777).toBe(0o644 & ~process.umask());
     const txt = await run(['check', '--base', 'HEAD', '--output', 'report.txt', ...reg(r)], { cwd: dir, isTTY: true });
     expect(txt.out).toBe('');
     const text = readFileSync(join(dir, 'report.txt'), 'utf8');

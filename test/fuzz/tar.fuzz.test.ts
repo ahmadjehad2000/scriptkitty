@@ -15,6 +15,19 @@ const IMPLS: [string, Untar][] = [['tar7', untar as unknown as Untar], ['tar6', 
 
 const LIMITS = { maxEntryBytes: 1 << 16, maxTotalBytes: 1 << 20 };
 
+/**
+ * How this OS's filesystem looks a name up: Windows matches case-insensitively and drops trailing dots and spaces of
+ * each segment, macOS matches case-insensitively, Linux matches the exact bytes. So on Windows a lookup of `A.js`
+ * or `a.js.` opens the `a.js` the extractor wrote. readTarGz returns exact names and refuses any archive with two
+ * entries that fold together, so the file a lookup finds on disk is the one entry of the same fold class.
+ */
+const diskFold = (p: string): string =>
+  process.platform === 'win32'
+    ? p.toLowerCase().split('/').map((s) => s.replace(/[. ]+$/, '')).join('/')
+    : process.platform === 'darwin'
+      ? p.toLowerCase()
+      : p;
+
 function check(gz: Uint8Array, wanted: Set<string>): void {
   try {
     const m = readTarGz(gz, wanted, LIMITS);
@@ -170,7 +183,10 @@ describe('readTarGz fuzz', () => {
             } catch {
               onDisk = null;
             }
-            const got = ours.get(w);
+            // Linux: exactly ours.get(w). Folding filesystems: the one returned entry the lookup of w aliases.
+            const same = [...ours.keys()].filter((k) => diskFold(k) === diskFold(w));
+            if (same.length > 1) throw new Error(`[${impl}] readTarGz returned ${JSON.stringify(same)}, one file on this filesystem`);
+            const got = same.length === 1 ? ours.get(same[0]!) : undefined;
             if (onDisk === null) {
               if (got !== undefined) throw new Error(`[${impl}] readTarGz returned ${w} but npm extraction has no such file`);
             } else if (got === undefined || Buffer.compare(Buffer.from(got), onDisk) !== 0) {

@@ -209,6 +209,7 @@ async function bun(env: Env, args: string[], o: BunOpts = {}): Promise<{ code: n
       env: {
         ...isolatedEnv(),
         HOME: home,
+        USERPROFILE: home, // the home Bun reads on Windows
         HTTP_PROXY: '',
         HTTPS_PROXY: '',
         http_proxy: '',

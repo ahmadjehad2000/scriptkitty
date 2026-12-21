@@ -149,12 +149,14 @@ export async function regenerateBunFixture(): Promise<string> {
 
 /**
  * m3: the environment of the regen's Bun child: none of the caller's npm/Bun install config (isolatedEnv), its own
- * HOME (no ~/.npmrc or ~/.bunfig.toml), its own cache, and no proxy for the in-process fake registry.
+ * HOME (no ~/.npmrc or ~/.bunfig.toml; USERPROFILE too, the home Bun reads on Windows), its own cache, and no proxy
+ * for the in-process fake registry.
  */
 export function regenEnv(dir: string, githubApiUrl: string): Record<string, string | undefined> {
   return {
     ...isolatedEnv(),
     HOME: dir,
+    USERPROFILE: dir,
     HTTP_PROXY: '',
     HTTPS_PROXY: '',
     http_proxy: '',

@@ -77,7 +77,11 @@ describe('fsReader', () => {
     await expect(detectLockfiles(fsReader(root, { maxBytes: 5 }), exists)).rejects.toThrow(/bun install --save-text-lockfile/);
   });
   it('ENAMETOOLONG maps to UsageError', async () => {
-    await expect(read('a'.repeat(5000))).rejects.toBeInstanceOf(UsageError);
+    // Windows never reports ENAMETOOLONG for an over-long name component: it answers ENOENT (an invalid name, seen on
+    // windows-latest), and no file can exist under that name, so "missing" is the right answer there. Everywhere
+    // else the OS's ENAMETOOLONG must become a UsageError.
+    if (process.platform === 'win32') expect(await read('a'.repeat(5000))).toBeUndefined();
+    else await expect(read('a'.repeat(5000))).rejects.toBeInstanceOf(UsageError);
   });
   it('directories read as undefined', async () => {
     expect(await read('sub')).toBeUndefined();

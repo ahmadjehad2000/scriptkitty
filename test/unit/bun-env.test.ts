@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { regenEnv } from '../fixtures/bun/regen.js';
 import { isolatedEnv } from '../helpers/bun-env.js';
@@ -29,7 +30,10 @@ describe('isolatedEnv (the real-Bun children of the tests and the fixture regen)
       const env = regenEnv('/kitty-fixture/dir', 'http://127.0.0.1:1');
       expect(env['npm_config_registry']).toBeUndefined();
       expect(env['HOME']).toBe('/kitty-fixture/dir');
-      expect(env['BUN_INSTALL_CACHE_DIR']).toBe('/kitty-fixture/dir/.cache');
+      // Bun on Windows takes its home (~/.npmrc, ~/.bunfig.toml) from USERPROFILE, not HOME.
+      expect(env['USERPROFILE']).toBe('/kitty-fixture/dir');
+      // A native path: join uses backslashes on Windows.
+      expect(env['BUN_INSTALL_CACHE_DIR']).toBe(join('/kitty-fixture/dir', '.cache'));
     } finally {
       if (saved === undefined) delete process.env['npm_config_registry'];
       else process.env['npm_config_registry'] = saved;

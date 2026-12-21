@@ -68,7 +68,10 @@ function jsrRoutes(): Record<string, string> {
   };
 }
 
-/** The environment of the Deno child: none of the caller's npm or Deno config, its own HOME and DENO_DIR. */
+/**
+ * The environment of the Deno child: none of the caller's npm or Deno config, its own HOME (USERPROFILE too, the
+ * home Deno reads on Windows) and DENO_DIR.
+ */
 export function denoRegenEnv(dir: string, npmUrl: string, jsrUrl: string): Record<string, string | undefined> {
   const out: Record<string, string | undefined> = {};
   for (const [k, v] of Object.entries(process.env)) {
@@ -78,6 +81,7 @@ export function denoRegenEnv(dir: string, npmUrl: string, jsrUrl: string): Recor
   return {
     ...out,
     HOME: dir,
+    USERPROFILE: dir,
     DENO_DIR: join(dir, '.deno-dir'),
     DENO_NO_UPDATE_CHECK: '1',
     NO_COLOR: '1',

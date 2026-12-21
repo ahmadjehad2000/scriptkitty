@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { parseYarnV1, yarnClassicAdapter } from '../../src/lockfiles/yarn-classic.js';
 import { LockfileError } from '../../src/lockfiles/types.js';
+import { yarnRead } from '../helpers/yarn-oracle.js';
 import { registeredAdapters } from '../../src/lockfiles/detect.js';
 import { readApprovals } from '../../src/approvals/index.js';
 
@@ -40,14 +41,35 @@ describe('yarn classic adapter', () => {
       { n: '@kitty-fixture/b', v: '2.1.0', s: 'registry', r: 'https://registry.yarnpkg.com/@kitty-fixture/b/-/b-2.1.0.tgz', c: undefined, i: true, h: 'unknown' },
       { n: '@kitty-fixture/c', v: '1.0.0', s: 'registry', r: 'https://registry.yarnpkg.com/@kitty-fixture/c/-/c-1.0.0.tgz', c: undefined, i: false, h: 'unknown' },
       { n: '@kitty-fixture/cdn', v: '1.0.0', s: 'tarball', r: 'https://cdn.kitty-fixture.invalid/pkgs/cdn-1.0.0.tgz', c: undefined, i: true, h: 'unknown' },
-      { n: '@kitty-fixture/filedep', v: '1.0.0', s: 'file', r: 'file:../local/filedep', c: undefined, i: false, h: 'unknown' },
+      { n: '@kitty-fixture/filedep', v: '1.2.3', s: 'file', r: 'file:../local-dir', c: undefined, i: false, h: 'unknown' },
+      { n: '@kitty-fixture/filetgz', v: '1.0.0', s: 'file', r: 'file:../a-1.0.0.tgz', c: undefined, i: false, h: 'unknown' },
       { n: '@kitty-fixture/gitdep', v: '0.1.0', s: 'git', r: 'https://codeload.github.com/kitty-fixture/gitdep/tar.gz/0123456789ABCDEF0123456789abcdef01234567', c: SHA, i: false, h: 'unknown' },
       { n: '@kitty-fixture/gitssh', v: '0.2.0', s: 'git', r: 'git+ssh://git@github.com/kitty-fixture/gitssh.git', c: SHA2, i: false, h: 'unknown' },
       { n: '@kitty-fixture/gitmutable', v: '0.3.0', s: 'git', r: 'git+https://github.com/kitty-fixture/gitmutable.git#main', c: undefined, i: false, h: 'unknown' },
-      { n: '@kitty-fixture/linkdep', v: '1.0.0', s: 'link', r: 'link:../linked', c: undefined, i: false, h: 'unknown' },
+      { n: '@kitty-fixture/linkdep', v: '0.0.0', s: 'link', r: 'link:../linked', c: undefined, i: false, h: 'unknown' },
       { n: '@kitty-fixture/real', v: '3.0.1', s: 'registry', r: 'https://registry.yarnpkg.com/@kitty-fixture/real/-/real-3.0.1.tgz', c: undefined, i: true, h: 'unknown' },
       { n: '@kitty-fixture/plain', v: '1.4.0', s: 'registry', r: 'https://registry.yarnpkg.com/@kitty-fixture/plain/-/plain-1.4.0.tgz', c: undefined, i: true, h: 'unknown' },
     ]);
+  });
+
+  it('reads a real Yarn 1.22.22 lockfile (registry, alias, link:, file: dir and tarball)', () => {
+    const real = readFileSync(new URL('../fixtures/yarn-classic/real/yarn.lock', import.meta.url), 'utf8');
+    expect(parse(real).map((p) => [p.name, p.version, p.source])).toEqual([
+      ['@kitty-fixture/a', '1.0.0', 'registry'],
+      ['@kitty-fixture/a', '1.0.0', 'registry'],
+      ['@kitty-fixture/linked', '0.0.0', 'link'],
+      ['@kitty-fixture/localdir', '1.2.3', 'file'],
+      ['@kitty-fixture/tgz', '1.0.0', 'file'],
+    ]);
+  });
+
+  it('the fixtures are read natively by yarn itself, with the same specifiers', () => {
+    for (const f of ['adapter', 'real']) {
+      const text = readFileSync(new URL(`../fixtures/yarn-classic/${f}/yarn.lock`, import.meta.url), 'utf8');
+      const y = yarnRead(text);
+      expect(y.fellBack).toBe(false);
+      expect(Object.keys(y.object).sort()).toEqual(Object.keys(parseYarnV1(text)).sort());
+    }
   });
 
   it('integrity is verbatim, lockfile path and header line are recorded', () => {
@@ -63,9 +85,13 @@ describe('yarn classic adapter', () => {
     expect(o['@kitty-fixture/a@^1.0.0']!['dependencies']).toEqual({ '@kitty-fixture/b': '^2.0.0', '@kitty-fixture/plain': '1.x' });
   });
 
-  it('accepts bare values, CRLF and unquoted headers', () => {
-    const c = `# yarn lockfile v1\r\n\r\n@kitty-fixture/x@^1:\r\n  version 1.0.0\r\n${R.replace('\n', '\r\n')}`;
-    expect(parse(c)).toMatchObject([{ name: '@kitty-fixture/x', version: '1.0.0', source: 'registry' }]);
+  it('accepts CRLF files, blank lines and comments between blocks', () => {
+    const body = `# yarn lockfile v1\r\n\r\n"@kitty-fixture/x@^1":\r\n  version "1.0.0"\r\n${R.replace('\n', '\r\n')}\r\n# note\r\n\r\n"@kitty-fixture/y@^1":\r\n  version "2.0.0"\r\n  resolved "file:../y"\r\n`;
+    expect(parse(body).map((p) => p.name)).toEqual(['@kitty-fixture/x', '@kitty-fixture/y']);
+  });
+
+  it('unquoted scoped headers and bare numeric versions are refused (yarn 1 cannot read them)', () => {
+    err(`# yarn lockfile v1\r\n\r\n@kitty-fixture/x@^1:\r\n  version 1.0.0\r\n${R.replace('\n', '\r\n')}`, /./);
   });
 
   it('empty lockfile with the header has no packages', () => {
@@ -138,17 +164,17 @@ describe('yarn classic adapter', () => {
   describe('malformed structure', () => {
     it('odd indentation', () => err(entry('"@kitty-fixture/x@^1"', `   version "1.0.0"\n${R}`), /bad indentation \(3 spaces\)/));
     it('deep indentation', () => err(entry('"@kitty-fixture/x@^1"', `  version "1.0.0"\n        a "b"\n`), /bad indentation/));
-    it('tab indentation', () => err(entry('"@kitty-fixture/x@^1"', `\tversion "1.0.0"\n`), /tab/));
+    it('tab indentation', () => err(entry('"@kitty-fixture/x@^1"', `\tversion "1.0.0"\n`), /cannot tokenise/));
     it('field before any header', () => err(`${H}  version "1.0.0"\n`, /before any block header/));
     it('nested entry under a scalar', () => err(entry('"@kitty-fixture/x@^1"', `  version "1.0.0"\n    a "b"\n`), /not a block/));
     it('header without colon', () => err(`${H}"@kitty-fixture/x@^1"\n`, /not a block header/));
     it('unterminated quote in header', () => err(`${H}"@kitty-fixture/x@^1:\n`, /unterminated quote/));
     it('unterminated quote in value', () => err(entry('"@kitty-fixture/x@^1"', '  version "1.0.0\n'), /unterminated quote/));
-    it('text after a quoted value', () => err(entry('"@kitty-fixture/x@^1"', '  version "1.0.0" x\n'), /text after a quoted value/));
-    it('text after a quoted specifier', () => err(`${H}"@kitty-fixture/x@^1" x:\n`, /text after a quoted specifier/));
-    it('empty specifier', () => err(`${H}"@kitty-fixture/x@^1",:\n`, /empty specifier/));
+    it('text after a quoted value', () => err(entry('"@kitty-fixture/x@^1"', '  version "1.0.0" x\n'), /not `key "value"` or `key:`/));
+    it('text after a quoted specifier', () => err(`${H}"@kitty-fixture/x@^1" x:\n`, /not a block header/));
+    it('empty specifier', () => err(`${H}"@kitty-fixture/x@^1",:\n`, /not a block header/));
     it('invalid escape', () => err(entry('"@kitty-fixture/x@^1"', '  version "1.\\q"\n'), /invalid quoted string/));
-    it('key without value', () => err(entry('"@kitty-fixture/x@^1"', '  version\n'), /without a value/));
+    it('key without value', () => err(entry('"@kitty-fixture/x@^1"', '  version\n'), /not `key "value"` or `key:`/));
     it('duplicate field', () => err(entry('"@kitty-fixture/x@^1"', `  version "1.0.0"\n  version "1.0.1"\n${R}`), /duplicate key "version"/));
     it('duplicate dependency in a block', () =>
       err(entry('"@kitty-fixture/x@^1"', `  version "1.0.0"\n${R}  dependencies:\n    a "1"\n    a "2"\n`), /duplicate key "a"/));
@@ -158,21 +184,76 @@ describe('yarn classic adapter', () => {
 
   describe('hostile keys', () => {
     it('__proto__ / constructor never reach Object.prototype', () => {
-      const body = `  version "1.0.0"\n${R}  dependencies:\n    __proto__ "polluted"\n    constructor "x"\n  __proto__ "y"\n`;
+      const body = `  version "1.0.0"\n${R}  dependencies:\n    "__proto__" "polluted"\n    constructor "x"\n`;
       const c = entry('"@kitty-fixture/x@^1"', body);
       expect(parse(c)).toHaveLength(1);
-      const o = parseYarnV1(c);
-      const f = o['@kitty-fixture/x@^1']!;
-      expect(Object.getPrototypeOf(f)).toBeNull();
-      expect(Object.hasOwn(f, '__proto__')).toBe(true);
-      expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
-      expect(Object.prototype.hasOwnProperty.call(Object.prototype, 'polluted')).toBe(false);
-      expect(({} as { x?: unknown }).x).toBeUndefined();
+      const f = parseYarnV1(c)['@kitty-fixture/x@^1']!;
+      const deps = f['dependencies'] as Record<string, string>;
+      expect(Object.getPrototypeOf(deps)).toBeNull();
+      expect(Object.hasOwn(deps, '__proto__')).toBe(true);
+      expect(deps['__proto__']).toBe('polluted');
+      expect(Object.getPrototypeOf(deps)).toBeNull();
+      expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
+      expect(({} as Record<string, unknown>)['constructor']).toBe(Object);
     });
-    it('__proto__ as a specifier name', () => {
-      const o = parseYarnV1(`${H}"__proto__@^1":\n  version "1.0.0"\n`);
+    it('__proto__ as a header key and as a field key', () => {
+      const o = parseYarnV1(`${H}"__proto__":\n  version "1.0.0"\n  "__proto__" "y"\n`);
       expect(Object.getPrototypeOf(o)).toBeNull();
-      expect(Object.keys(o)).toEqual(['__proto__@^1']);
+      expect(Object.keys(o)).toEqual(['__proto__']);
+      const f = o['__proto__'] as Record<string, unknown>;
+      expect(Object.getPrototypeOf(f)).toBeNull();
+      expect(f['__proto__']).toBe('y');
+      expect(Object.getPrototypeOf({})).toBe(Object.prototype);
+    });
+  });
+
+  describe('R49: input yarn 1.22.22 would read differently or through its YAML fallback', () => {
+    const G = `  version "1.0.0"\n${R}  integrity sha512-GOOD==\n`;
+    const EV = 'https://evil.invalid/x.tgz';
+    const cases: [string, string][] = [
+      ['C1 colon-key override', entry('"@kitty-fixture/x@^1"', `${G}  resolved: "${EV}"\n  integrity: sha512-EVIL==\n`)],
+      ['C1 colon-key version', entry('"@kitty-fixture/x@^1"', `${G}  version: "6.6.6"\n`)],
+      ['C1 comma key', entry('"@kitty-fixture/x@^1"', `${G}  resolved, x "${EV}"\n`)],
+      ['C2 lone CR hides a header', entry('"@kitty-fixture/x@^1"', `${G}  foo bar\r"@kitty-fixture/evil@^1":\n  version "6.6.6"\n  resolved "${EV}"\n`)],
+      ['C2 CR CR LF', entry('"@kitty-fixture/x@^1"', `${G}\r\r\n`)],
+      ['C2 lone CR at end of file', entry() + '\r'],
+      ['C3 whitespace-only indented line', entry('"@kitty-fixture/x@^1"', `${G}   \n`)],
+      ['C3 bare numeric version', entry('"@kitty-fixture/x@^1"', `  version 1.0.0\n${R}`)],
+      ['C3 unquoted URL value', entry('"@kitty-fixture/x@^1"', `  version "1.0.0"\n  resolved https://r.example/x.tgz\n`)],
+      ['C3 unquoted integrity with two hashes', entry('"@kitty-fixture/x@^1"', `${G}  integrity sha512-A sha1-B\n`)],
+      ['C3 unquoted value with comma', entry('"@kitty-fixture/x@^1"', `${G}  foo a,b\n`)],
+      ['C3 value starting with a digit', entry('"@kitty-fixture/x@^1"', `${G}  foo 1abc\n`)],
+      ['C3 value starting with true', entry('"@kitty-fixture/x@^1"', `${G}  foo trueish\n`)],
+      ['C3 key starting with true', entry('"@kitty-fixture/x@^1"', `${G}  trueish "x"\n`)],
+      ['C3 unquoted scoped header', `${H}@kitty-fixture/x@^1:\n${G}`],
+      ['C3 unquoted specifier with a space', `${H}kitty x@^1:\n${G}`],
+      ['C3 escape ending the quote early', entry('"@kitty-fixture/x@^1"', `${G}  foo "a\\\\\\"b"\n`)],
+      ['C3 YAML single-quote scalar', entry('"@kitty-fixture/x@^1"', `${G}  foo 'a\n  resolved "${EV}"'\n`)],
+      ['C3 YAML explicit key', entry('"@kitty-fixture/x@^1"', `${G}  ? resolved\n  : "${EV}"\n`)],
+      ['tab inside a line', entry('"@kitty-fixture/x@^1"', `${G}  foo\t"x"\n`)],
+      ['comment after a value', entry('"@kitty-fixture/x@^1"', `${G}  foo "x" # c\n`)],
+      ['indented comment', entry('"@kitty-fixture/x@^1"', `${G}  # c\n`)],
+      ['blank line inside a block', entry('"@kitty-fixture/x@^1"', `  version "1.0.0"\n\n${R}`)],
+      ['comment line inside a block', entry('"@kitty-fixture/x@^1"', `  version "1.0.0"\n# c\n${R}`)],
+      ['blank line inside a nested block', entry('"@kitty-fixture/x@^1"', `${G}  dependencies:\n    a "1"\n\n    b "2"\n`)],
+      ['merge conflict markers', `${H}<<<<<<< HEAD\n${entry().slice(H.length)}=======\n>>>>>>> x\n`],
+      ['name field overriding the header name', entry('"@kitty-fixture/x@^1"', `${G}  name "@kitty-fixture/evil"\n`)],
+      ['unknown field', entry('"@kitty-fixture/x@^1"', `${G}  frobnicate "x"\n`)],
+      ['multi-key nested line', entry('"@kitty-fixture/x@^1"', `${G}  dependencies:\n    a, b "1"\n`)],
+      ['header name with a newline', `${H}"@kitty-fixture/x\\n::error::pwned@^1":\n${G}`],
+      ['unquoted header name starting with a digit', `${H}1a@^1:\n${G}`],
+      ['header name that is a workflow command', `${H}"::error::x@^1":\n${G}`],
+      ['header name that is a conflict marker', `${H}"<<<<<<< x@1":\n${G}`],
+      ['header name too long', `${H}"@kitty-fixture/${'a'.repeat(300)}@^1":\n${G}`],
+      ['empty key', entry('"@kitty-fixture/x@^1"', `${G}  "" "x"\n`)],
+    ];
+    for (const [label, text] of cases) {
+      it(`refuses ${label}`, () => {
+        err(text, /./);
+      });
+    }
+    it('allows an empty uid (yarn writes `uid ""` for link: entries)', () => {
+      expect(parse(entry('"@kitty-fixture/x@link:../x"', '  version "0.0.0"\n  uid ""\n'))[0]).toMatchObject({ source: 'link' });
     });
   });
 

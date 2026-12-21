@@ -17,6 +17,11 @@ const HEX40 = /^[0-9a-f]{40}$/i;
 const CODELOAD = /^https:\/\/codeload\.github\.com\/[^/?#]+\/[^/?#]+\/tar\.gz\/([^/?#]+)$/i;
 const URL_RANGE = /^(https?:|git\+|git:|file:|link:|github:|gitlab:|bitbucket:)/i;
 const SCHEME = /^[a-z][a-z0-9+.-]*:/i;
+const NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/i;
+// R49: a field name is only accepted when it is one yarn writes; yarn reads `name`, `registry` etc. into its
+// own package record, so an unlisted key could change what yarn installs relative to what we report.
+const SCALAR_FIELDS = new Set(['version', 'resolved', 'integrity', 'uid', 'name', 'registry']);
+const BLOCK_FIELDS = new Set(['dependencies', 'optionalDependencies', 'permissions', 'prebuiltVariants']);
 
 export type YarnBlock = Record<string, string | Record<string, string>>;
 
@@ -48,25 +53,74 @@ function hasHeader(content: string): boolean {
   return false;
 }
 
-/** Read a "double quoted" token starting at `start` (a quote), bounded by `end`. Returns the value and the index after it. */
-function readQuoted(s: string, start: number, end: number, fail: (m: string) => LockfileError): [string, number] {
-  let j = start + 1;
-  while (j < end && s[j] !== '"') j += s[j] === '\\' ? 2 : 1;
-  if (j >= end) throw fail('has an unterminated quote');
-  let v: unknown;
-  try {
-    v = JSON.parse(s.slice(start, j + 1));
-  } catch {
-    throw fail('has an invalid quoted string');
-  }
-  if (typeof v !== 'string') throw fail('has an invalid quoted string');
-  return [v, j + 1];
-}
+type Tok = { t: 'str'; v: string } | { t: 'colon' } | { t: 'comma' };
 
 /**
- * Hand parser for the yarn v1 format. Returns one entry per block header, in file order. Throws
- * LockfileError for bad indentation, unterminated quotes, duplicate keys in a block, or the same specifier
- * in two headers.
+ * Port of yarn 1.22.22's `tokenise` (lockfile/parse.js) for ONE line, from `start` to `end`. The quoted-string
+ * scanner and the bare-token scanner are byte-for-byte yarn's rules, bounded to the line. Everything yarn
+ * tokenises as anything other than a string, colon or comma (number, boolean, comment, invalid) is refused:
+ * for such input yarn's loose parser either throws (then falls back to reading the whole file as YAML) or
+ * reads it differently from this one.
+ */
+function tokenizeLine(s: string, start: number, end: number, fail: (m: string) => LockfileError): Tok[] {
+  const toks: Tok[] = [];
+  let i = start;
+  while (i < end) {
+    const c = s[i]!;
+    if (c === ' ') {
+      i++;
+    } else if (c === '"') {
+      let j = i + 1;
+      for (; j < end; j++) {
+        if (s[j] === '"') {
+          // yarn: escaped when the previous char is a backslash and the one before it is not
+          const escaped = s[j - 1] === '\\' && s[j - 2] !== '\\';
+          if (!escaped) break;
+        }
+      }
+      if (j >= end) throw fail('has an unterminated quote');
+      let v: unknown;
+      try {
+        v = JSON.parse(s.slice(i, j + 1));
+      } catch {
+        throw fail('has an invalid quoted string');
+      }
+      if (typeof v !== 'string') throw fail('has an invalid quoted string');
+      toks.push({ t: 'str', v });
+      i = j + 1;
+    } else if (c === ':') {
+      toks.push({ t: 'colon' });
+      i++;
+    } else if (c === ',') {
+      toks.push({ t: 'comma' });
+      i++;
+    } else if (c === '#') {
+      throw fail('has a comment after content');
+    } else if (c >= '0' && c <= '9') {
+      throw fail('has a number token yarn reads as a number, not a string');
+    } else if (s.startsWith('true', i) || s.startsWith('false', i)) {
+      throw fail('has a token yarn reads as a boolean');
+    } else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c === '/' || c === '.' || c === '-') {
+      let j = i;
+      while (j < end && s[j] !== ':' && s[j] !== ' ' && s[j] !== ',') j++;
+      toks.push({ t: 'str', v: s.slice(i, j) });
+      i = j;
+    } else {
+      throw fail('has a character yarn cannot tokenise');
+    }
+  }
+  return toks;
+}
+
+const isStr = (t: Tok | undefined): t is { t: 'str'; v: string } => t !== undefined && t.t === 'str';
+
+/**
+ * Strict reader for the yarn v1 format (R49). It accepts only text that Yarn 1.22.22's own tokenizer and
+ * parser read natively and identically: header lines `spec(, spec)*:`, level-1 lines `key "value"` or `key:`,
+ * level-2 lines `key "value"` under a `key:`, comments and blank lines only BETWEEN blocks (yarn's loose
+ * parser silently truncates the file at a blank or comment line inside a block). Anything else is a
+ * LockfileError, so yarn's YAML fallback and its lenient quirks can never make it read something else.
+ * One pass, every scan bounded to its line.
  */
 export function parseYarnV1Blocks(content: string, path: string): YarnHeader[] {
   if (!hasHeader(content)) {
@@ -75,11 +129,16 @@ export function parseYarnV1Blocks(content: string, path: string): YarnHeader[] {
     }
     throw new LockfileError(`${path}: missing "${HEADER}" header`);
   }
+  // yarn treats a bare CR as a newline; we do not, so a CR that is not part of CRLF is refused outright.
+  for (let c = content.indexOf('\r'); c >= 0; c = content.indexOf('\r', c + 1)) {
+    if (content[c + 1] !== '\n') throw new LockfileError(`${path}: contains a carriage return that is not part of a CRLF line ending`);
+  }
   const out: YarnHeader[] = [];
   const seenSpec = new Set<string>();
   const n = content.length;
   let cur: YarnHeader | undefined;
   let nested: Record<string, string> | undefined;
+  let gap = false; // a blank or comment line since the last content line
   let lineNo = 0;
   let i = content.charCodeAt(0) === 0xfeff ? 1 : 0;
   while (i <= n) {
@@ -93,84 +152,62 @@ export function parseYarnV1Blocks(content: string, path: string): YarnHeader[] {
     let ind = 0;
     while (i + ind < end && content[i + ind] === ' ') ind++;
     const p = i + ind;
-    if (p < end && content[p] !== '#') {
-      if (content[p] === '\t') throw fail('is indented with a tab');
-      if (ind !== 0 && ind !== 2 && ind !== 4) throw fail(`has bad indentation (${ind} spaces)`);
-      if (ind === 0) {
-        if (content[end - 1] !== ':') throw fail('is not a block header ending in ":"');
+    if (p >= end) {
+      if (ind > 0) throw fail('is whitespace only');
+      gap = true; // blank
+    } else if (content[p] === '#') {
+      if (ind > 0) throw fail('has an indented comment');
+      gap = true;
+    } else {
+      if (ind % 2 !== 0) throw fail(`has bad indentation (${ind} spaces)`);
+      const level = ind / 2;
+      if (level > 2) throw fail(`has bad indentation (${ind} spaces)`);
+      const toks = tokenizeLine(content, p, end, fail);
+      if (level === 0) {
+        // STRING (COMMA STRING)* COLON
         const specs: string[] = [];
-        let j = p;
-        const stop = end - 1;
+        let k = 0;
         for (;;) {
-          while (j < stop && content[j] === ' ') j++;
-          if (j >= stop) throw fail('has an empty specifier');
-          let spec: string;
-          if (content[j] === '"') {
-            [spec, j] = readQuoted(content, j, stop, fail);
-          } else {
-            const s0 = j;
-            while (j < stop && content[j] !== ',') j++;
-            spec = content.slice(s0, j).trimEnd();
-          }
-          if (spec === '') throw fail('has an empty specifier');
-          while (j < stop && content[j] === ' ') j++;
-          if (j < stop && content[j] !== ',') throw fail('has text after a quoted specifier');
+          const t = toks[k++];
+          if (!isStr(t) || t.v === '') throw fail('is not a block header of specifiers ending in ":"');
+          specs.push(t.v);
+          const sep = toks[k++];
+          if (sep?.t === 'comma') continue;
+          if (sep?.t === 'colon' && k === toks.length) break;
+          throw fail('is not a block header of specifiers ending in ":"');
+        }
+        for (const spec of specs) {
           if (seenSpec.has(spec)) throw new LockfileError(`${where}: specifier ${quoteClip(spec)} appears twice`);
           seenSpec.add(spec);
-          specs.push(spec);
-          if (j >= stop) break;
-          j++; // the comma
         }
         cur = { line: lineNo, specifiers: specs, fields: dict() };
         nested = undefined;
         out.push(cur);
       } else {
         if (cur === undefined) throw fail('is indented before any block header');
-        // key
-        let j = p;
-        let key: string;
-        let block = false;
-        if (content[j] === '"') {
-          [key, j] = readQuoted(content, j, end, fail);
-          if (j < end && content[j] === ':' && j + 1 === end) {
-            block = true;
-            j = end;
-          } else if (j < end && content[j] !== ' ') throw fail('has text after a quoted key');
-        } else {
-          const k0 = j;
-          while (j < end && content[j] !== ' ') j++;
-          key = content.slice(k0, j);
-          if (j === end && key.endsWith(':')) {
-            key = key.slice(0, -1);
-            block = true;
-          }
+        if (gap) throw fail('follows a blank or comment line inside a block');
+        const k0 = toks[0];
+        const k1 = toks[1];
+        if (!isStr(k0) || k0.v === '' || toks.length !== 2 || k1 === undefined) {
+          throw fail('is not `key "value"` or `key:`');
         }
-        if (key === '') throw fail('has an empty key');
+        const key = k0.v;
         let target: Record<string, unknown>;
-        if (ind === 2) target = cur.fields;
+        if (level === 1) target = cur.fields;
         else if (nested !== undefined) target = nested;
         else throw fail('is indented under a field that is not a block');
         if (has(target, key)) throw new LockfileError(`${where}: duplicate key ${quoteClip(key)}`);
-        if (block) {
-          if (ind !== 2) throw fail('nests a block too deeply');
+        if (k1.t === 'colon') {
+          if (level !== 1) throw fail('nests a block too deeply');
           const b = dict<string>();
           cur.fields[key] = b;
           nested = b;
-        } else {
-          while (j < end && content[j] === ' ') j++;
-          if (j >= end) throw fail(`has key ${quoteClip(key)} without a value`);
-          let val: string;
-          if (content[j] === '"') {
-            let after: number;
-            [val, after] = readQuoted(content, j, end, fail);
-            if (after < end) throw fail('has text after a quoted value');
-          } else {
-            val = content.slice(j, end).trimEnd();
-          }
-          target[key] = val;
-          if (ind === 2) nested = undefined;
-        }
+        } else if (k1.t === 'str') {
+          target[key] = k1.v;
+          if (level === 1) nested = undefined;
+        } else throw fail('is not `key "value"` or `key:`');
       }
+      gap = false;
     }
     i = eol + 1;
   }
@@ -184,21 +221,20 @@ export function parseYarnV1(content: string, path = 'yarn.lock'): Record<string,
   return out;
 }
 
+const validName = (n: string): boolean => n.length <= 214 && NAME.test(n);
+
 /** `name@range`, with an `npm:` alias resolved to the real package name. */
 function specifierName(spec: string): { name: string; range: string } | undefined {
   const at = spec.indexOf('@', 1);
   if (at < 1) return undefined;
   const name = spec.slice(0, at);
   const range = spec.slice(at + 1);
-  if (name.startsWith('@')) {
-    const slash = name.indexOf('/');
-    if (slash < 2 || slash === name.length - 1) return undefined;
-  }
+  if (!validName(name)) return undefined;
   if (range.startsWith('npm:')) {
     const real = range.slice(4);
     const rat = real.indexOf('@', 1);
     const rname = rat < 0 ? real : real.slice(0, rat);
-    if (rname === '' || (rname.startsWith('@') && (rname.indexOf('/') < 2 || rname.endsWith('/')))) return undefined;
+    if (!validName(rname)) return undefined;
     return { name: rname, range: rat < 0 ? '' : real.slice(rat + 1) };
   }
   return { name, range };
@@ -229,29 +265,40 @@ export const yarnClassicAdapter: LockfileAdapter = {
       let urlRange = false;
       let fileRange = false;
       let linkRange = false;
+      let firstRange = '';
+      const headerNames = new Set<string>();
       for (const spec of h.specifiers) {
+        headerNames.add(spec.slice(0, spec.indexOf('@', 1)));
         const sn = specifierName(spec);
         if (sn === undefined) throw bad(`has an invalid specifier ${quoteClip(spec)}`);
         if (name !== undefined && name !== sn.name) throw bad('has specifiers for different package names');
         name = sn.name;
+        if (firstRange === '') firstRange = sn.range;
+        headerNames.add(sn.name);
         if (URL_RANGE.test(sn.range)) urlRange = true;
         if (/^file:/i.test(sn.range)) fileRange = true;
         if (/^link:/i.test(sn.range)) linkRange = true;
       }
-      const scalar = (f: string): string | undefined => {
+      for (const [f, v] of Object.entries(h.fields)) {
+        const isBlock = typeof v !== 'string';
+        if (isBlock ? !BLOCK_FIELDS.has(f) : !SCALAR_FIELDS.has(f)) {
+          throw bad(has(h.fields, f) && (BLOCK_FIELDS.has(f) || SCALAR_FIELDS.has(f)) ? `has invalid "${f}"` : `has unknown field ${quoteClip(f)}`);
+        }
+      }
+      const scalar = (f: string, allowEmpty = false): string | undefined => {
         const v = h.fields[f];
         if (v === undefined) return undefined;
-        if (typeof v !== 'string' || v === '') throw bad(`has invalid "${f}"`);
+        if (typeof v !== 'string' || (v === '' && !allowEmpty)) throw bad(`has invalid "${f}"`);
         return v;
       };
-      for (const f of ['dependencies', 'optionalDependencies']) {
-        const v = h.fields[f];
-        if (v !== undefined && typeof v === 'string') throw bad(`has invalid "${f}"`);
-      }
       const version = scalar('version');
       if (version === undefined) throw bad('has no "version"');
       const integrity = scalar('integrity');
-      scalar('uid');
+      scalar('uid', true);
+      const nameField = scalar('name');
+      if (nameField !== undefined && !headerNames.has(nameField)) throw bad(`has a "name" that differs from its specifiers`);
+      const registry = scalar('registry');
+      if (registry !== undefined && registry !== 'npm' && registry !== 'yarn') throw bad('has an unsupported "registry"');
       const rawResolved = scalar('resolved');
 
       let source: Source;
@@ -261,6 +308,7 @@ export const yarnClassicAdapter: LockfileAdapter = {
         if (fileRange) source = 'file';
         else if (linkRange) source = 'link';
         else throw bad('has no "resolved"');
+        resolved = firstRange;
       } else {
         const hash = rawResolved.indexOf('#');
         let url = rawResolved;

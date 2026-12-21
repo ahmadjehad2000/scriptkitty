@@ -26,9 +26,12 @@
   resolved "https://cdn.kitty-fixture.invalid/pkgs/cdn-1.0.0.tgz#0123456789abcdef0123456789abcdef01234567"
   integrity sha512-DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD==
 
-"@kitty-fixture/filedep@file:../local/filedep":
+"@kitty-fixture/filedep@file:../local-dir":
+  version "1.2.3"
+
+"@kitty-fixture/filetgz@file:../a-1.0.0.tgz":
   version "1.0.0"
-  resolved "file:../local/filedep"
+  resolved "file:../a-1.0.0.tgz#bd0ba1cfa0ce5de249fc33ed44ffec9e94e0b628"
 
 "@kitty-fixture/gitdep@kitty-fixture/gitdep#main":
   version "0.1.0"
@@ -43,8 +46,8 @@
   resolved "git+https://github.com/kitty-fixture/gitmutable.git#main"
 
 "@kitty-fixture/linkdep@link:../linked":
-  version "1.0.0"
-  resolved "link:../linked"
+  version "0.0.0"
+  uid ""
 
 "@kitty-fixture/alias@npm:@kitty-fixture/real@^3.0.0":
   version "3.0.1"

@@ -324,7 +324,10 @@ describe('yarn berry adapter', () => {
       const v6 = entry(`${S}x@^1.0.0`, `${S}x@npm:1.0.0`).replace('version: 8', 'version: 6');
       expect(parse(v6)[0]!.source).toBe('registry');
     });
-    it('linear time on adversarial input (Yarn\'s own isGitUrl and key-split regexes are quadratic)', () => {
+    // Node-only (R108): this checks the algorithmic complexity of our own parser code, which does not depend on the
+    // runtime. Bun's GC timing on shared CI runners makes a wall-clock growth exponent unreliable, and ci.yml enforces
+    // the same code path on Node.
+    it.skipIf(typeof process.versions.bun === 'string')('linear time on adversarial input (Yarn\'s own isGitUrl and key-split regexes are quadratic)', () => {
       // Scaling check, not an absolute budget: time sizes n, 4n and 16n (best of 3 after an untimed warm-up) and fit
       // the exponent k = log(t(16n)/t(n)) / log(16): linear is ~1, quadratic ~2. A single ratio of two timings is too
       // noisy under Bun's GC; the fit over a 16x span with a 1.5 bound is not. Times are floored at 5ms.

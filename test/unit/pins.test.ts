@@ -1,0 +1,235 @@
+import { describe, expect, it } from 'vitest';
+import { UsageError } from '../../src/core/model.js';
+import type { Analyzed, ResolvedPackage, ScriptFingerprint } from '../../src/core/model.js';
+import {
+  PIN_FILENAME,
+  PinFileError,
+  addPin,
+  emptyPins,
+  hasPin,
+  isDigestPinned,
+  isSourcePinned,
+  parsePins,
+  revokePins,
+  serializePins,
+} from '../../src/core/pins.js';
+
+const D1 = 'a'.repeat(64);
+const D2 = 'b'.repeat(64);
+const NOW = new Date('2026-12-21T10:00:00.000Z');
+
+const pkg = (over: Partial<ResolvedPackage> = {}): ResolvedPackage => ({
+  name: '@kitty-fixture/a',
+  version: '1.0.0',
+  source: 'registry',
+  hasInstallScript: true,
+  lockfile: 'package-lock.json',
+  ...over,
+});
+const fp = (digest: string, opaque = false): ScriptFingerprint => ({
+  hashVersion: 1,
+  scripts: { postinstall: 'node x.js' },
+  launched: {},
+  opaque,
+  digest,
+});
+const analyzed = (p: ResolvedPackage, f?: ScriptFingerprint): Analyzed => ({
+  pkg: p,
+  scripted: true,
+  ...(f ? { fp: f } : {}),
+});
+
+describe('pins', () => {
+  it('has the filename constant and an empty file', () => {
+    expect(PIN_FILENAME).toBe('scriptkitty.lock.json');
+    expect(serializePins(emptyPins())).toBe('{\n  "registry": {},\n  "sources": {},\n  "version": 1\n}\n');
+  });
+
+  it('serializes byte-stably regardless of insertion order and round-trips', () => {
+    let a = addPin(emptyPins(), analyzed(pkg({ name: 'zeta' }), fp(D2)), NOW);
+    a = addPin(a, analyzed(pkg({ name: '10' }), fp(D1)), NOW);
+    a = addPin(a, analyzed(pkg({ name: 'alpha', source: 'git', commit: 'c0ffee' })), NOW);
+    let b = addPin(emptyPins(), analyzed(pkg({ name: 'alpha', source: 'git', commit: 'c0ffee' })), NOW);
+    b = addPin(b, analyzed(pkg({ name: '10' }), fp(D1)), NOW);
+    b = addPin(b, analyzed(pkg({ name: 'zeta' }), fp(D2)), NOW);
+    const s = serializePins(a);
+    expect(serializePins(b)).toBe(s);
+    expect(s.endsWith('}\n')).toBe(true);
+    expect(s.indexOf('"10"')).toBeLessThan(s.indexOf('"zeta"'));
+    expect(serializePins(parsePins(s))).toBe(s);
+    expect(parsePins(s)).toEqual(a);
+  });
+
+  it('sorts entries by approvedAt then digest', () => {
+    let p = addPin(emptyPins(), analyzed(pkg(), fp(D2)), new Date('2026-01-02T00:00:00.000Z'));
+    p = addPin(p, analyzed(pkg(), fp(D1)), new Date('2026-01-02T00:00:00.000Z'));
+    p = addPin(p, analyzed(pkg(), fp('c'.repeat(64))), new Date('2026-01-01T00:00:00.000Z'));
+    const back = parsePins(serializePins(p));
+    expect(back.registry['@kitty-fixture/a']!.map((e) => e.digest)).toEqual(['c'.repeat(64), D1, D2]);
+  });
+
+  it('adding the same digest twice is a no-op; a second digest appends; input is not mutated', () => {
+    const p0 = emptyPins();
+    const p1 = addPin(p0, analyzed(pkg(), fp(D1)), NOW);
+    expect(serializePins(p0)).toBe(serializePins(emptyPins()));
+    const p2 = addPin(p1, analyzed(pkg({ version: '1.0.1' }), fp(D1)), new Date('2027-01-01T00:00:00.000Z'));
+    expect(serializePins(p2)).toBe(serializePins(p1));
+    const p3 = addPin(p2, analyzed(pkg({ version: '1.1.0' }), fp(D2)), NOW, 'reviewed');
+    expect(p3.registry['@kitty-fixture/a']).toHaveLength(2);
+    expect(p1.registry['@kitty-fixture/a']).toHaveLength(1);
+    expect(isDigestPinned(p3, '@kitty-fixture/a', D2)).toBe(true);
+    expect(isDigestPinned(p3, '@kitty-fixture/a', 'c'.repeat(64))).toBe(false);
+    expect(isDigestPinned(p3, 'other', D1)).toBe(false);
+    expect(hasPin(p3, '@kitty-fixture/a')).toBe(true);
+    expect(hasPin(p3, 'other')).toBe(false);
+    const e = p3.registry['@kitty-fixture/a']!.find((x) => x.digest === D2)!;
+    expect(e).toEqual({ digest: D2, firstVersion: '1.1.0', approvedAt: NOW.toISOString(), note: 'reviewed' });
+  });
+
+  it('stores opaque only when the fingerprint is opaque', () => {
+    const p = addPin(emptyPins(), analyzed(pkg(), fp(D1, true)), NOW);
+    expect(p.registry['@kitty-fixture/a']![0]!.opaque).toBe(true);
+    const q = addPin(emptyPins(), analyzed(pkg(), fp(D1)), NOW);
+    expect('opaque' in q.registry['@kitty-fixture/a']![0]!).toBe(false);
+  });
+
+  it('registry pin without fingerprint is a UsageError', () => {
+    expect(() => addPin(emptyPins(), analyzed(pkg()), NOW)).toThrow(UsageError);
+    expect(() => addPin(emptyPins(), analyzed(pkg()), NOW)).toThrow(
+      'cannot pin @kitty-fixture/a@1.0.0: no fingerprint',
+    );
+  });
+
+  it('rejects bad notes', () => {
+    const a = analyzed(pkg(), fp(D1));
+    expect(() => addPin(emptyPins(), a, NOW, 'x'.repeat(501))).toThrow(UsageError);
+    expect(() => addPin(emptyPins(), a, NOW, 'bad\nnote')).toThrow(UsageError);
+    expect(() => addPin(emptyPins(), a, NOW, 'bad\u0000')).toThrow(UsageError);
+    expect(() => addPin(emptyPins(), a, NOW, 'x'.repeat(500))).not.toThrow();
+  });
+
+  it('source pins match only the exact ref and source', () => {
+    const g = pkg({ name: '@kitty-fixture/g', source: 'git', commit: 'abc123', resolved: 'git+https://x/y.git' });
+    const p = addPin(emptyPins(), analyzed(g), NOW);
+    expect(p.sources['@kitty-fixture/g']).toEqual({ source: 'git', ref: 'abc123' });
+    expect(isSourcePinned(p, g)).toBe(true);
+    expect(isSourcePinned(p, { ...g, commit: 'abc124' })).toBe(false);
+    expect(isSourcePinned(p, { ...g, source: 'tarball' })).toBe(false);
+    expect(isSourcePinned(p, { ...g, name: '@kitty-fixture/h' })).toBe(false);
+    expect(hasPin(p, '@kitty-fixture/g')).toBe(true);
+  });
+
+  it('source ref falls back to integrity then resolved; none is a UsageError', () => {
+    const t = pkg({ source: 'tarball', integrity: 'sha512-xx', resolved: 'https://x/t.tgz' });
+    expect(addPin(emptyPins(), analyzed(t), NOW).sources[t.name]!.ref).toBe('sha512-xx');
+    const r = pkg({ source: 'tarball', resolved: 'https://x/t.tgz' });
+    expect(addPin(emptyPins(), analyzed(r), NOW).sources[r.name]!.ref).toBe('https://x/t.tgz');
+    expect(() => addPin(emptyPins(), analyzed(pkg({ source: 'file' })), NOW)).toThrow(UsageError);
+  });
+
+  it('a new commit for the same git dep overwrites the source pin via addPin', () => {
+    const g = pkg({ source: 'git', commit: 'aaa' });
+    const p = addPin(addPin(emptyPins(), analyzed(g), NOW), analyzed({ ...g, commit: 'bbb' }), NOW);
+    expect(p.sources[g.name]!.ref).toBe('bbb');
+  });
+
+  it('revokePins removes from both maps and is pure', () => {
+    let p = addPin(emptyPins(), analyzed(pkg(), fp(D1)), NOW);
+    p = addPin(p, analyzed(pkg({ source: 'git', commit: 'c' }), undefined), NOW);
+    const r = revokePins(p, '@kitty-fixture/a');
+    expect(hasPin(r, '@kitty-fixture/a')).toBe(false);
+    expect(hasPin(p, '@kitty-fixture/a')).toBe(true);
+    expect(serializePins(revokePins(r, 'nope'))).toBe(serializePins(r));
+  });
+
+  it('round-trips prototype-ish package names', () => {
+    let p = addPin(emptyPins(), analyzed(pkg({ name: '__proto__' }), fp(D1)), NOW);
+    p = addPin(p, analyzed(pkg({ name: 'constructor', source: 'git', commit: 'c' })), NOW);
+    const s = serializePins(p);
+    const back = parsePins(s);
+    expect(serializePins(back)).toBe(s);
+    expect(isDigestPinned(back, '__proto__', D1)).toBe(true);
+    expect(hasPin(back, 'constructor')).toBe(true);
+    expect(hasPin(back, 'toString')).toBe(false);
+    expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
+    expect(Object.getPrototypeOf(back.registry)).toBe(null);
+  });
+});
+
+describe('parsePins validation', () => {
+  const base = (): Record<string, unknown> => ({
+    version: 1,
+    registry: { '@kitty-fixture/a': [{ digest: D1, firstVersion: '1.0.0', approvedAt: NOW.toISOString() }] },
+    sources: { g: { source: 'git', ref: 'abc' } },
+  });
+  const bad = (mut: (o: any) => void, re: RegExp): void => {
+    const o = base();
+    mut(o);
+    expect(() => parsePins(JSON.stringify(o))).toThrow(PinFileError);
+    expect(() => parsePins(JSON.stringify(o))).toThrow(re);
+  };
+
+  it('accepts a valid file', () => {
+    expect(() => parsePins(JSON.stringify(base()))).not.toThrow();
+  });
+
+  it('rejects non-JSON and non-objects', () => {
+    expect(() => parsePins('{nope')).toThrow(PinFileError);
+    expect(() => parsePins('[]')).toThrow(PinFileError);
+    expect(() => parsePins('null')).toThrow(PinFileError);
+  });
+
+  it('rejects wrong version', () => {
+    bad((o) => (o.version = 2), /version/);
+    bad((o) => delete o.version, /version/);
+  });
+
+  it('rejects unknown keys naming the path', () => {
+    bad((o) => (o.extra = 1), /\$\.extra/);
+    bad((o) => (o.registry['@kitty-fixture/a'][0].extra = 1), /registry\["@kitty-fixture\/a"\]\[0\]\.extra/);
+    bad((o) => (o.sources.g.extra = 1), /sources\["g"\]\.extra/);
+  });
+
+  it('rejects bad digests', () => {
+    bad((o) => (o.registry['@kitty-fixture/a'][0].digest = 'A'.repeat(64)), /registry\["@kitty-fixture\/a"\]\[0\]\.digest/);
+    bad((o) => (o.registry['@kitty-fixture/a'][0].digest = 'a'.repeat(63)), /digest/);
+    bad((o) => (o.registry['@kitty-fixture/a'][0].digest = 5), /digest/);
+  });
+
+  it('rejects bad dates, types, and shapes', () => {
+    bad((o) => (o.registry['@kitty-fixture/a'][0].approvedAt = 'yesterday'), /approvedAt/);
+    bad((o) => (o.registry['@kitty-fixture/a'][0].approvedAt = '2026-02-30T00:00:00.000Z'), /approvedAt/);
+    bad((o) => (o.registry['@kitty-fixture/a'][0].firstVersion = 1), /firstVersion/);
+    bad((o) => (o.registry['@kitty-fixture/a'][0].opaque = 'yes'), /opaque/);
+    bad((o) => (o.registry['@kitty-fixture/a'][0].note = 'a\nb'), /note/);
+    bad((o) => (o.registry['@kitty-fixture/a'][0].note = 'x'.repeat(501)), /note/);
+    bad((o) => (o.registry['@kitty-fixture/a'] = {}), /registry\["@kitty-fixture\/a"\]/);
+    bad((o) => (o.registry['@kitty-fixture/a'] = []), /registry\["@kitty-fixture\/a"\]/);
+    bad((o) => o.registry['@kitty-fixture/a'].push({ ...o.registry['@kitty-fixture/a'][0] }), /duplicate/);
+    bad((o) => (o.registry = []), /registry/);
+    bad((o) => (o.sources.g.source = 'registry'), /sources\["g"\]\.source/);
+    bad((o) => (o.sources.g.ref = ''), /sources\["g"\]\.ref/);
+    bad((o) => delete o.sources.g.ref, /ref/);
+  });
+
+  it('never echoes more than 80 chars of user content', () => {
+    const long = 'Z'.repeat(300);
+    const o = base();
+    (o.registry as any)[long] = 'nope';
+    try {
+      parsePins(JSON.stringify(o));
+      expect.unreachable();
+    } catch (e) {
+      expect((e as Error).message).not.toContain('Z'.repeat(81));
+      expect((e as Error).message.length).toBeLessThan(250);
+    }
+    const o2 = base();
+    (o2 as any)[long] = 1;
+    expect(() => parsePins(JSON.stringify(o2))).toThrow(PinFileError);
+    try {
+      parsePins(JSON.stringify(o2));
+    } catch (e) {
+      expect((e as Error).message).not.toContain('Z'.repeat(81));
+    }
+  });
+});

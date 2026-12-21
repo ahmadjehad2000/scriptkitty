@@ -7,7 +7,7 @@
 A lockfile-only drift guard for install scripts.<br>
 It never installs anything and never runs package code.
 
-`npm` · `pnpm` · `Yarn 1` · `Yarn Berry` · `Bun` &nbsp;—&nbsp; MIT · one runtime dependency
+`npm` · `pnpm` · `Yarn 1` · `Yarn Berry` · `Bun` · `Deno` &nbsp;—&nbsp; MIT · one runtime dependency
 
 </div>
 
@@ -15,21 +15,25 @@ It never installs anything and never runs package code.
 
 ## The gap
 
-npm 12 and pnpm 11 finally block install scripts by default. 🎉
-But the allowlists they ship are **name-based**: `"esbuild": true`.
+npm 12 and pnpm finally block dependency install scripts by default. 🎉
+But an approval names a package, at most a version: `"esbuild": true`, or `"esbuild@0.25.1": true`.
+It never says what the code is.
 
 So when a package you already approved gets hijacked and ships this in a patch release:
 
 ```diff
   "scripts": {
--   "postinstall": "node install.js"
-+   "preinstall":  "node setup_bun.js"
++   "preinstall": "node setup_bun.js",
+    "postinstall": "node install.js"
   }
 ```
 
-…your package manager runs it. The name is still on the list.
+…a name-only approval runs it. A version-pinned one asks you again, and all your review shows is a version string,
+`@1.0.0` → `@1.0.1`.
 
-That's the Shai-Hulud playbook: compromise a **trusted** package. The real payload lived in the file the script launched, not in the script line.
+That's the Shai-Hulud 2.0 playbook: backdoor a **legitimate** package, add a preinstall script, bump the patch
+version. The real payload lived in the file the script launched, not in the script line.
+[Sources and how other tools compare →](docs/why.md)
 
 ## The fix
 
@@ -41,7 +45,13 @@ Change one byte of `setup_bun.js` and the approval is void. A version bump with 
 🐱 412 deps · 6 run install scripts · 1 changed since approval (@kitty-fixture/hairball 1.0.0→1.0.1) · 0 new · 0 unverifiable
 ```
 
-One line when all is well, loud when it isn't.
+One line when all is well, loud when it isn't:
+
+<p align="center">
+  <img src="demo/scriptkitty.gif" width="840" alt="scriptkitty check is clean; after a bump of @kitty-fixture/fluffy from 1.0.0 to 1.0.1, which gains postinstall: node setup.js, scriptkitty check --base main reports HIGH CHANGED_APPROVED, and explain shows the script and the digest of setup.js">
+</p>
+
+<sub>A real run against a local fake registry, with synthetic packages. Nothing is installed. Reproduce it with [`demo/`](demo/demo.tape).</sub>
 
 ## What it flags on every PR
 
@@ -53,10 +63,11 @@ One line when all is well, loud when it isn't.
 | `PENDING` | Scripted package that nobody has reviewed yet |
 
 It is **report-only by default**. Failing the build is opt-in with `--fail-on`.
+All seven finding kinds, the options and the output formats are in [docs/usage.md](docs/usage.md).
 
 ## Quickstart
 
-> ⚠️ **Pre-release.** Not on npm yet, so run it from source:
+> ⚠️ **Pre-release.** Nothing is published yet: no npm package, no release binaries, no Action tag. Run it from source:
 
 ```bash
 git clone https://github.com/ahmadjehad2000/scriptkitty && cd scriptkitty
@@ -71,11 +82,26 @@ node /path/to/scriptkitty/bin/scriptkitty.js check --base origin/main --fail-on
 node /path/to/scriptkitty/bin/scriptkitty.js approve @kitty-fixture/hairball --note "reviewed setup.js"
 ```
 
+After the first release you will install it as an exact-pinned dev dependency, or download a release binary and
+verify it. See [docs/runtimes.md](docs/runtimes.md).
+
+It finds `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock` and `deno.lock` by itself. `init` imports
+each package manager's own approvals ([which ones](docs/usage.md#package-managers)).
+
 Pins live in one reviewable file, `scriptkitty.lock.json`. Guard it with CODEOWNERS.
 
-Other commands: `revoke`, `explain <pkg>` (shows the scripts, the launched files, and the digest vs the pin) and `--format json`.
+Other commands: `revoke`, `explain <pkg>` (shows the scripts, the launched files, and the digest vs the pin) and `--format json|sarif|gitlab`.
 
 **Exit codes:** `0` ok · `1` policy failure · `2` usage/config error · `3` analysis incomplete under `--fail-on`
+
+## In CI
+
+- **GitHub:** a fork-safe [two-stage Action](docs/github-action.md). Require the `scriptkitty` status it posts.
+- **GitLab:** an includable [CI template](docs/gitlab.md) with a Code Quality report.
+- **Locally:** a [pre-commit hook](docs/pre-commit.md), plus husky and lefthook snippets.
+- **Runtimes:** Node.js 20+, Bun, Deno with least privilege, or a standalone binary. See [docs/runtimes.md](docs/runtimes.md).
+
+Run it **before** any install step.
 
 ## Built paranoid
 
@@ -83,17 +109,42 @@ Other commands: `revoke`, `explain <pkg>` (shows the scripts, the launched files
 - **It verifies what actually gets installed.** It checks the registry your package manager really uses and the lockfile integrity, and flags committed caches and redirected stores.
 - **Minimal footprint.** One runtime dependency (`yaml`), no CLI framework, and a hand-written tar reader fuzzed against node-tar.
 
-## Threat model: what it does *not* catch
+## THREAT_MODEL
 
-- Code loaded *by* the launched file (`require('./lib/x')`), runtime code, and bundler or test plugins. This is not malware analysis.
+**It catches**
+
+- New install-time code in the lockfile: a new scripted dependency, or an approved one whose scripts or launched files changed.
+- Tarballs that don't match the lockfile integrity. Those come out `INCOMPLETE`, never trusted.
+- git, tarball, file and patched sources. They are `UNVERIFIABLE` until you pin the exact commit or integrity.
+- Scripts too complex to map to the files they launch (`opaque`). These are flagged as "launched files unknown" and pinned to the whole tarball. They are never passed silently.
+- With `--base`: committed caches, `node_modules` and Yarn unplugged files that the PR adds, changes or removes. These checks are drift-only: what the base already had is trusted. npm is exempt, because `npm ci` deletes `node_modules`.
+- With `--base`: a PR that approves its own scripts in the package manager's allowlist. Only the base's approvals count.
+
+**It does *not* catch**
+
+- Code loaded *by* the launched file (`require('./lib/x')`) is not hashed. Neither is runtime code, or bundler and test plugins. This is not malware analysis.
+- Install-time code the lockfile and the registry manifest don't mention. npm's `hasInstallScript: false` and a manifest without scripts are trusted, so a tarball whose own `package.json` disagrees slips through. `--deep` downloads every tarball and closes this gap.
 - Compromises that already existed when you ran `init`, because it inherits trust from your current approvals.
-- Installs that are not frozen. Use `npm ci`, `--frozen-lockfile` or `--immutable`. Otherwise the package manager may re-resolve past the lockfile.
-- A PR that edits both the lockfile **and** `scriptkitty.lock.json`. Use CODEOWNERS on the pin file.
-- Network use: it fetches manifests and tarballs from your configured registry, and sends auth only to the matching host. Run `--offline` to use the cache only.
+- Install steps that run *before* scriptkitty in your pipeline, and installs that are not frozen. Use `npm ci`, `--frozen-lockfile` or `--immutable`. Otherwise the package manager may re-resolve past the lockfile.
+- A PR that edits both the lockfile **and** `scriptkitty.lock.json`. Use CODEOWNERS on the pin file. The PR comment and the MR note open with a warning when the pin file changed.
 
-## Roadmap
+**Trusting the result**
 
-Deno · GitHub Action (fork-safe two-stage PR comment) · GitLab CI · pre-commit hook · SARIF / Code Quality output · standalone binaries · npm release
+- **GitHub:** for fork PRs, only the stage 2 `scriptkitty` status is trustworthy. Stage 1 runs the PR's own copy of the workflow. [Why](docs/github-action.md#why-two-stages)
+- **GitLab:** an MR pipeline runs the MR's own `.gitlab-ci.yml`, so the job result is not a tamper-proof gate. Enforce it with a pipeline execution policy. [Details](docs/gitlab.md#trust-model)
+- **Bun and Deno:** they read config from the checkout at startup. The release binaries are built with all config autoloading off. Run Bun with `--no-env-file --config=/dev/null` and Deno with `--no-config`. [Details](docs/runtimes.md)
+
+**Network use**
+
+- It fetches package manifests from the registry your config names, and tarballs from the lockfile's URL, and nothing else. The CI integrations also call the GitHub or GitLab API to comment.
+- The tarball URL comes from the lockfile, so a PR chooses which URL gets fetched. That request carries no credentials unless it goes to your registry.
+- It sends auth tokens only to the registry host they are configured for. It follows redirects by hand, so tokens never leave that origin.
+- The only process it spawns is `git`. `--offline` uses the local cache only and never touches the network.
+
+## Status
+
+Built and tested, not released: all six package managers, the GitHub Action, the GitLab template, the pre-commit hook, SARIF and Code Quality output, standalone binaries and the release workflow.
+Next is the first release: the npm package with provenance, attested binaries and an Action tag. See [docs/release.md](docs/release.md).
 
 ---
 

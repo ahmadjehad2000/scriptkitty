@@ -4,6 +4,9 @@ scriptkitty runs on Node.js 20 or newer, on Bun 1.x and on Deno 2.x, and as a st
 them. Every way runs the same CLI with the same arguments and exit codes. Whichever you use, run scriptkitty
 **before** any install: it reads the lockfile and the registry, and it never installs packages or runs their code.
 
+> **Not released yet.** The npm package, the release binaries and the commands that download them below work after
+> the first release. Until then, run scriptkitty from source as the [README](../README.md#quickstart) shows.
+
 | Way | Needs | Use it for |
 |---|---|---|
 | [Node.js](#nodejs) | Node.js 20+ | projects that already pin dev dependencies with npm |

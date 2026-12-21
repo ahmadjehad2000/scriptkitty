@@ -1,0 +1,14 @@
+{
+  "registry": {
+    "@kitty-fixture/purr": [
+      {
+        "approvedAt": "2026-12-21T00:00:00.000Z",
+        "digest": "3fd14bcd5ddce0b39902a972174cbfc5e4de7593b29f9423fa386fd78f3409bc",
+        "firstVersion": "0.4.1",
+        "note": "reviewed build.js: prints one line"
+      }
+    ]
+  },
+  "sources": {},
+  "version": 1
+}

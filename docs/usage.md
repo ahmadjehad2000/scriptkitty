@@ -1,0 +1,136 @@
+# Using scriptkitty
+
+scriptkitty reads your lockfile, finds the packages that run code at install time, and compares that code with
+the approvals in `scriptkitty.lock.json`. It never installs packages and never runs package code. The only process
+it starts is `git`.
+
+`scriptkitty --help` lists every option. This page explains them.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `check` | Reports new or changed install-time code. Report-only unless you pass `--fail-on`. |
+| `init` | Pins the packages your package manager already approves, as they are today. It lists every other scripted package as `PENDING`. |
+| `approve <pkg...> [--note "..."]` | Pins the current install-time code of these packages. Review first with `explain`. |
+| `revoke <pkg...>` | Removes the pins of these packages. |
+| `explain <pkg>` | Shows the install scripts, each launched file with its SHA-256, the digest, and how it compares with the pin. |
+| `gitlab-note` | Posts or updates the merge request note in GitLab CI. See [gitlab.md](gitlab.md). |
+
+### A typical first run
+
+```sh
+scriptkitty init                      # pin today's approvals and list the backlog
+git add scriptkitty.lock.json         # and protect it with CODEOWNERS
+scriptkitty explain <pkg>             # for each PENDING package you decide to keep
+scriptkitty approve <pkg> --note "reviewed install.js"
+```
+
+`init` trusts what your package manager already approves. If one of those packages is already compromised,
+`init` pins the compromise. Read the [threat model](../README.md#threat_model).
+
+## `check`
+
+```sh
+scriptkitty check --base origin/main --fail-on
+```
+
+- **`--base <ref>`** compares with a git ref: in CI, the pull request's base SHA. The base lockfile tells a new
+  package from an old one. The base's package-manager approvals are the only ones that count, so a pull request
+  cannot approve its own install scripts by editing `allowScripts`. The registry configuration (`.npmrc`,
+  `.yarnrc.yml`) is read from the base too. Committed caches, `node_modules` and Yarn unplugged folders are
+  compared with the base only when you pass `--base`.
+- **Without `--base`**, there is nothing to compare with. A scripted package that is not approved is `PENDING`,
+  which only warns.
+- **`--base-lockfile <path>`** compares with a lockfile on disk. It has no base approvals, so package-manager
+  approvals are ignored.
+- **`--fail-on[=list]`** makes findings fail the run. On its own it means `changed,new,unverifiable`. The list
+  can name `changed`, `new`, `unverifiable`, `pending`, `incomplete`, `any` or `none`.
+- **`--deep`** downloads every registry tarball. Without it, a package that the lockfile or the registry manifest
+  says has no install scripts is not downloaded. See [What `--deep` adds](#what---deep-adds).
+- **`--offline`** uses only the local cache. A package missing from it is `INCOMPLETE`.
+- **`--registry <url>`** sets the default registry. **`--lockfile <path>`** analyses only that lockfile.
+- **`--format text|json|sarif|gitlab`** and **`--output <file>`** choose the report format and where it goes.
+
+## Findings
+
+| Finding | Severity | `--fail-on` | Meaning |
+|---|---|---|---|
+| `CHANGED_APPROVED` | high | `changed` | An approved package's install-time code is not what was approved. Either its digest is not among its pins, or it is approved only by the package manager and its code differs from the base version's. This includes an approved package that gains a script it did not have. |
+| `NEW_SCRIPTED` | high | `new` | A scripted package that is not approved and was not scripted under that name in the base, or whose install code changed since the base. |
+| `UNVERIFIABLE` | high | `unverifiable` | A git, tarball, file or patched source whose commit or integrity is not pinned. Also any package that the package manager would install from a committed cache, `node_modules` or unplugged folder that the pull request changed. |
+| `PENDING` | warn | `pending` | A scripted package that nobody has approved, and that the base already had. This is the backlog `init` lists. |
+| `INCOMPLETE` | warn | `incomplete` | It could not be analysed: the registry was unreachable, metadata was missing, offline mode had no cached copy, or the tarball did not match the lockfile integrity. |
+| `PM_APPROVED_UNPINNED` | info | | Your package manager approves it and it has no scriptkitty pin yet. With a base, its install code is the same as the base version's, or the base did not have the package. |
+| `STALE_PIN` | info | | A pin for a package that is no longer in the lockfile. |
+
+Notes on a finding:
+
+- **launched files unknown**: the script is too complex to map to the files it runs, for example a shell
+  pipeline. The digest then covers the whole tarball, so any change to any file voids the approval.
+- **whole-tarball pin**: the tarball could not be read file by file, or a launched file is missing. The digest
+  covers the whole tarball. Packages that run `node-gyp` are always pinned to the whole tarball as well.
+- **registry manifest disagrees with tarball**: the scripts the registry advertises differ from the ones in the
+  tarball. scriptkitty uses the tarball's.
+
+A version bump with an identical digest produces no finding. That is what keeps the noise down.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | OK. Always 0 without `--fail-on`, whatever it found. |
+| `1` | A finding named in `--fail-on`. |
+| `2` | Usage or configuration error, for example a base ref that is not in the clone. |
+| `3` | Under `--fail-on`, no failing finding but at least one `INCOMPLETE`: the run fails closed. |
+
+A shallow clone without the base commit exits 2. In CI, fetch the full history (`fetch-depth: 0`,
+`GIT_DEPTH: 0`).
+
+## Output formats
+
+| `--format` | Output |
+|---|---|
+| `text` | The one-line summary and a line per finding. Colour only on a terminal, and never with `NO_COLOR`. |
+| `json` | The report, `schemaVersion: 1`, described by [`schema/report.v1.json`](../schema/report.v1.json). |
+| `sarif` | SARIF 2.1.0 for code scanning. One rule per finding kind, located at the package's lockfile line. |
+| `gitlab` | A GitLab Code Quality report. |
+
+## Package managers
+
+scriptkitty detects each lockfile in the project root and analyses all of them. Use `--lockfile` to pick one.
+`init` and `check` read each package manager's own approvals. Most of these name a package, sometimes a version.
+scriptkitty treats each one as an approval of the name, and its own digest pin is the real control.
+
+| Package manager | Lockfile | Approvals it reads |
+|---|---|---|
+| npm | `package-lock.json` v2 or v3 (or `npm-shrinkwrap.json`). Version 1 is refused: regenerate it with npm 7 or newer. | `package.json#allowScripts` (npm 12) |
+| pnpm | `pnpm-lock.yaml` v9 | `allowBuilds` in `pnpm-workspace.yaml` (pnpm 11 and newer). Older settings: `onlyBuiltDependencies`, `neverBuiltDependencies` and `ignoredBuiltDependencies`, in `pnpm-workspace.yaml` or `package.json#pnpm`. |
+| Yarn 1 | `yarn.lock` v1 | None. Yarn 1 runs every install script, and the report says so. |
+| Yarn Berry | `yarn.lock` with `__metadata` | `package.json#dependenciesMeta.<pkg>.built`, but only when `.yarnrc.yml` sets `enableScripts: false`. Otherwise Yarn may run every script, so nothing counts as approved. |
+| Bun | `bun.lock` (text). `bun.lockb` alone is refused: run `bun install --save-text-lockfile`. | `package.json#trustedDependencies`. Bun's built-in default trusted list does not count as an approval. |
+| Deno | `deno.lock`, `npm` section | `allowScripts` in the root `deno.json` or `deno.jsonc`. A blanket `true` approves nothing. |
+
+Within one package manager's settings, a denial (`false`) for a name removes every approval of that name.
+
+## The pin file
+
+`scriptkitty.lock.json` sits next to your lockfile. `approve`, `revoke` and `init` write it with sorted keys, so
+diffs stay small. A registry package can have several approved digests, each with the version it was first seen
+at, the time, and your note. A non-registry package is pinned by its exact commit or integrity.
+
+The file holds the approvals, so a pull request that edits it can approve its own install scripts. Require a code
+owner review for it.
+
+## Cache
+
+Manifests and tarballs are cached under `$XDG_CACHE_HOME/scriptkitty`, or `~/.cache/scriptkitty`. Tarballs are
+stored by integrity and checked against it again on every read, because the cache directory is not trusted.
+`--offline` reads only this cache.
+
+## What `--deep` adds
+
+By default scriptkitty downloads a tarball only when the lockfile or the registry manifest says the package has
+install scripts. An npm lockfile entry with no `hasInstallScript`, or a manifest without install scripts, is
+trusted. A tarball whose own `package.json` disagrees, or that ships a `binding.gyp` npm would build, slips
+through. `--deep` downloads and reads every registry tarball. It is slower and closes that gap.

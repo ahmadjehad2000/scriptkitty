@@ -43,7 +43,7 @@ function walk(dir: string, out: string[] = []): string[] {
 }
 
 // test/, src/, docs/ as the plan says, plus everything else we ship or run in CI (bundles, workflows, templates).
-const SCANNED = ['test', 'src', 'docs', '.github', 'ci', 'action', 'hook', 'bin', 'schema'];
+const SCANNED = ['test', 'src', 'docs', '.github', 'ci', 'action', 'hook', 'bin', 'schema', 'demo'];
 const rootFiles = readdirSync(root, { withFileTypes: true })
   .filter((e) => e.isFile())
   .map((e) => join(root, e.name));
@@ -79,8 +79,13 @@ describe('no secrets in the repository', () => {
 });
 
 describe('fixture package names', () => {
-  // Fixture data: the test/fixtures trees and the conformance goldens. A root project may be named kitty-fixture-*.
-  const fixtureFiles = [...walk(join(root, 'test', 'fixtures')), ...walk(join(root, 'test', 'conformance', 'golden'))];
+  // Fixture data: the test/fixtures trees, the conformance goldens and the demo project. A root project may be named
+  // kitty-fixture-*.
+  const fixtureFiles = [
+    ...walk(join(root, 'test', 'fixtures')),
+    ...walk(join(root, 'test', 'conformance', 'golden')),
+    ...walk(join(root, 'demo', 'fixture')),
+  ];
   const NAME = /"name"\s*:\s*"([^"]*)"/g;
 
   it('finds names to check', () => {

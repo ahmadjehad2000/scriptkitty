@@ -21,3 +21,9 @@ In scope:
 - Leaking registry credentials, or sending them to a host other than the one
   they are configured for.
 - Writing files outside the intended locations while reading a tarball.
+
+## Verifying releases
+
+Release binaries come with `SHA256SUMS` and build provenance attestations. Verify them as
+[docs/runtimes.md](docs/runtimes.md#verifying-a-binary) shows. The repository and npm settings the release
+workflow depends on are recorded in [docs/release.md](docs/release.md).

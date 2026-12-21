@@ -1,0 +1,14 @@
+{
+  "name": "kitty-fixture-demo",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@kitty-fixture/fluffy": "^1.0.1",
+    "@kitty-fixture/purr": "0.4.1",
+    "@kitty-fixture/whiskers": "^2.3.0"
+  },
+  "allowScripts": {
+    "@kitty-fixture/fluffy": true,
+    "@kitty-fixture/purr": true
+  }
+}

@@ -25,7 +25,7 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: npm ci
       - run: npm run build
-      - name: CLI smoke (Node 20: vitest 5 requires Node 22+)
+      - name: 'CLI smoke (Node 20: vitest 5 requires Node 22+)'
         shell: bash
         run: test "$(node bin/scriptkitty.js --version)" = "0.1.0"
       - if: matrix.node != 20

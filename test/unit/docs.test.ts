@@ -60,6 +60,19 @@ describe('README', () => {
     expect(section).toContain('Code loaded *by* the launched file');
   });
 
+  it('THREAT_MODEL says detection needs a pin or a base, and what happens without either', () => {
+    const catches = readme.split(/^## THREAT_MODEL$/m)[1]!.split('**It does *not* catch**')[0]!;
+    expect(catches).toContain('against a **pin** in `scriptkitty.lock.json` or against a **base** (`--base <ref>`');
+    expect(catches).toContain('Without either, only pinned digests are enforced.');
+    expect(catches).toContain('`--fail-on` still exits 0');
+    // every catch that depends on the base says so
+    for (const line of catches.split('\n').filter((l) => l.startsWith('- ') && /new scripted|approves|committed|allowlist/.test(l))) {
+      expect(line).toMatch(/^- With `--base`:/);
+    }
+    expect(readme).toContain('Always pass `--base`.');
+    expect(read('docs/usage.md')).toContain('only pinned digests are enforced');
+  });
+
   it('offers no install command for the unpublished package, and says so', () => {
     expect(prose(readme)).not.toMatch(/\b(npm|pnpm|yarn|bun) (i|install|add)\b[^\n]*\bscriptkitty\b/);
     expect(readme).not.toMatch(/\bnpx (--yes )?scriptkitty\b/);

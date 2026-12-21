@@ -40,8 +40,14 @@ scriptkitty check --base origin/main --fail-on
   cannot approve its own install scripts by editing `allowScripts`. The registry configuration (`.npmrc`,
   `.yarnrc.yml`) is read from the base too. Committed caches, `node_modules` and Yarn unplugged folders are
   compared with the base only when you pass `--base`.
-- **Without `--base`**, there is nothing to compare with. A scripted package that is not approved is `PENDING`,
-  which only warns.
+- **Without `--base`**, there is nothing to compare with, and only pinned digests are enforced:
+  - a pinned package whose install code changed is still `CHANGED_APPROVED`;
+  - an unpinned non-registry source is still `UNVERIFIABLE`;
+  - a package that only your package manager approves is `PM_APPROVED_UNPINNED` (info), whatever its code is now;
+  - a scripted package that is not approved is `PENDING`, which only warns.
+
+  So `--fail-on` exits 0 for a new or changed script that no pin covers. Detecting changed or new install-time
+  code needs a pin in `scriptkitty.lock.json` or a base. Every CI integration passes `--base`, and so should you.
 - **`--base-lockfile <path>`** compares with a lockfile on disk. It has no base approvals, so package-manager
   approvals are ignored.
 - **`--fail-on[=list]`** makes findings fail the run. On its own it means `changed,new,unverifiable`. The list
@@ -57,11 +63,11 @@ scriptkitty check --base origin/main --fail-on
 | Finding | Severity | `--fail-on` | Meaning |
 |---|---|---|---|
 | `CHANGED_APPROVED` | high | `changed` | An approved package's install-time code is not what was approved. Either its digest is not among its pins, or it is approved only by the package manager and its code differs from the base version's. This includes an approved package that gains a script it did not have. |
-| `NEW_SCRIPTED` | high | `new` | A scripted package that is not approved and was not scripted under that name in the base, or whose install code changed since the base. |
+| `NEW_SCRIPTED` | high | `new` | Needs a base. A scripted package that is not approved and was not scripted under that name in the base, or whose install code changed since the base. |
 | `UNVERIFIABLE` | high | `unverifiable` | A git, tarball, file or patched source whose commit or integrity is not pinned. Also any package that the package manager would install from a committed cache, `node_modules` or unplugged folder that the pull request changed. |
 | `PENDING` | warn | `pending` | A scripted package that nobody has approved, and that the base already had. This is the backlog `init` lists. |
 | `INCOMPLETE` | warn | `incomplete` | It could not be analysed: the registry was unreachable, metadata was missing, offline mode had no cached copy, or the tarball did not match the lockfile integrity. |
-| `PM_APPROVED_UNPINNED` | info | | Your package manager approves it and it has no scriptkitty pin yet. With a base, its install code is the same as the base version's, or the base did not have the package. |
+| `PM_APPROVED_UNPINNED` | info | | Your package manager approves it and it has no scriptkitty pin yet. With a base, its install code is the same as the base version's, or the base did not have the package. Without a base, every such package, changed or not. |
 | `STALE_PIN` | info | | A pin for a package that is no longer in the lockfile. |
 
 Notes on a finding:

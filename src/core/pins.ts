@@ -58,6 +58,18 @@ function checkNote(note: string): string | undefined {
   return undefined;
 }
 
+/** Reason a string is unfit for the pin file, or undefined when it is fine. */
+function checkText(s: string, max: number, allowEmpty = false): string | undefined {
+  if (s === '' && !allowEmpty) return 'must not be empty';
+  if (s.length > max) return `longer than ${max} characters`;
+  if (CONTROL_RE.test(s)) return 'contains control characters';
+  return undefined;
+}
+
+const MAX_NAME = 214;
+const MAX_VERSION = 200;
+const MAX_REF = 2000;
+
 function checkKeys(o: Record<string, unknown>, allowed: readonly string[], path: string): void {
   for (const k of Object.keys(o)) {
     if (!allowed.includes(k)) throw new PinFileError(`${path}[${key(k)}]: unknown key`);
@@ -72,18 +84,14 @@ function checkDate(s: string): boolean {
 
 function parseEntry(v: unknown, path: string): PinEntry {
   if (!isPlainObject(v)) throw new PinFileError(`${path}: expected an object`);
-  for (const k of Object.keys(v)) {
-    if (!['digest', 'firstVersion', 'approvedAt', 'note', 'opaque'].includes(k)) {
-      throw new PinFileError(`${path}.${clip(k)}: unknown key`);
-    }
-  }
+  checkKeys(v, ['digest', 'firstVersion', 'approvedAt', 'note', 'opaque'], path);
   const { digest, firstVersion, approvedAt, note, opaque } = v;
   if (typeof digest !== 'string' || !DIGEST_RE.test(digest)) {
     throw new PinFileError(`${path}.digest: expected 64 lowercase hex characters`);
   }
-  if (typeof firstVersion !== 'string' || firstVersion === '') {
-    throw new PinFileError(`${path}.firstVersion: expected a non-empty string`);
-  }
+  if (typeof firstVersion !== 'string') throw new PinFileError(`${path}.firstVersion: expected a string`);
+  const vWhy = checkText(firstVersion, MAX_VERSION);
+  if (vWhy) throw new PinFileError(`${path}.firstVersion: ${vWhy}`);
   if (typeof approvedAt !== 'string' || !checkDate(approvedAt)) {
     throw new PinFileError(`${path}.approvedAt: expected an ISO-8601 UTC timestamp`);
   }
@@ -113,9 +121,7 @@ export function parsePins(text: string): PinFile {
     throw new PinFileError(`${PIN_FILENAME}: not valid JSON`);
   }
   if (!isPlainObject(raw)) throw new PinFileError('$: expected an object');
-  for (const k of Object.keys(raw)) {
-    if (!['version', 'registry', 'sources'].includes(k)) throw new PinFileError(`$.${clip(k)}: unknown key`);
-  }
+  checkKeys(raw, ['version', 'registry', 'sources'], '$');
   if (raw['version'] !== 1) throw new PinFileError('$.version: unsupported version, expected 1');
   const reg = raw['registry'];
   const src = raw['sources'];
@@ -125,6 +131,8 @@ export function parsePins(text: string): PinFile {
   const out = emptyPins();
   for (const name of Object.keys(reg)) {
     const path = `registry[${key(name)}]`;
+    const nWhy = checkText(name, MAX_NAME);
+    if (nWhy) throw new PinFileError(`${path}: package name ${nWhy}`);
     const list = reg[name];
     if (!Array.isArray(list) || list.length === 0) throw new PinFileError(`${path}: expected a non-empty array`);
     const seen = new Set<string>();
@@ -137,17 +145,17 @@ export function parsePins(text: string): PinFile {
   }
   for (const name of Object.keys(src)) {
     const path = `sources[${key(name)}]`;
+    const nWhy = checkText(name, MAX_NAME);
+    if (nWhy) throw new PinFileError(`${path}: package name ${nWhy}`);
     const s = src[name];
     if (!isPlainObject(s)) throw new PinFileError(`${path}: expected an object`);
-    for (const k of Object.keys(s)) {
-      if (k !== 'source' && k !== 'ref') throw new PinFileError(`${path}.${clip(k)}: unknown key`);
-    }
+    checkKeys(s, ['source', 'ref'], path);
     if (typeof s['source'] !== 'string' || !SOURCE_KINDS.has(s['source'])) {
       throw new PinFileError(`${path}.source: expected one of ${[...SOURCE_KINDS].join(', ')}`);
     }
-    if (typeof s['ref'] !== 'string' || s['ref'] === '') {
-      throw new PinFileError(`${path}.ref: expected a non-empty string`);
-    }
+    if (typeof s['ref'] !== 'string') throw new PinFileError(`${path}.ref: expected a string`);
+    const rWhy = checkText(s['ref'], MAX_REF);
+    if (rWhy) throw new PinFileError(`${path}.ref: ${rWhy}`);
     out.sources[name] = { source: s['source'] as Source, ref: s['ref'] };
   }
   return out;
@@ -203,9 +211,13 @@ export function addPin(p: PinFile, a: Analyzed, now: Date, note?: string): PinFi
     if (why) throw new UsageError(`invalid note: ${why}`);
   }
   const { pkg } = a;
+  const nWhy = checkText(pkg.name, MAX_NAME);
+  if (nWhy) throw new UsageError(`cannot pin ${clip(pkg.name)}: package name ${nWhy}`);
   const out = clonePins(p);
   if (pkg.source === 'registry') {
     if (!a.fp) throw new UsageError(`cannot pin ${pkg.name}@${pkg.version}: no fingerprint`);
+    const vWhy = checkText(pkg.version, MAX_VERSION);
+    if (vWhy) throw new UsageError(`cannot pin ${pkg.name}: version ${vWhy}`);
     if (isDigestPinned(out, pkg.name, a.fp.digest)) return out;
     const entry: PinEntry = {
       digest: a.fp.digest,
@@ -221,6 +233,8 @@ export function addPin(p: PinFile, a: Analyzed, now: Date, note?: string): PinFi
   if (ref === undefined) {
     throw new UsageError(`cannot pin ${pkg.name}@${pkg.version}: no commit, integrity or resolved URL`);
   }
+  const rWhy = checkText(ref, MAX_REF);
+  if (rWhy) throw new UsageError(`cannot pin ${pkg.name}@${pkg.version}: ref ${rWhy}`);
   out.sources[pkg.name] = { source: pkg.source, ref };
   return out;
 }

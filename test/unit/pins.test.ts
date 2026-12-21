@@ -108,6 +108,16 @@ describe('pins', () => {
     expect(() => addPin(emptyPins(), a, NOW, 'x'.repeat(500))).not.toThrow();
   });
 
+  it('addPin rejects control chars and oversize in name, version and ref', () => {
+    expect(() => addPin(emptyPins(), analyzed(pkg({ name: 'a\nb' }), fp(D1)), NOW)).toThrow(UsageError);
+    expect(() => addPin(emptyPins(), analyzed(pkg({ name: 'n'.repeat(215) }), fp(D1)), NOW)).toThrow(UsageError);
+    expect(() => addPin(emptyPins(), analyzed(pkg({ version: '1\n2' }), fp(D1)), NOW)).toThrow(UsageError);
+    expect(() => addPin(emptyPins(), analyzed(pkg({ version: '1'.repeat(201) }), fp(D1)), NOW)).toThrow(UsageError);
+    const g = pkg({ source: 'git' });
+    expect(() => addPin(emptyPins(), analyzed({ ...g, commit: 'a\nb' }), NOW)).toThrow(UsageError);
+    expect(() => addPin(emptyPins(), analyzed({ ...g, commit: 'a'.repeat(2001) }), NOW)).toThrow(UsageError);
+  });
+
   it('source pins match only the exact ref and source', () => {
     const g = pkg({ name: '@kitty-fixture/g', source: 'git', commit: 'abc123', resolved: 'git+https://x/y.git' });
     const p = addPin(emptyPins(), analyzed(g), NOW);
@@ -185,9 +195,9 @@ describe('parsePins validation', () => {
   });
 
   it('rejects unknown keys naming the path', () => {
-    bad((o) => (o.extra = 1), /\$\.extra/);
-    bad((o) => (o.registry['@kitty-fixture/a'][0].extra = 1), /registry\["@kitty-fixture\/a"\]\[0\]\.extra/);
-    bad((o) => (o.sources.g.extra = 1), /sources\["g"\]\.extra/);
+    bad((o) => (o.extra = 1), /\$\["extra"\]/);
+    bad((o) => (o.registry['@kitty-fixture/a'][0].extra = 1), /registry\["@kitty-fixture\/a"\]\[0\]\["extra"\]/);
+    bad((o) => (o.sources.g.extra = 1), /sources\["g"\]\["extra"\]/);
   });
 
   it('rejects bad digests', () => {
@@ -210,6 +220,45 @@ describe('parsePins validation', () => {
     bad((o) => (o.sources.g.source = 'registry'), /sources\["g"\]\.source/);
     bad((o) => (o.sources.g.ref = ''), /sources\["g"\]\.ref/);
     bad((o) => delete o.sources.g.ref, /ref/);
+  });
+
+  it('quotes hostile keys so messages cannot inject log lines', () => {
+    const evil = 'a\n::error::pwned';
+    const check = (o: unknown): void => {
+      try {
+        parsePins(JSON.stringify(o));
+        expect.unreachable();
+      } catch (e) {
+        const m = (e as Error).message;
+        expect(m).toContain('unknown key');
+        expect(m).not.toMatch(/[\n\r]/);
+        expect(m.split('\n').some((l) => l.startsWith('::'))).toBe(false);
+      }
+    };
+    check({ ...base(), [evil]: 1 });
+    const o = base() as any;
+    o.registry['@kitty-fixture/a'][0][evil] = 1;
+    check(o);
+    const o2 = base() as any;
+    o2.sources.g[evil] = 1;
+    check(o2);
+  });
+
+  it('rejects control chars and oversize in firstVersion, ref, and package names', () => {
+    bad((o) => (o.registry['@kitty-fixture/a'][0].firstVersion = '1\n::error::x'), /firstVersion/);
+    bad((o) => (o.registry['@kitty-fixture/a'][0].firstVersion = '1'.repeat(201)), /firstVersion/);
+    bad((o) => (o.registry['@kitty-fixture/a'][0].firstVersion = ''), /firstVersion/);
+    bad((o) => (o.sources.g.ref = 'x\ny'), /ref/);
+    bad((o) => (o.sources.g.ref = 'x'.repeat(2001)), /ref/);
+    bad((o) => {
+      o.registry['bad\nname'] = o.registry['@kitty-fixture/a'];
+    }, /package name/);
+    bad((o) => {
+      o.registry['n'.repeat(215)] = o.registry['@kitty-fixture/a'];
+    }, /package name/);
+    bad((o) => {
+      o.sources['bad\u0007'] = o.sources.g;
+    }, /package name/);
   });
 
   it('never echoes more than 80 chars of user content', () => {

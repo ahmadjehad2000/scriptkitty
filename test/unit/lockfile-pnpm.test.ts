@@ -16,7 +16,7 @@ const pj = readFileSync(new URL('package.json', dir), 'utf8');
 const SHA = '0123456789abcdef0123456789abcdef01234567';
 const parse = (c: string) => pnpmAdapter.parse(c, 'pnpm-lock.yaml');
 const mk = (pkgBody: string, version = "'9.0'") =>
-  `lockfileVersion: ${version}\npackages:\n  x@1.0.0:\n    resolution: {integrity: sha512-x}\n${pkgBody}\n`;
+  `lockfileVersion: ${version}\npackages:\n  '@kitty-fixture/x@1.0.0':\n    resolution: {integrity: sha512-x}\n${pkgBody}\n`;
 
 describe('pnpm adapter', () => {
   it('is registered', () => {
@@ -30,16 +30,16 @@ describe('pnpm adapter', () => {
       }))
       .sort((a, b) => (a.name + a.version + a.source).localeCompare(b.name + b.version + b.source));
     expect(got).toEqual([
-      { name: '@kitty-fixture/a', version: '1.0.0', source: 'registry', resolved: 'http://127.0.0.1:36135/-/a-1.0.0.tgz', commit: undefined, hasInstallScript: true, hasIntegrity: true },
+      { name: '@kitty-fixture/a', version: '1.0.0', source: 'registry', resolved: 'http://127.0.0.1:36135/@kitty-fixture/a/-/a-1.0.0.tgz', commit: undefined, hasInstallScript: true, hasIntegrity: true },
       { name: '@kitty-fixture/a', version: '1.0.0', source: 'tarball', resolved: 'http://127.0.0.1:36135/-/a-1.0.0.tgz', commit: undefined, hasInstallScript: 'unknown', hasIntegrity: true },
-      { name: '@kitty-fixture/b', version: '1.0.0', source: 'registry', resolved: 'http://127.0.0.1:36135/-/b-1.0.0.tgz', commit: undefined, hasInstallScript: 'unknown', hasIntegrity: true },
+      { name: '@kitty-fixture/b', version: '1.0.0', source: 'registry', resolved: 'http://127.0.0.1:36135/@kitty-fixture/b/-/b-1.0.0.tgz', commit: undefined, hasInstallScript: 'unknown', hasIntegrity: true },
       { name: '@kitty-fixture/c', version: '1.0.0', source: 'registry', resolved: undefined, commit: undefined, hasInstallScript: 'unknown', hasIntegrity: true },
       { name: '@kitty-fixture/d', version: '1.0.0', source: 'registry', resolved: undefined, commit: undefined, hasInstallScript: 'unknown', hasIntegrity: true },
       { name: '@kitty-fixture/filedep', version: 'file:local/filedep', source: 'file', resolved: 'local/filedep', commit: undefined, hasInstallScript: 'unknown', hasIntegrity: false },
       { name: '@kitty-fixture/gitdep', version: '0.1.0', source: 'git', resolved: 'https://codeload.github.com/kitty-fixture/gitdep/tar.gz/0123456789ABCDEF0123456789abcdef01234567', commit: SHA, hasInstallScript: 'unknown', hasIntegrity: false },
       { name: '@kitty-fixture/gitdep2', version: '0.2.0', source: 'git', resolved: 'https://github.com/kitty-fixture/gitdep2.git', commit: SHA, hasInstallScript: 'unknown', hasIntegrity: false },
       { name: '@kitty-fixture/linkdep', version: '', source: 'link', resolved: 'local/linkdep', commit: undefined, hasInstallScript: false, hasIntegrity: false },
-      { name: 'plain', version: '2.0.0', source: 'registry', resolved: undefined, commit: undefined, hasInstallScript: 'unknown', hasIntegrity: true },
+      { name: '@kitty-fixture/plain', version: '2.0.0', source: 'registry', resolved: undefined, commit: undefined, hasInstallScript: 'unknown', hasIntegrity: true },
     ]);
   });
 
@@ -48,13 +48,13 @@ describe('pnpm adapter', () => {
   });
 
   it('requiresBuild true in snapshots also counts; non-boolean is an error', () => {
-    const l = `lockfileVersion: '9.0'\npackages:\n  x@1.0.0:\n    resolution: {integrity: sha512-x}\nsnapshots:\n  x@1.0.0(y@1.0.0):\n    requiresBuild: true\n  y@1.0.0: {}\n`;
-    expect(() => parse(l)).toThrow(/y@1\.0\.0/); // snapshot without packages entry
-    const l2 = l.replace('  y@1.0.0: {}\n', '');
+    const l = `lockfileVersion: '9.0'\npackages:\n  '@kitty-fixture/x@1.0.0':\n    resolution: {integrity: sha512-x}\nsnapshots:\n  '@kitty-fixture/x@1.0.0(@kitty-fixture/y@1.0.0)':\n    requiresBuild: true\n  '@kitty-fixture/y@1.0.0': {}\n`;
+    expect(() => parse(l)).toThrow(/@kitty-fixture\/y@1\.0\.0/); // snapshot without packages entry
+    const l2 = l.replace("  '@kitty-fixture/y@1.0.0': {}\n", '');
     expect(parse(l2)[0]!.hasInstallScript).toBe(true);
     for (const v of ['"true"', '1', '[]', '{}', 'null']) {
       expect(() => parse(mk(`    requiresBuild: ${v}`)), v).toThrow(LockfileError);
-      expect(() => parse(mk(`    requiresBuild: ${v}`)), v).toThrow(/"x@1\.0\.0"/);
+      expect(() => parse(mk(`    requiresBuild: ${v}`)), v).toThrow(/"@kitty-fixture\/x@1\.0\.0"/);
     }
   });
 
@@ -68,14 +68,14 @@ describe('pnpm adapter', () => {
       '    resolution: {type: 7}',
     ];
     for (const b of bad) {
-      const text = `lockfileVersion: '9.0'\npackages:\n  x@1.0.0:\n    resolution: {integrity: sha512-x}\n${b}\n`.replace(
+      const text = `lockfileVersion: '9.0'\npackages:\n  '@kitty-fixture/x@1.0.0':\n    resolution: {integrity: sha512-x}\n${b}\n`.replace(
         /(    resolution: \{integrity: sha512-x\}\n)(    resolution:)/,
         '$2',
       );
       expect(() => parse(text), b).toThrow(LockfileError);
-      expect(() => parse(text), b).toThrow(/"x@1\.0\.0"/);
+      expect(() => parse(text), b).toThrow(/"@kitty-fixture\/x@1\.0\.0"/);
     }
-    expect(() => parse("lockfileVersion: '9.0'\npackages:\n  x@1.0.0: 5\n")).toThrow(/"x@1\.0\.0"/);
+    expect(() => parse("lockfileVersion: '9.0'\npackages:\n  '@kitty-fixture/x@1.0.0': 5\n")).toThrow(/"@kitty-fixture\/x@1\.0\.0"/);
     expect(() => parse("lockfileVersion: '9.0'\npackages: []\n")).toThrow(/"packages"/);
     expect(() => parse("lockfileVersion: '9.0'\nsnapshots: 3\n")).toThrow(/"snapshots"/);
     expect(() => parse("lockfileVersion: '9.0'\nimporters: 3\n")).toThrow(/"importers"/);
@@ -83,8 +83,8 @@ describe('pnpm adapter', () => {
   });
 
   it('rejects entries with no resolution or an unusable key', () => {
-    expect(() => parse("lockfileVersion: '9.0'\npackages:\n  x@1.0.0: {}\n")).toThrow(/"x@1\.0\.0".*resolution/);
-    for (const k of ['"@1.0.0"', '"x"', '"x@"', '"@s@1"', '"@s/@1"', '"@/n@1"']) {
+    expect(() => parse("lockfileVersion: '9.0'\npackages:\n  '@kitty-fixture/x@1.0.0': {}\n")).toThrow(/"@kitty-fixture\/x@1\.0\.0".*resolution/);
+    for (const k of ['"@1.0.0"', '"@kitty-fixture/x"', '"@kitty-fixture/x@"', '"@s@1"', '"@s/@1"', '"@/n@1"']) {
       const t = `lockfileVersion: '9.0'\npackages:\n  ${k}:\n    resolution: {integrity: sha512-x}\n`;
       expect(() => parse(t), k).toThrow(LockfileError);
     }
@@ -103,30 +103,108 @@ describe('pnpm adapter', () => {
   });
 
   it('git commit only when 40-hex, lowercased', () => {
-    const t = (r: string) => `lockfileVersion: '9.0'\npackages:\n  x@git+https://h/x.git#main:\n    resolution: ${r}\n    version: 1.0.0\n`;
+    const t = (r: string) => `lockfileVersion: '9.0'\npackages:\n  '@kitty-fixture/x@git+https://h/x.git#main':\n    resolution: ${r}\n    version: 1.0.0\n`;
     const a = parse(t('{commit: main, repo: https://h/x.git, type: git}'))[0]!;
     expect(a.source).toBe('git');
     expect(a.commit).toBeUndefined();
     const b = parse(t(`{commit: ${SHA.toUpperCase()}, repo: https://h/x.git, type: git}`))[0]!;
     expect(b.commit).toBe(SHA);
-    const c = parse(t('{repo: https://h/x.git}'))[0]!;
-    expect(c.source).toBe('git');
+    expect(() => parse(t('{repo: https://h/x.git}'))).toThrow(/without a matching resolution type/);
+    expect(() => parse(t('{type: git, repo: https://h/x.git}'))).toThrow(/"repo" and "commit"/);
+    expect(() => parse(t(`{type: git, commit: ${SHA}}`))).toThrow(/"repo" and "commit"/);
+  });
+
+  it('C1: fetcher is chosen by resolution.type only; mixed shapes are errors', () => {
+    const t = (r: string) => `lockfileVersion: '9.0'\npackages:\n  '@kitty-fixture/x@1.0.0':\n    resolution: ${r}\n`;
+    const bad = [
+      `{commit: ${SHA}, repo: https://h/x.git, tarball: https://evil/x.tgz}`,
+      `{commit: ${SHA}, repo: https://h/x.git, integrity: sha512-x}`,
+      `{commit: ${SHA}, integrity: sha512-x}`,
+      '{repo: https://h/x.git, integrity: sha512-x}',
+      '{directory: ../x, tarball: https://evil/x.tgz}',
+      '{directory: ../x, integrity: sha512-x}',
+      '{type: directory, directory: ../x, commit: ' + SHA + '}',
+      '{type: directory, directory: ../x, repo: https://h/x.git}',
+      '{type: directory}',
+      `{type: git, repo: https://h/x.git, commit: ${SHA}, directory: ../x}`,
+      '{type: svn, integrity: sha512-x}',
+      '{type: tarball, integrity: sha512-x, tarball: https://h/x.tgz}',
+      '{type: "", integrity: sha512-x}',
+    ];
+    for (const r of bad) {
+      expect(() => parse(t(r)), r).toThrow(LockfileError);
+      expect(() => parse(t(r)), r).toThrow(/"@kitty-fixture\/x@1\.0\.0"/);
+    }
+    expect(parse(t(`{type: git, repo: https://h/x.git, commit: ${SHA}}`))[0]!.source).toBe('git');
+    expect(parse(t('{type: directory, directory: ../x}'))[0]!.source).toBe('file');
+  });
+
+  it('I5: registry only when the tarball URL has the registry layout for name and version', () => {
+    const t = (u: string) => `lockfileVersion: '9.0'\npackages:\n  lodash@4.17.21:\n    resolution: {integrity: sha512-evil, tarball: ${u}}\n`;
+    expect(parse(t('https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz'))[0]!.source).toBe('registry');
+    expect(parse(t('https://registry.npmjs.org/evil/-/evil-6.6.6.tgz'))[0]!.source).toBe('tarball');
+    expect(parse(t('https://registry.npmjs.org/lodash/-/lodash-9.9.9.tgz'))[0]!.source).toBe('tarball');
+    expect(parse(t('https://registry.npmjs.org/evil/-/lodash-4.17.21.tgz'))[0]!.source).toBe('tarball');
+    expect(parse(t('https://h/dl/x.tgz?/lodash/-/lodash-4.17.21.tgz'))[0]!.source).toBe('tarball');
+    const scoped = `lockfileVersion: '9.0'\npackages:\n  '@kitty-fixture/s@1.0.0':\n    resolution: {integrity: sha512-x, tarball: https://r/@kitty-fixture/s/-/s-1.0.0.tgz}\n`;
+    expect(parse(scoped)[0]!.source).toBe('registry');
+  });
+
+  it('M5: explicit requiresBuild false is unknown; version field beats the key', () => {
+    expect(parse(mk('    requiresBuild: false'))[0]!.hasInstallScript).toBe('unknown');
+    const t = `lockfileVersion: '9.0'\npackages:\n  '@kitty-fixture/x@https://h/x.tgz':\n    resolution: {tarball: https://h/x.tgz}\n    version: 3.0.0\n`;
+    expect(parse(t)[0]).toMatchObject({ name: '@kitty-fixture/x', version: '3.0.0' });
+  });
+
+  it('M1: snapshot keys naming Object.prototype members are not matched', () => {
+    expect(() => parse("lockfileVersion: '9.0'\nsnapshots:\n  constructor@1.0.0: {}\n")).toThrow(/no matching/);
+    expect(() => parse("lockfileVersion: '9.0'\nsnapshots:\n  toString@1.0.0: {}\n")).toThrow(/no matching/);
+  });
+
+  it('C2/I1: YAML constructs that other parsers read differently are rejected', () => {
+    const pk = (body: string) => `lockfileVersion: '9.0'\npackages:\n  '@kitty-fixture/x@1.0.0':\n${body}`;
+    const cases = [
+      pk("    resolution: {integrity: sha512-x, <<: {type: git, repo: 'https://h/x.git', commit: " + SHA + '}}\n'),
+      pk("    resolution: {integrity: sha512-x, '<<': {type: git}}\n"),
+      pk('    resolution: {integrity: sha512-x}\n    <<: {version: 9.9.9}\n'),
+      "%YAML 1.1\n---\n" + pk('    resolution: {integrity: sha512-x}\n'),
+      "%TAG !e! tag:example.com,2000:\n---\n" + pk('    resolution: {integrity: sha512-x}\n'),
+      "lockfileVersion: '9.0'\npackages: !!set {a}\n",
+      "lockfileVersion: '9.0'\npackages: !!omap []\n",
+      pk('    resolution: {integrity: !!binary c2hh}\n'),
+      "lockfileVersion: '9.0'\npackages: !!map {}\n",
+      pk('    resolution: {integrity: sha512-x}\n    version: !!str 1\n'),
+    ];
+    for (const c of cases) expect(() => parse(c), c).toThrow(LockfileError);
+  });
+
+  it('I1c: keys that collapse to the same JS property are duplicates', () => {
+    const dups = [
+      "lockfileVersion: '9.0'\n1: a\n'1': b\n",
+      "lockfileVersion: '9.0'\n0x7b: a\n'123': b\n",
+      "lockfileVersion: '9.0'\ntrue: a\n'true': b\n",
+      "lockfileVersion: '9.0'\n~: a\n'': b\n",
+      "lockfileVersion: '9.0'\nnull: a\n'': b\n",
+      "lockfileVersion: '9.0'\npackages: {}\npackages: {}\n",
+      "lockfileVersion: '9.0'\npackages:\n  a@1.0.0: {}\n  'a@1.0.0': {}\n",
+    ];
+    for (const d of dups) expect(() => parse(d), d).toThrow(/DUPLICATE_KEY|invalid YAML/);
   });
 
   it('plain-registry tarball path and tarball URLs; file: tarballs', () => {
-    const t = (key: string, r: string) => `lockfileVersion: '9.0'\npackages:\n  ${key}:\n    resolution: ${r}\n`;
-    expect(parse(t('x@1.0.0', '{integrity: sha512-x, tarball: https://r/x/-/x-1.0.0.tgz}'))[0]!.source).toBe('registry');
-    expect(parse(t('x@1.0.0', '{integrity: sha512-x, tarball: https://r/dl/x.tgz}'))[0]!.source).toBe('tarball');
-    expect(parse(t('x@1.0.0', '{tarball: file:../x.tgz}'))[0]!.source).toBe('file');
-    expect(parse(t('x@https://h/x.tgz', '{tarball: https://h/x.tgz}'))[0]).toMatchObject({ source: 'tarball', version: 'https://h/x.tgz' });
-    expect(parse(t('x@file:../x', '{directory: ../x, type: directory}'))[0]!.source).toBe('file');
-    expect(() => parse(t('x@1.0.0', '{tarball: ftp://h/x.tgz}'))).toThrow(/"x@1\.0\.0"/);
-    expect(() => parse(t('x@1.0.0', '{type: svn}'))).toThrow(/"x@1\.0\.0"/);
+    const t = (key: string, r: string) => `lockfileVersion: '9.0'\npackages:\n  '${key}':\n    resolution: ${r}\n`;
+    expect(parse(t('@kitty-fixture/x@1.0.0', '{integrity: sha512-x, tarball: https://r/@kitty-fixture/x/-/x-1.0.0.tgz}'))[0]!.source).toBe('registry');
+    expect(parse(t('@kitty-fixture/x@1.0.0', '{integrity: sha512-x, tarball: https://r/dl/x.tgz}'))[0]!.source).toBe('tarball');
+    expect(parse(t('@kitty-fixture/x@1.0.0', '{tarball: file:../x.tgz}'))[0]!.source).toBe('file');
+    expect(parse(t('@kitty-fixture/x@https://h/x.tgz', '{tarball: https://h/x.tgz}'))[0]).toMatchObject({ source: 'tarball', version: 'https://h/x.tgz' });
+    expect(parse(t('@kitty-fixture/x@file:../x', '{directory: ../x, type: directory}'))[0]!.source).toBe('file');
+    expect(() => parse(t('@kitty-fixture/x@1.0.0', '{tarball: ftp://h/x.tgz}'))).toThrow(/"@kitty-fixture\/x@1\.0\.0"/);
+    expect(() => parse(t('@kitty-fixture/x@1.0.0', '{type: svn}'))).toThrow(/"@kitty-fixture\/x@1\.0\.0"/);
   });
 
   it('unquoted and quoted keys, scoped names', () => {
     const p = parse(lock);
-    expect(p.find((x) => x.name === 'plain')).toBeDefined();
+    expect(p.find((x) => x.name === '@kitty-fixture/plain')).toBeDefined();
     expect(p.find((x) => x.name === '@kitty-fixture/c')).toBeDefined();
   });
 
@@ -137,7 +215,7 @@ describe('pnpm adapter', () => {
   });
 
   it('rejects aliases, duplicate keys and invalid YAML without echoing content', () => {
-    const alias = "lockfileVersion: '9.0'\npackages:\n  x@1.0.0: &a\n    resolution: {integrity: sha512-x}\n  y@1.0.0: *a\n";
+    const alias = "lockfileVersion: '9.0'\npackages:\n  '@kitty-fixture/x@1.0.0': &a\n    resolution: {integrity: sha512-x}\n  '@kitty-fixture/y@1.0.0': *a\n";
     expect(() => parse(alias)).toThrow(LockfileError);
     expect(() => parse("lockfileVersion: '9.0'\nlockfileVersion: '9.0'\n")).toThrow(LockfileError);
     let msg = '';
@@ -151,24 +229,24 @@ describe('pnpm adapter', () => {
 importers:
   .:
     dependencies:
-      w:
+      '@kitty-fixture/w':
         specifier: link:packages/w
         version: link:packages/w
   packages/w:
     dependencies:
-      w:
+      '@kitty-fixture/w':
         specifier: link:.
         version: link:../w
   packages/v:
     devDependencies:
-      w:
+      '@kitty-fixture/w':
         specifier: link:../w
         version: link:../w
 `;
     const p = parse(l);
     expect(p.map((x) => [x.name, x.source, x.resolved])).toEqual([
-      ['w', 'link', 'packages/w'],
-      ['w', 'link', '../w'],
+      ['@kitty-fixture/w', 'link', 'packages/w'],
+      ['@kitty-fixture/w', 'link', '../w'],
     ]);
   });
 
@@ -179,17 +257,17 @@ importers:
       expect(x.line, x.name).toBeDefined();
       expect(lines[x.line! - 1]).toMatch(/^ {2}\S.*:$/);
     }
-    expect(lines[p.find((x) => x.name === 'plain')!.line! - 1]).toBe('  plain@2.0.0:');
+    expect(lines[p.find((x) => x.name === '@kitty-fixture/plain')!.line! - 1]).toBe("  '@kitty-fixture/plain@2.0.0':");
     expect(lines[p.find((x) => x.name === '@kitty-fixture/b')!.line! - 1]).toBe("  '@kitty-fixture/b@1.0.0':");
     const a2 = p.find((x) => x.name === '@kitty-fixture/a' && x.source === 'tarball')!;
     expect(lines[a2.line! - 1]).toContain('a@http://');
   });
 
   it('line scanner handles double-quoted, single-quote escapes, and ignores snapshots-only keys', () => {
-    const l = `lockfileVersion: '9.0'\npackages:\n\n  "x@1.0.0":\n    resolution: {integrity: sha512-x}\n  'it''s@1.0.0':\n    resolution: {integrity: sha512-y}\nsnapshots:\n  "x@1.0.0": {}\n  'it''s@1.0.0': {}\n`;
+    const l = `lockfileVersion: '9.0'\npackages:\n\n  "@kitty-fixture/x@1.0.0":\n    resolution: {integrity: sha512-x}\n  '@kitty-fixture/it''s-quoted@1.0.0':\n    resolution: {integrity: sha512-y}\nsnapshots:\n  "@kitty-fixture/x@1.0.0": {}\n  '@kitty-fixture/it''s-quoted@1.0.0': {}\n`;
     const p = parse(l);
-    expect(p.find((x) => x.name === 'x')!.line).toBe(4);
-    expect(p.find((x) => x.name === "it's")!.line).toBe(6);
+    expect(p.find((x) => x.name === '@kitty-fixture/x')!.line).toBe(4);
+    expect(p.find((x) => x.name === "@kitty-fixture/it's-quoted")!.line).toBe(6);
   });
 
   it('parses a 20k-entry lockfile quickly with correct lines', () => {
@@ -206,8 +284,8 @@ importers:
 
   it('hostile 2 MB lines in the lockfile do not stall the line scanner', () => {
     const big = "'" + "''".repeat(1_000_000);
-    const tail = `snapshots:\n  x@1.0.0: {}\n`;
-    const base = "lockfileVersion: '9.0'\npackages:\n  x@1.0.0:\n    resolution: {integrity: sha512-x}\n";
+    const tail = `snapshots:\n  '@kitty-fixture/x@1.0.0': {}\n`;
+    const base = "lockfileVersion: '9.0'\npackages:\n  '@kitty-fixture/x@1.0.0':\n    resolution: {integrity: sha512-x}\n";
     for (const junk of [`  ${big}: 1\n`, `  "${'\\"'.repeat(1_000_000)}: 1\n`, `  ${'a'.repeat(2_000_000)}\n`]) {
       const s = Date.now();
       // junk entry is a malformed package (yaml may accept or reject); we only require bounded time and no crash type other than LockfileError
@@ -216,13 +294,25 @@ importers:
     }
   });
 
+  it('I2: yamlSectionKeyLines is linear on many colon-less lines', () => {
+    const many = 'packages:\n' + '  aaaaaaaaaaaaaaaa\n'.repeat(150_000) + '  ok:\n';
+    const s = Date.now();
+    const m = yamlSectionKeyLines(many, 'packages');
+    expect(Date.now() - s).toBeLessThan(1000);
+    expect(m.get('ok')).toBe(150_002);
+    const flow = 'packages:\n  {\n' + '  a b c d e f g h\n'.repeat(200_000) + '  }\n';
+    const s2 = Date.now();
+    yamlSectionKeyLines(flow, 'packages');
+    expect(Date.now() - s2).toBeLessThan(1000);
+  });
+
   it('yamlSectionKeyLines is linear on 2 MB hostile lines', () => {
-    const body = (j: string) => `packages:\n  ${j}\n  ok@1.0.0:\n    a: 1\n`;
+    const body = (j: string) => `packages:\n  ${j}\n  '@kitty-fixture/ok@1.0.0':\n    a: 1\n`;
     for (const junk of ["'" + "''".repeat(1_000_000), '"' + '\\"'.repeat(1_000_000), ':'.repeat(2_000_000), 'a'.repeat(2_000_000), "'" + 'a'.repeat(2_000_000) + ' :']) {
       const s = Date.now();
       const m = yamlSectionKeyLines(body(junk), 'packages');
       expect(Date.now() - s).toBeLessThan(1000);
-      expect(m.get('ok@1.0.0')).toBe(3);
+      expect(m.get('@kitty-fixture/ok@1.0.0')).toBe(3);
     }
   });
 
@@ -246,21 +336,21 @@ describe('pnpm approvals', () => {
       { name: '@kitty-fixture/a', pm: 'pnpm', via: 'pnpm-workspace.yaml#allowBuilds' },
       { name: '@kitty-fixture/b', pm: 'pnpm', via: 'pnpm-workspace.yaml#allowBuilds' },
       { name: '@kitty-fixture/legacy', pm: 'pnpm', via: 'package.json#pnpm.onlyBuiltDependencies' },
-      { name: 'plain', pm: 'pnpm', via: 'pnpm-workspace.yaml#onlyBuiltDependencies' },
+      { name: '@kitty-fixture/plain', pm: 'pnpm', via: 'pnpm-workspace.yaml#onlyBuiltDependencies' },
     ]);
   });
 
   it('false in allowBuilds beats true elsewhere; ignoredBuiltDependencies suppresses', () => {
-    const w = 'allowBuilds:\n  x: false\nonlyBuiltDependencies: [x, y, z]\nignoredBuiltDependencies: [z]\n';
-    expect(parsePnpmApprovals(w, undefined).map((a) => a.name)).toEqual(['y']);
-    expect(parsePnpmApprovals('allowBuilds:\n  x@1.0.0: false\n  x: true\n', undefined)).toEqual([]);
+    const w = `allowBuilds:\n  '@kitty-fixture/x': false\nonlyBuiltDependencies: ['@kitty-fixture/x', '@kitty-fixture/y', '@kitty-fixture/z']\nignoredBuiltDependencies: ['@kitty-fixture/z']\n`;
+    expect(parsePnpmApprovals(w, undefined).map((a) => a.name)).toEqual(['@kitty-fixture/y']);
+    expect(parsePnpmApprovals(`allowBuilds:\n  '@kitty-fixture/x@1.0.0': false\n  '@kitty-fixture/x': true\n`, undefined)).toEqual([]);
   });
 
   it('strips BOM; missing files give none; CRLF fine', () => {
-    expect(parsePnpmApprovals('\ufeffallowBuilds:\r\n  x: true\r\n', undefined)).toHaveLength(1);
-    expect(parsePnpmApprovals(undefined, '\ufeff{"pnpm":{"onlyBuiltDependencies":["x"]}}')).toHaveLength(1);
+    expect(parsePnpmApprovals(`\ufeffallowBuilds:\r\n  '@kitty-fixture/x': true\r\n`, undefined)).toHaveLength(1);
+    expect(parsePnpmApprovals(undefined, '\ufeff{"pnpm":{"onlyBuiltDependencies":["@kitty-fixture/x"]}}')).toHaveLength(1);
     expect(parsePnpmApprovals(undefined, undefined)).toEqual([]);
-    expect(parsePnpmApprovals(undefined, '{"name":"x"}')).toEqual([]);
+    expect(parsePnpmApprovals(undefined, '{"name":"@kitty-fixture/x"}')).toEqual([]);
   });
 
   it('malformed input throws quoted UsageError, never raw', () => {
@@ -273,7 +363,7 @@ describe('pnpm approvals', () => {
       [`onlyBuiltDependencies: [1]\n`, undefined],
       [`onlyBuiltDependencies: [""]\n`, undefined],
       ['- a\n', undefined],
-      [`allowBuilds: &a {x: true}\nother: *a\n`, undefined],
+      [`allowBuilds: &a {'@kitty-fixture/x': true}\nother: *a\n`, undefined],
       [undefined, `{${secret}`],
       [undefined, `{"pnpm":${JSON.stringify(secret)}}`],
       [undefined, `{"pnpm":{"onlyBuiltDependencies":${JSON.stringify(secret)}}}`],
@@ -288,7 +378,7 @@ describe('pnpm approvals', () => {
   });
 
   it('non-boolean allowBuilds values (install placeholders) approve nothing', () => {
-    expect(parsePnpmApprovals("allowBuilds:\n  x: 'set me'\n  y: ~\n", undefined)).toEqual([]);
+    expect(parsePnpmApprovals("allowBuilds:\n  '@kitty-fixture/x': 'set me'\n  '@kitty-fixture/y': ~\n", undefined)).toEqual([]);
   });
 
   it('is registered and reads through ReadFile', async () => {

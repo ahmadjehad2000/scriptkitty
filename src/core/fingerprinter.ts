@@ -132,6 +132,22 @@ function fingerprintTarball(pkg: ResolvedPackage, tgz: Uint8Array, manifest: Man
   };
 }
 
+/** SRI strings are space-separated `algo-digest` tokens; they agree only if some algorithm's digest is equal. */
+function integritiesAgree(a: string, b: string): boolean {
+  const toks = (x: string): string[] => x.split(/\s+/).filter((t) => t !== '');
+  const bt = new Set(toks(b));
+  return toks(a).some((t) => bt.has(t));
+}
+
+function urlPath(u: string | undefined): string | undefined {
+  if (u === undefined) return undefined;
+  try {
+    return new URL(u).pathname;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function analyzePackage(pkg: ResolvedPackage, client: RegistryClient, opts: AnalyzeOptions = {}): Promise<Analyzed> {
   if (pkg.source !== 'registry') return { pkg, scripted: 'unknown' };
   const deep = opts.deep === true;
@@ -140,9 +156,18 @@ export async function analyzePackage(pkg: ResolvedPackage, client: RegistryClien
     const lockUrl = isHttpUrl(pkg.resolved) ? pkg.resolved : undefined;
     const lockIntegrity = nonEmpty(pkg.integrity);
     let manifest: Manifest | undefined;
+    let forcedMismatch = false;
     if (!deep && pkg.hasInstallScript === 'unknown') {
       manifest = await client.manifest(pkg.name, pkg.version);
-      if (!hasScripts(extractInstallScripts(manifest)) && manifest.gypfile !== true) return { pkg, scripted: false };
+      // R44: the manifest describes name@version on the registry; it speaks for the locked tarball only if
+      // that tarball is the one the manifest advertises. Otherwise the gate is untrusted: fingerprint the locked tarball.
+      const mi = nonEmpty(manifest.dist?.integrity);
+      const mp = urlPath(manifest.dist?.tarball);
+      const lp = urlPath(lockUrl);
+      forcedMismatch =
+        (lockIntegrity !== undefined && mi !== undefined && !integritiesAgree(lockIntegrity, mi)) ||
+        (lockUrl !== undefined && manifest.dist?.tarball !== undefined && (lp === undefined || mp === undefined || lp !== mp));
+      if (!forcedMismatch && !hasScripts(extractInstallScripts(manifest)) && manifest.gypfile !== true) return { pkg, scripted: false };
     } else if (lockUrl === undefined || lockIntegrity === undefined) {
       manifest = await client.manifest(pkg.name, pkg.version);
     }
@@ -151,7 +176,8 @@ export async function analyzePackage(pkg: ResolvedPackage, client: RegistryClien
     const url = lockUrl ?? manifest?.dist?.tarball;
     if (url === undefined) throw new RegistryError('not-found', `no tarball URL for ${pkg.name}@${pkg.version}`);
     const tgz = await client.tarball(pkg.name, url, integrity);
-    return fingerprintTarball(pkg, tgz, manifest);
+    const a = fingerprintTarball(pkg, tgz, manifest);
+    return forcedMismatch ? { ...a, manifestMismatch: true } : a;
   } catch (e) {
     if (e instanceof RegistryError) return { pkg, scripted: pkg.hasInstallScript, incomplete: `${e.code}: ${e.message}` };
     throw e;

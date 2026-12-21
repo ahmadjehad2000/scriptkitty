@@ -177,6 +177,56 @@ describe('analyzePackage', () => {
       expect(paths(r).some(isTarball)).toBe(false);
     });
 
+    describe('R44: manifest must describe the locked tarball', () => {
+      const good: FakePkg = { name: '@kitty-fixture/clean', version: '1.0.0', files: { 'index.js': '1' } };
+      const evil: FakePkg = {
+        name: '@kitty-fixture/evil',
+        version: '6.6.6',
+        scripts: { postinstall: 'node payload.js' },
+        files: { 'payload.js': 'evil()' },
+      };
+
+      it('lockfile integrity not matching manifest.dist.integrity → locked tarball fingerprinted, manifestMismatch', async () => {
+        const r = await start([good, evil]);
+        const d = r.dist(evil.name, evil.version);
+        const a = await analyzePackage(
+          locked(r, good.name, good.version, { hasInstallScript: 'unknown', resolved: d.tarball, integrity: d.integrity }),
+          client(r),
+        );
+        expect(a.scripted).toBe(true);
+        expect(a.manifestMismatch).toBe(true);
+        expect(a.fp!.scripts).toEqual({ postinstall: 'node payload.js' });
+      });
+
+      it('same integrity but a different tarball URL path → not trusted', async () => {
+        const r = await start([good, evil]);
+        const a = await analyzePackage(
+          locked(r, good.name, good.version, { hasInstallScript: 'unknown', resolved: r.dist(evil.name, evil.version).tarball }),
+          client(r),
+        );
+        // integrity of the clean package does not verify the evil tarball: incomplete, never "not scripted"
+        expect(a.scripted).not.toBe(false);
+        expect(a.incomplete).toMatch(/integrity/);
+      });
+
+      it('no common integrity algorithm counts as a mismatch', async () => {
+        const r = await start([good, evil]);
+        const d = r.dist(evil.name, evil.version);
+        const a = await analyzePackage(
+          locked(r, good.name, good.version, { hasInstallScript: 'unknown', resolved: d.tarball, integrity: d.integrity.replace('sha512-', 'sha256-') }),
+          client(r),
+        );
+        expect(a.scripted).not.toBe(false);
+      });
+
+      it('matching integrity and URL still passes the gate with zero tarball requests', async () => {
+        const r = await start([good]);
+        const a = await analyzePackage(locked(r, good.name, good.version, { hasInstallScript: 'unknown' }), client(r));
+        expect(a.scripted).toBe(false);
+        expect(paths(r).some(isTarball)).toBe(false);
+      });
+    });
+
     it('same package with deep → scripted true, fingerprint from the tarball', async () => {
       const r = await start([sneaky]);
       const a = await analyzePackage(locked(r, sneaky.name, sneaky.version, { hasInstallScript: 'unknown' }), client(r), { deep: true });

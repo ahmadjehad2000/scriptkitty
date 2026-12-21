@@ -6,6 +6,6 @@ allowBuilds:
   '@kitty-fixture/denied': false
   '@kitty-fixture/placeholder': 'set this to true or false'
 onlyBuiltDependencies:
-  - plain
+  - '@kitty-fixture/plain'
 neverBuiltDependencies:
   - '@kitty-fixture/never'

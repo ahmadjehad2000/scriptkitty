@@ -1,5 +1,5 @@
 import type { ResolvedPackage, Source } from '../core/model.js';
-import { parseStrictYaml, StrictYamlError } from '../util/yamlstrict.js';
+import { isObj, parseStrictYaml, StrictYamlError } from '../util/yamlstrict.js';
 import { quoteClip, yamlSectionKeyLines } from '../util/lines.js';
 import { LockfileError, type LockfileAdapter } from './types.js';
 
@@ -24,9 +24,6 @@ const GIT_TYPE = 'git';
 const HEX40 = /^[0-9a-f]{40}$/i;
 const CODELOAD = /^https:\/\/codeload\.github\.com\/[^/]+\/[^/]+\/tar\.gz\/([0-9a-f]{40})$/i;
 
-const isObj = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v);
-
 /** `name@rest` split at the first '@' after a possible scope marker. */
 function splitKey(key: string): { name: string; rest: string } | undefined {
   const at = key.indexOf('@', 1);
@@ -45,6 +42,18 @@ const stripPeers = (k: string): string => {
   const p = k.indexOf('(');
   return p < 0 ? k : k.slice(0, p);
 };
+
+/** True when the URL path ends with the registry layout `/<name>/-/<basename>-<version>.tgz`. */
+function registryLayout(url: string, name: string, version: string): boolean {
+  let path: string;
+  try {
+    path = decodeURIComponent(new URL(url).pathname);
+  } catch {
+    return false;
+  }
+  const base = name.slice(name.lastIndexOf('/') + 1);
+  return path.endsWith(`/${name}/-/${base}-${version}.tgz`);
+}
 
 function parseYaml(content: string, path: string): unknown {
   try {
@@ -113,7 +122,7 @@ export const pnpmAdapter: LockfileAdapter = {
     const snapBuild = new Map<string, boolean>();
     for (const [skey, sraw] of Object.entries(snaps)) {
       const base = stripPeers(skey);
-      if (!(base in pkgs)) {
+      if (!Object.hasOwn(pkgs, base)) {
         throw new LockfileError(`${lockfilePath}: snapshot ${quoteClip(skey)} has no matching "packages" entry`);
       }
       const rb = reqBuild(skey, entry(skey, sraw, 'snapshot'));
@@ -144,37 +153,46 @@ export const pnpmAdapter: LockfileAdapter = {
       const commitF = str(res, 'commit');
       const repo = str(res, 'repo');
       const directory = str(res, 'directory');
+      // pnpm (nameVerFromPkgSnapshot) prefers the `version` field over the key remainder
+      const version = versionField ?? sk.rest;
+      const isUrlKey = /^(https?:|git\+|git:|file:|link:)/i.test(sk.rest);
 
+      // Like pnpm (pickFetcher / pkgSnapshotToResolution), the fetcher is chosen by `resolution.type` ONLY.
+      // Fields that belong to another fetcher are never trusted: they are an error, not a hint.
+      const orphan = (f: string): LockfileError => bad(`has "${f}" without a matching resolution type`);
       let r: Resolved;
-      let version = versionField ?? sk.rest;
-      if (type === GIT_TYPE || commitF !== undefined || repo !== undefined) {
-        r = { source: 'git' };
-        if (repo !== undefined) r.resolved = repo;
-        else if (tarball !== undefined) r.resolved = tarball;
-        if (commitF !== undefined && HEX40.test(commitF)) r.commit = commitF.toLowerCase();
-      } else if (type === 'directory' || directory !== undefined) {
-        r = { source: 'file' };
-        if (directory !== undefined) r.resolved = directory;
-      } else if (tarball !== undefined) {
-        const cl = CODELOAD.exec(tarball);
-        if (cl) r = { source: 'git', resolved: tarball, commit: cl[1]!.toLowerCase() };
-        else if (tarball.startsWith('file:')) r = { source: 'file', resolved: tarball };
-        else if (/^https?:\/\//i.test(tarball)) {
-          const cut = tarball.search(/[?#]/);
-          const p = cut >= 0 ? tarball.slice(0, cut) : tarball;
-          const isUrlKey = /^(https?:|git\+|git:|file:|link:)/i.test(sk.rest);
-          r = { source: !isUrlKey && p.includes('/-/') && p.endsWith('.tgz') ? 'registry' : 'tarball', resolved: tarball };
-        } else throw bad('has an unsupported "tarball" URL');
-        if (integrity !== undefined) r.integrity = integrity;
-      } else if (integrity !== undefined) {
-        r = { source: 'registry', integrity };
+      if (type === GIT_TYPE) {
+        if (repo === undefined || commitF === undefined) throw bad('has git resolution without "repo" and "commit"');
+        if (directory !== undefined) throw orphan('directory');
+        r = { source: 'git', resolved: repo };
+        if (HEX40.test(commitF)) r.commit = commitF.toLowerCase();
+      } else if (type === 'directory') {
+        if (directory === undefined) throw bad('has directory resolution without "directory"');
+        if (commitF !== undefined) throw orphan('commit');
+        if (repo !== undefined) throw orphan('repo');
+        r = { source: 'file', resolved: directory };
       } else if (type === 'variations') {
         r = { source: 'tarball' };
-        version = versionField ?? sk.rest;
+      } else if (type !== undefined) {
+        throw bad(`has unsupported resolution type ${quoteClip(type)}`);
       } else {
-        throw bad(type !== undefined ? 'has an unsupported resolution type' : 'has no usable "resolution"');
+        if (commitF !== undefined) throw orphan('commit');
+        if (repo !== undefined) throw orphan('repo');
+        if (directory !== undefined) throw orphan('directory');
+        if (tarball !== undefined) {
+          const cl = CODELOAD.exec(tarball);
+          if (cl) r = { source: 'git', resolved: tarball, commit: cl[1]!.toLowerCase() };
+          else if (tarball.startsWith('file:')) r = { source: 'file', resolved: tarball };
+          else if (/^https?:\/\//i.test(tarball)) {
+            r = { source: !isUrlKey && registryLayout(tarball, sk.name, version) ? 'registry' : 'tarball', resolved: tarball };
+          } else throw bad('has an unsupported "tarball" URL');
+        } else if (integrity !== undefined) {
+          r = { source: 'registry' };
+        } else {
+          throw bad('has no usable "resolution"');
+        }
+        if (integrity !== undefined) r.integrity = integrity;
       }
-      if (r.source === 'git' && integrity !== undefined) r.integrity = integrity;
 
       const dedupe = [sk.name, version, r.source, r.resolved ?? '', r.integrity ?? '', r.commit ?? ''].join('\0');
       const prior = seen.get(dedupe);

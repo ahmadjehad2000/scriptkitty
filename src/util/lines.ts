@@ -130,8 +130,9 @@ function readYamlKey(s: string, start: number, eol: number): string | undefined 
   if (q === '-' || q === '?' || q === '[' || q === '{' || q === '&' || q === '*' || q === '!' || q === '|' || q === '>') {
     return undefined;
   }
-  for (let j = s.indexOf(':', start); j >= 0 && j < end; j = s.indexOf(':', j + 1)) {
-    if (j + 1 >= end || s[j + 1] === ' ' || s[j + 1] === '\t') return s.slice(start, j);
+  // bounded to this line: an unbounded indexOf on colon-less lines is quadratic over many lines
+  for (let j = start; j < end; j++) {
+    if (s[j] === ':' && (j + 1 >= end || s[j + 1] === ' ' || s[j + 1] === '\t')) return s.slice(start, j);
   }
   return undefined;
 }

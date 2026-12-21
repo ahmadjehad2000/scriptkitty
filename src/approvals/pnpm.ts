@@ -1,5 +1,5 @@
 import { UsageError, type PmApproval } from '../core/model.js';
-import { parseStrictYaml, StrictYamlError } from '../util/yamlstrict.js';
+import { isObj, parseStrictYaml, StrictYamlError } from '../util/yamlstrict.js';
 import { quoteClip } from '../util/lines.js';
 import type { ApprovalReader } from './types.js';
 
@@ -15,9 +15,6 @@ import type { ApprovalReader } from './types.js';
 
 const WS = 'pnpm-workspace.yaml';
 const PJ = 'package.json#pnpm';
-
-const isObj = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v);
 
 function nameOf(matcher: string, where: string): string {
   const at = matcher.lastIndexOf('@');

@@ -97,6 +97,14 @@ describe('npm adapter', () => {
     expect(got[19999]!.line).toBe(lineOf(text, '"node_modules/@kitty-fixture/p19999"'));
   });
 
+  it('hostile 2 MB escaped-quote string parses in under 1s', () => {
+    const text = '{"lockfileVersion":3,"packages":{"node_modules/x":{"version":"1.0.0"}},"junk":"' + '\\"'.repeat(1_000_000) + '"}';
+    const t = Date.now();
+    const p = npmAdapter.parse(text, 'p');
+    expect(Date.now() - t).toBeLessThan(1000);
+    expect(p).toHaveLength(1);
+  });
+
   it('quoteClip clips and quotes', () => {
     expect(quoteClip('a\nb')).toBe('"a\\nb"');
     expect(quoteClip('x'.repeat(100))).toBe('"' + 'x'.repeat(80) + '…"');
@@ -135,6 +143,9 @@ describe('npm approvals', () => {
   });
   it('false wins over a true for the same name', () => {
     expect(parseAllowScripts('{"allowScripts":{"x":true,"x@1.0.0":false}}')).toEqual([]);
+  });
+  it('strips a BOM', () => {
+    expect(parseAllowScripts('\ufeff{"allowScripts":{"x":true}}').map((a) => a.name)).toEqual(['x']);
   });
   it('handles range keys and missing field', () => {
     expect(parseAllowScripts('{"allowScripts":{"x@1 || 2":true}}').map((a) => a.name)).toEqual(['x']);

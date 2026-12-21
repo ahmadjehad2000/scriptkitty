@@ -117,11 +117,11 @@ describe('pins', () => {
     const m2 = msg(() => addPin(emptyPins(), analyzed(pkg({ source: 'git', version: evil })), NOW));
     expect(m2).toContain('mutable git ref cannot be pinned');
     expect(m2).not.toContain('\n');
-    const m3 = msg(() => addPin(emptyPins(), analyzed(pkg({ source: 'git', version: evil, commit: 'a\nb' })), NOW));
-    expect(m3).toContain('mutable git ref cannot be pinned');
+    const m3 = msg(() => addPin(emptyPins(), analyzed(pkg({ source: 'tarball', version: evil, resolved: 'a\nb' })), NOW));
+    expect(m3).toContain('ref contains control characters');
     expect(m3).not.toContain('\n');
-    const m4 = msg(() => addPin(emptyPins(), analyzed(pkg({ source: 'git', version: evil, commit: 'a'.repeat(2001) })), NOW));
-    expect(m4).toContain('mutable git ref cannot be pinned');
+    const m4 = msg(() => addPin(emptyPins(), analyzed(pkg({ source: 'tarball', version: evil, resolved: 'a'.repeat(2001) })), NOW));
+    expect(m4).toContain('longer than');
     expect(m4).not.toContain('\n');
   });
 
@@ -148,9 +148,9 @@ describe('pins', () => {
     expect(() => addPin(emptyPins(), analyzed(pkg({ name: 'n'.repeat(215) }), fp(D1)), NOW)).toThrow(UsageError);
     expect(() => addPin(emptyPins(), analyzed(pkg({ version: '1\n2' }), fp(D1)), NOW)).toThrow(UsageError);
     expect(() => addPin(emptyPins(), analyzed(pkg({ version: '1'.repeat(201) }), fp(D1)), NOW)).toThrow(UsageError);
-    const g = pkg({ source: 'git' });
-    expect(() => addPin(emptyPins(), analyzed({ ...g, commit: 'a\nb' }), NOW)).toThrow(UsageError);
-    expect(() => addPin(emptyPins(), analyzed({ ...g, commit: 'a'.repeat(2001) }), NOW)).toThrow(UsageError);
+    const g = pkg({ source: 'tarball' });
+    expect(() => addPin(emptyPins(), analyzed({ ...g, resolved: 'a\nb' }), NOW)).toThrow(UsageError);
+    expect(() => addPin(emptyPins(), analyzed({ ...g, resolved: 'a'.repeat(2001) }), NOW)).toThrow(UsageError);
   });
 
   it('source pins match only the exact ref and source', () => {

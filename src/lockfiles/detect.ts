@@ -22,10 +22,11 @@ const ORDER = [
 
 export async function detectLockfiles(
   read: ReadFile,
+  exists: (relPath: string) => Promise<boolean> = async (p) => (await read(p)) !== undefined,
 ): Promise<{ path: string; adapter: LockfileAdapter; content: string }[]> {
   const out: { path: string; adapter: LockfileAdapter; content: string }[] = [];
   // Bun reads bun.lockb when bun.lock is absent, so it is authoritative regardless of other lockfiles.
-  if ((await read('bun.lockb')) !== undefined && (await read('bun.lock')) === undefined) {
+  if ((await exists('bun.lockb')) && !(await exists('bun.lock'))) {
     throw new LockfileError(
       'bun.lockb is a binary lockfile and cannot be read; run `bun install --save-text-lockfile` to produce bun.lock',
     );

@@ -12,7 +12,7 @@ import type { ApprovalReader } from './types.js';
 export function parseAllowScripts(pkgJson: string): PmApproval[] {
   let doc: unknown;
   try {
-    doc = JSON.parse(pkgJson);
+    doc = JSON.parse(pkgJson.charCodeAt(0) === 0xfeff ? pkgJson.slice(1) : pkgJson);
   } catch {
     throw new UsageError('package.json: invalid JSON');
   }

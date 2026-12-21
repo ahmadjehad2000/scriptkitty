@@ -13,7 +13,7 @@ export function quoteClip(s: string, max = 80): string {
   return JSON.stringify(clipped);
 }
 
-const KEY_RE = /("(?:[^"\\\n]|\\.)*")\s*:\s*\{/g;
+const KEY_RE = /^[ \t]*("(?:[^"\\\n]|\\.)*")[ \t]*:[ \t]*\{/gm;
 
 /**
  * One linear pass: 1-based line of the first `"<key>": {` occurrence for every object-valued key.

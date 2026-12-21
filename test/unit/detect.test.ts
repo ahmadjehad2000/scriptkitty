@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { detectLockfiles, registerAdapter } from '../../src/lockfiles/detect.js';
 import { LockfileError } from '../../src/lockfiles/types.js';
-import { fsReader } from '../../src/util/fsread.js';
+import { fsExists, fsReader } from '../../src/util/fsread.js';
 import { UsageError } from '../../src/core/model.js';
 
 const mem = (files: Record<string, string>) => async (p: string) => files[p];
@@ -53,6 +53,17 @@ describe('fsReader', () => {
   it('enforces maxBytes', async () => {
     await expect(fsReader(root, { maxBytes: 1 })('a.txt')).rejects.toThrow(/file too large/);
     expect(await fsReader(root, { maxBytes: 2 })('a.txt')).toBe('hi');
+  });
+  it('size limit does not hide bun.lockb; exists never reads', async () => {
+    writeFileSync(join(root, 'bun.lockb'), 'x'.repeat(10));
+    const exists = fsExists(root);
+    expect(await exists('bun.lockb')).toBe(true);
+    expect(await exists('nope')).toBe(false);
+    await expect(exists('../x')).rejects.toBeInstanceOf(UsageError);
+    await expect(detectLockfiles(fsReader(root, { maxBytes: 5 }), exists)).rejects.toThrow(/bun install --save-text-lockfile/);
+  });
+  it('ENAMETOOLONG maps to UsageError', async () => {
+    await expect(read('a'.repeat(5000))).rejects.toBeInstanceOf(UsageError);
   });
   it('directories read as undefined', async () => {
     expect(await read('sub')).toBeUndefined();

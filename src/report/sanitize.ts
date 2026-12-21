@@ -1,17 +1,15 @@
 const ZWJ = '\u200d';
 
-function isUnsafe(cp: number): boolean {
-  return (
-    cp <= 0x1f ||
-    (cp >= 0x7f && cp <= 0x9f) ||
-    cp === 0x2028 ||
-    cp === 0x2029 ||
-    cp === 0xfeff ||
-    (cp >= 0x202a && cp <= 0x202e) ||
-    (cp >= 0x2066 && cp <= 0x2069) ||
-    cp === 0x200e ||
-    cp === 0x200f
-  );
+const UNSAFE_RE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\uFEFF]/u;
+const SPACE_RE = /\p{Zs}/u;
+
+function isUnsafe(ch: string): boolean {
+  return UNSAFE_RE.test(ch) || (ch !== ' ' && SPACE_RE.test(ch));
+}
+
+function escapeCp(cp: number): string {
+  const hex = cp.toString(16).padStart(4, '0');
+  return cp > 0xffff ? `\\u{${hex.toUpperCase()}}` : `\\u${hex}`;
 }
 
 /**
@@ -23,7 +21,7 @@ export function sanitizeText(s: string, max = 300): string {
   let len = 0;
   for (const ch of String(s)) {
     const cp = ch.codePointAt(0) as number;
-    const piece = isUnsafe(cp) ? `\\u${cp.toString(16).padStart(4, '0')}` : ch;
+    const piece = isUnsafe(ch) ? escapeCp(cp) : ch;
     pieces.push(piece);
     len += piece.length;
   }
@@ -58,8 +56,8 @@ function escapeChunk(s: string): string {
 }
 
 /** Sanitize, then neutralize markdown syntax, mentions, issue refs, HTML comments and autolinks. */
-export function escapeMd(s: string): string {
-  const text = sanitizeText(s);
+export function escapeMd(s: string, max = 300): string {
+  const text = sanitizeText(s, max);
   let out = '';
   let last = 0;
   for (const m of text.matchAll(URL_RE)) {

@@ -8,22 +8,25 @@ const COLORS: Record<string, string> = {
   info: '\u001b[36m',
 };
 
-export function summaryLine(r: Report): string {
+const clip = (s: string): string => sanitizeText(s, 120);
+
+/** Counts are fixed text; only the attacker-controlled name and versions are clipped (via `fmt`). */
+export function summaryLine(r: Report, fmt: (s: string) => string = clip): string {
   const s = r.summary;
   const first = r.findings.find((f) => f.kind === 'CHANGED_APPROVED');
   let changed = `${s.changed} changed since approval`;
   if (first) {
     const ver =
       first.fromVersion !== undefined && first.version !== undefined
-        ? ` ${sanitizeText(first.fromVersion)}→${sanitizeText(first.version)}`
+        ? ` ${fmt(first.fromVersion)}→${fmt(first.version)}`
         : '';
-    changed += ` (${sanitizeText(first.name)}${ver})`;
+    changed += ` (${fmt(first.name)}${ver})`;
   }
   return `🐱 ${s.deps} deps · ${s.scripted} run install scripts · ${changed} · ${s.new} new · ${s.unverifiable} unverifiable`;
 }
 
 function findingLine(f: Finding, color: boolean): string {
-  let head = `${f.severity.toUpperCase()} ${f.kind}`;
+  let head = `${sanitizeText(f.severity.toUpperCase())} ${sanitizeText(f.kind)}`;
   if (color) head = `${COLORS[f.severity] ?? ''}${head}${RESET}`;
   let subject = sanitizeText(f.name);
   if (f.version !== undefined) subject += `@${sanitizeText(f.version)}`;

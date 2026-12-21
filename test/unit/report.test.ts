@@ -149,3 +149,34 @@ describe('validateReport', () => {
     expect(s.properties.meta.properties.pinFileChanged.type).toBe('boolean');
   });
 });
+
+describe('fix round 1', () => {
+  const longName = '@kitty-fixture/' + 'n'.repeat(400);
+  const big = report([f('CHANGED_APPROVED', { name: longName, version: '2', fromVersion: '1' })]);
+  it('never clips the counts', () => {
+    for (const out of [renderText(big, { color: false }), renderMarkdown(big)]) {
+      expect(out).toContain('· 1 new · 0 unverifiable');
+    }
+  });
+  it.each(['\u200b', '\u2060', '\u00ad', '\u061c', '\u3164', '\u{E0041}', '\u00a0'])('escapes invisible %j', (c) => {
+    const out = sanitizeText(`a${c}b`);
+    expect(out).not.toContain(c);
+    expect(out).toMatch(/^a\\u\{?[0-9a-fA-F]+\}?b$/);
+  });
+  it('escapes astral tag chars with braces', () => {
+    expect(sanitizeText('\u{E0041}')).toBe('\\u{E0041}');
+  });
+  it('rejects prototype keys', () => {
+    for (const k of ['__proto__', 'constructor']) {
+      const r = JSON.parse(renderJson(fixed).replace('"schemaVersion"', `"${k}": 1, "schemaVersion"`));
+      expect(() => validateReport(r)).toThrow(UsageError);
+    }
+  });
+  it('markdown has yarn note and option overrides meta', () => {
+    expect(renderMarkdown(report([], 'yarn-classic'))).toContain('Yarn 1 runs every install script');
+    const r = report([]);
+    r.meta = { pinFileChanged: true };
+    expect(renderMarkdown(r, { pinFileChanged: false })).not.toContain('⚠️');
+    expect(renderMarkdown(r)).toContain('⚠️');
+  });
+});

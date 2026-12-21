@@ -6,7 +6,7 @@ export { escapeMd };
 
 export function renderMarkdown(r: Report, o?: { pinFileChanged?: boolean }): string {
   const pinChanged = o?.pinFileChanged ?? r.meta?.pinFileChanged ?? false;
-  const out: string[] = ['<!-- scriptkitty -->', '', escapeMd(summaryLine(r)), ''];
+  const out: string[] = ['<!-- scriptkitty -->', '', summaryLine(r, (x) => escapeMd(x, 120)), ''];
   if (pinChanged) {
     out.push('⚠️ scriptkitty.lock.json changed in this PR — review approvals', '');
   }
@@ -16,7 +16,7 @@ export function renderMarkdown(r: Report, o?: { pinFileChanged?: boolean }): str
     for (const f of r.findings) {
       let subject = codeSpan(f.version !== undefined ? `${f.name}@${f.version}` : f.name);
       if (f.fromVersion !== undefined) subject += ` (from ${codeSpan(f.fromVersion)})`;
-      let line = `- **${f.severity.toUpperCase()}** ${codeSpan(f.kind)} ${subject} — ${escapeMd(f.detail)}`;
+      let line = `- **${escapeMd(f.severity.toUpperCase())}** ${codeSpan(f.kind)} ${subject} — ${escapeMd(f.detail)}`;
       if (f.lockfile !== undefined) {
         const loc = f.line !== undefined ? `${f.lockfile}:${f.line}` : f.lockfile;
         line += ` (${codeSpan(loc)})`;

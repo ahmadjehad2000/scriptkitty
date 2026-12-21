@@ -34,7 +34,7 @@ function str(v: unknown, path: string): string {
 }
 
 function count(v: unknown, path: string): number {
-  if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) fail(path, 'expected non-negative integer');
+  if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 0) fail(path, 'expected non-negative integer');
   return v;
 }
 
@@ -76,7 +76,7 @@ export function validateReport(x: unknown): Report {
     for (const k of ['version', 'fromVersion', 'lockfile', 'digest']) {
       if (fo[k] !== undefined) str(fo[k], `${p}.${k}`);
     }
-    if (fo.line !== undefined && (typeof fo.line !== 'number' || !Number.isInteger(fo.line) || fo.line < 1)) {
+    if (fo.line !== undefined && (typeof fo.line !== 'number' || !Number.isSafeInteger(fo.line) || fo.line < 1)) {
       fail(`${p}.line`, 'expected positive integer');
     }
     if (fo.opaque !== undefined && typeof fo.opaque !== 'boolean') fail(`${p}.opaque`, 'expected boolean');

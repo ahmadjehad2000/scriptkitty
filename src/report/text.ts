@@ -34,7 +34,8 @@ function findingLine(f: Finding, color: boolean): string {
   return `${head} ${subject} — ${sanitizeText(f.detail)}`;
 }
 
-function guard(line: string): string {
+/** R29: a line a CI runner would read as a workflow command (`::`, `##[`) is prefixed with `> `. */
+export function guardLine(line: string): string {
   return line.startsWith('::') || line.startsWith('##[') ? `> ${line}` : line;
 }
 
@@ -43,5 +44,5 @@ export function renderText(r: Report, o: { color: boolean }): string {
   if (r.lockfiles.some((l) => l.pm === 'yarn-classic')) {
     lines.push('note: Yarn 1 runs every install script; scriptkitty can report but not prevent them');
   }
-  return lines.map(guard).join('\n') + '\n';
+  return lines.map(guardLine).join('\n') + '\n';
 }

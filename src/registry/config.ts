@@ -1,4 +1,9 @@
+import { readFile, realpath } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
+import { UsageError } from '../core/model.js';
+import type { ReadFile } from '../util/fsread.js';
 
 export interface RegistryConfig {
   registryFor(name: string): string;
@@ -163,6 +168,46 @@ export function loadRegistryConfig(opts: RegistryConfigOptions): RegistryConfig 
   };
   Object.defineProperty(config, 'toString', { value: () => '[RegistryConfig]', enumerable: false });
   return config;
+}
+
+export interface RegistryConfigFromDiskOptions {
+  /** Project directory; the user file is skipped when it is the home directory (same file). */
+  cwd: string;
+  env: Record<string, string | undefined>;
+  /** `--registry` flag. */
+  override?: string;
+  /**
+   * Reads the project's `.npmrc` and `.yarnrc.yml`. R21(b): under `--base` the CLI passes the base
+   * ref's reader (trusted config), so a pull request cannot redirect the registry or plant tokens.
+   */
+  projectRead: ReadFile;
+}
+
+const realOr = (p: string): Promise<string> => realpath(p).catch(() => resolve(p));
+
+/** The user's own `~/.npmrc` (trusted, may be a symlink into a dotfiles repo); missing → undefined. */
+async function readUserNpmrc(cwd: string): Promise<string | undefined> {
+  const home = homedir();
+  if (home === '' || (await realOr(home)) === (await realOr(cwd))) return undefined;
+  try {
+    return await readFile(join(home, '.npmrc'), 'utf8');
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+    throw new UsageError(`cannot read ~/.npmrc: ${code ?? 'error'}`);
+  }
+}
+
+/** Project `.npmrc` / `.yarnrc.yml` via `projectRead`, then user `~/.npmrc`; see loadRegistryConfig. */
+export async function loadRegistryConfigFromDisk(o: RegistryConfigFromDiskOptions): Promise<RegistryConfig> {
+  const [project, yarnrc, user] = await Promise.all([o.projectRead('.npmrc'), o.projectRead('.yarnrc.yml'), readUserNpmrc(o.cwd)]);
+  // npmrc[0] is the project slot: keep it (empty) when absent so the user file stays below .yarnrc.yml.
+  const npmrc = [project ?? '', ...(user !== undefined ? [user] : [])];
+  return loadRegistryConfig({
+    files: { npmrc, ...(yarnrc !== undefined ? { yarnrc } : {}) },
+    env: o.env,
+    ...(o.override !== undefined ? { override: o.override } : {}),
+  });
 }
 
 function emptySource(): Source {

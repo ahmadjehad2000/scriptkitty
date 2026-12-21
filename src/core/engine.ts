@@ -209,6 +209,29 @@ export async function runCheck(o: CheckOptions): Promise<Report> {
   };
 }
 
+export interface AnalyzeNamesOptions {
+  head: ReadFile;
+  headExists: Exists;
+  client: RegistryClient;
+  names: readonly string[];
+}
+
+/**
+ * For `approve` and `explain`: the head entries (except link/workspace) whose name is in `names`,
+ * in lockfile order, each analysed with deep semantics (the tarball is always fingerprinted, never
+ * trusting a lockfile or manifest hint), plus the head pin file. Other entries cost no network.
+ */
+export async function analyzeNames(o: AnalyzeNamesOptions): Promise<{ analyzed: Analyzed[]; pins: PinFile }> {
+  const h = await loadHead(o);
+  const want = new Set(o.names);
+  const analyzed = await analyzeHead(
+    h.pkgs.filter((p) => want.has(p.name)),
+    o.client,
+    () => true,
+  );
+  return { analyzed, pins: h.pins };
+}
+
 /**
  * Bootstrap pins from the package manager's own approvals, keeping existing pins. Each scripted
  * PM-approved registry entry is pinned by digest, each PM-approved git/tarball/file entry by

@@ -19,6 +19,11 @@ describe('parseFailOn', () => {
     expect([...parseFailOn('changed,')]).toEqual(['CHANGED_APPROVED']);
     expect([...parseFailOn('  ')].sort()).toEqual(DEFAULT);
   });
+  it('R32: only empty tokens (`,`, `, ,`) is the default set, not none', () => {
+    expect([...parseFailOn(',')].sort()).toEqual(DEFAULT);
+    expect([...parseFailOn(', ,')].sort()).toEqual(DEFAULT);
+    expect(parseFailOn('none,').size).toBe(0);
+  });
   it('maps tokens, trims spaces', () => {
     expect([...parseFailOn(' changed , pending,incomplete ')].sort()).toEqual(['CHANGED_APPROVED', 'INCOMPLETE', 'PENDING']);
     expect([...parseFailOn('new,unverifiable')].sort()).toEqual(['NEW_SCRIPTED', 'UNVERIFIABLE']);

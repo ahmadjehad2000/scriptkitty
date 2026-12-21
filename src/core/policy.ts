@@ -12,10 +12,11 @@ const DEFAULT: FindingKind[] = ['CHANGED_APPROVED', 'NEW_SCRIPTED', 'UNVERIFIABL
 
 export function parseFailOn(s: string | true | undefined): Set<FindingKind> {
   if (s === undefined) return new Set();
-  if (s === true || s.trim() === '') return new Set(DEFAULT);
+  const tokens = s === true ? [] : s.split(',').map((t) => t.trim());
+  // R32: a bare flag, an empty value, or only empty tokens (`,`) means the default set.
+  if (tokens.every((t) => t === '')) return new Set(DEFAULT);
   const out = new Set<FindingKind>();
-  for (const raw of s.split(',')) {
-    const t = raw.trim();
+  for (const t of tokens) {
     if (t === 'none' || t === '') continue;
     if (t === 'any') ANY.forEach((k) => out.add(k));
     else if (Object.prototype.hasOwnProperty.call(TOKENS, t)) out.add(TOKENS[t]!);

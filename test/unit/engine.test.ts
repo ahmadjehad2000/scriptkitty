@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { runCheck, runInit, type CheckOptions } from '../../src/core/engine.js';
+import { analyzeNames, runCheck, runInit, type CheckOptions } from '../../src/core/engine.js';
 import { UsageError, type ResolvedPackage } from '../../src/core/model.js';
 import { addPin, emptyPins, parsePins, serializePins } from '../../src/core/pins.js';
 import { BinaryLockfileError, registerAdapter, registeredAdapters, unregisterAdapter } from '../../src/lockfiles/detect.js';
@@ -384,6 +384,19 @@ describe('runCheck with a git base ref', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('analyzeNames', () => {
+  it('analyses only the named entries, always fingerprinting the tarball (deep), and returns the pins', async () => {
+    const { r, head } = await scenario('bump-no-change');
+    const lock = (await head.read('package-lock.json'))!.replace('"hasInstallScript": true', '"hasInstallScript": false');
+    const files: Files = { 'package-lock.json': lock, 'scriptkitty.lock.json': (await head.read('scriptkitty.lock.json'))! };
+    const p = project(files);
+    const { analyzed, pins } = await analyzeNames({ head: p.read, headExists: p.exists, client: client(r), names: [`${S}no-change`] });
+    expect(analyzed.map((a) => [a.pkg.name, a.pkg.version, a.scripted])).toEqual([[`${S}no-change`, '1.0.1', true]]);
+    expect(analyzed[0]!.fp?.digest).toBe(pins.registry[`${S}no-change`]![0]!.digest);
+    expect(tarballs(r)).toEqual([expect.stringContaining('no-change')]);
   });
 });
 

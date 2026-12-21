@@ -8,7 +8,8 @@ export type ReadFile = (relPath: string) => Promise<string | undefined>;
 
 export const MAX_FILE_BYTES = 50 * 1024 * 1024;
 
-function checkRel(relPath: string): void {
+/** Throws UsageError unless `relPath` is a plain relative path: no absolute, `..`, backslash or NUL. */
+export function checkRel(relPath: string): void {
   if (
     relPath === '' ||
     relPath.includes('\0') ||

@@ -1,0 +1,7 @@
+{
+  "name": "@kitty-fixture/b",
+  "version": "1.0.0",
+  "dependencies": {
+    "@kitty-fixture/multi": "2.0.0"
+  }
+}

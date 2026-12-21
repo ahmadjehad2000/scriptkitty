@@ -1,0 +1,9 @@
+{
+  "name": "@kitty-fixture/root",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "packages/app",
+    "packages/lib"
+  ]
+}

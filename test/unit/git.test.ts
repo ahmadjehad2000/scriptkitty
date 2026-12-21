@@ -1,0 +1,135 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { UsageError } from '../../src/core/model.js';
+import { gitReader } from '../../src/util/git.js';
+
+const tmp = mkdtempSync(join(tmpdir(), 'scriptkitty-git-'));
+const repo = join(tmp, 'repo');
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main', ...args], {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+}
+
+function write(rel: string, text: string): void {
+  mkdirSync(dirname(join(repo, rel)), { recursive: true });
+  writeFileSync(join(repo, rel), text);
+}
+
+let first = '';
+let second = '';
+
+beforeAll(() => {
+  mkdirSync(repo);
+  git(repo, 'init', '-q');
+  git(repo, 'config', 'user.name', 'kitty-fixture');
+  git(repo, 'config', 'user.email', 'kitty-fixture@example.invalid');
+  write('package.json', '{"name":"@kitty-fixture/root","v":1}\n');
+  write('sub/dir/inner.txt', 'inner v1\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-q', '-m', 'first');
+  first = git(repo, 'rev-parse', 'HEAD');
+  write('package.json', '{"name":"@kitty-fixture/root","v":2}\n');
+  write('later.txt', 'later\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-q', '-m', 'second');
+  second = git(repo, 'rev-parse', 'HEAD');
+  // An uncommitted file exists on disk only.
+  write('untracked.txt', 'disk only\n');
+});
+
+afterAll(() => rmSync(tmp, { recursive: true, force: true }));
+
+async function usageError(p: Promise<unknown>): Promise<UsageError> {
+  const e: unknown = await p.then(
+    () => undefined,
+    (err: unknown) => err,
+  );
+  expect(e).toBeInstanceOf(UsageError);
+  return e as UsageError;
+}
+
+describe('gitReader', () => {
+  it('reads a file as of the ref, not the working tree', async () => {
+    const g = gitReader(repo, first);
+    expect(await g.read('package.json')).toBe('{"name":"@kitty-fixture/root","v":1}\n');
+    expect(await gitReader(repo, 'HEAD').read('package.json')).toBe('{"name":"@kitty-fixture/root","v":2}\n');
+    expect(await gitReader(repo, 'HEAD~1').read('package.json')).toBe('{"name":"@kitty-fixture/root","v":1}\n');
+    expect(await gitReader(repo, 'main').read('later.txt')).toBe('later\n');
+  });
+
+  it('missing file → undefined / false (absent at ref, on disk only, or a directory)', async () => {
+    const g = gitReader(repo, first);
+    expect(await g.read('later.txt')).toBeUndefined();
+    expect(await g.exists('later.txt')).toBe(false);
+    expect(await g.read('untracked.txt')).toBeUndefined();
+    expect(await g.read('nope/deeper.json')).toBeUndefined();
+    expect(await g.read('sub')).toBeUndefined();
+    expect(await g.exists('sub')).toBe(false);
+    expect(await g.exists('package.json')).toBe(true);
+    expect(await g.exists('sub/dir/inner.txt')).toBe(true);
+  });
+
+  it('paths are relative to cwd inside the repository', async () => {
+    const g = gitReader(join(repo, 'sub'), second);
+    expect(await g.read('dir/inner.txt')).toBe('inner v1\n');
+    expect(await g.read('package.json')).toBeUndefined();
+  });
+
+  it('rejects unsafe paths like fsReader', async () => {
+    const g = gitReader(repo, 'HEAD');
+    for (const p of ['/etc/passwd', '../x', 'a/../package.json', 'a\\b', 'a\0b', '']) {
+      await usageError(g.read(p));
+    }
+  });
+
+  it('unknown ref → UsageError naming the ref and fetch-depth: 0 (Review Focus 5)', async () => {
+    const e = await usageError(gitReader(repo, 'deadbeef'.repeat(5)).read('package.json'));
+    expect(e.message).toBe(
+      `base ref "${'deadbeef'.repeat(5)}" not found; in CI use actions/checkout with fetch-depth: 0`,
+    );
+    await usageError(gitReader(repo, 'no-such-branch').exists('package.json'));
+  });
+
+  it('option-injection and malformed refs are rejected before git runs', () => {
+    for (const ref of ['--output=x', '-p', '', 'a b', 'HEAD:package.json', 'a;rm', '$(x)']) {
+      expect(() => gitReader(repo, ref), ref).toThrow(UsageError);
+    }
+    expect(() => gitReader(repo, 'HEAD@{1}')).not.toThrow();
+  });
+
+  it('shallow clone asked for the parent commit → the fetch-depth UsageError', async () => {
+    const clone = join(tmp, 'shallow');
+    git(tmp, 'clone', '-q', '--depth', '1', pathToFileURL(repo).href, clone);
+    expect(await gitReader(clone, second).read('package.json')).toBe('{"name":"@kitty-fixture/root","v":2}\n');
+    const e = await usageError(gitReader(clone, first).read('package.json'));
+    expect(e.message).toContain('fetch-depth: 0');
+    expect(e.message).toContain(first);
+    await usageError(gitReader(clone, 'HEAD~1').read('package.json'));
+  });
+
+  it('outside a git repository → UsageError', async () => {
+    const plain = mkdtempSync(join(tmp, 'plain-'));
+    await usageError(gitReader(plain, 'HEAD').read('package.json'));
+  });
+
+  it('enforces the 50 MiB file limit', async () => {
+    const big = join(tmp, 'big');
+    mkdirSync(big);
+    git(big, 'init', '-q');
+    git(big, 'config', 'user.name', 'kitty-fixture');
+    git(big, 'config', 'user.email', 'kitty-fixture@example.invalid');
+    writeFileSync(join(big, 'huge.json'), Buffer.alloc(50 * 1024 * 1024 + 1, 0x20));
+    git(big, 'add', '.');
+    git(big, 'commit', '-q', '-m', 'big');
+    const e = await usageError(gitReader(big, 'HEAD').read('huge.json'));
+    expect(e.message).toContain('too large');
+  }, 30_000);
+});

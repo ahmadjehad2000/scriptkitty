@@ -1,0 +1,13 @@
+{
+  "registry": {
+    "@kitty-fixture/shai-hulud": [
+      {
+        "approvedAt": "2026-12-21T00:00:00.000Z",
+        "digest": "1412560d4a64d760a6f671fc1f84703802ce0e8d8210c21b6ff7d3b259b43e93",
+        "firstVersion": "1.0.0"
+      }
+    ]
+  },
+  "sources": {},
+  "version": 1
+}

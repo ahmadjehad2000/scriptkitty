@@ -1,0 +1,7 @@
+{
+  "name": "@kitty-fixture/app",
+  "version": "1.0.0",
+  "dependencies": {
+    "@kitty-fixture/ws-dep": "1.0.0"
+  }
+}

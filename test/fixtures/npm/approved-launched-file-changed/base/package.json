@@ -1,0 +1,8 @@
+{
+  "name": "@kitty-fixture/root",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@kitty-fixture/shai-hulud": "1.0.0"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "registry": {},
+  "sources": {
+    "@kitty-fixture/git-pinned": {
+      "ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "source": "git"
+    }
+  },
+  "version": 1
+}

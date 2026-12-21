@@ -1,0 +1,318 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { runCheck, runInit, type CheckOptions } from '../../src/core/engine.js';
+import { UsageError, type ResolvedPackage } from '../../src/core/model.js';
+import { addPin, emptyPins, parsePins, serializePins } from '../../src/core/pins.js';
+import { registerAdapter } from '../../src/lockfiles/detect.js';
+import { createRegistryClient, type RegistryClient } from '../../src/registry/client.js';
+import { loadRegistryConfig } from '../../src/registry/config.js';
+import { gitReader } from '../../src/util/git.js';
+import { fsExists, fsReader } from '../../src/util/fsread.js';
+import { VERSION } from '../../src/version.js';
+import { startFakeRegistry, type FakePkg, type FakeRegistry } from '../fake-registry/server.js';
+import { readScenarioFixtures } from '../fixtures/regen.js';
+import { memReader, npmProject, pointAtRegistry, type Files } from '../helpers/npm-project.js';
+import { SCENARIOS, type Dep, type ScenarioName } from '../scenarios.js';
+
+const open: FakeRegistry[] = [];
+afterEach(async () => {
+  await Promise.all(open.splice(0).map((r) => r.close()));
+});
+
+async function start(pkgs: FakePkg[]): Promise<FakeRegistry> {
+  const r = await startFakeRegistry(pkgs);
+  open.push(r);
+  return r;
+}
+
+function client(r: FakeRegistry): RegistryClient {
+  return createRegistryClient(loadRegistryConfig({ files: { npmrc: [`registry=${r.url}`] }, env: {} }), {
+    retries: 0,
+    sleep: async () => {},
+  });
+}
+
+const NAMES = Object.keys(SCENARIOS) as ScenarioName[];
+const S = '@kitty-fixture/';
+const project = (f: Files): { read: CheckOptions['head']; exists: CheckOptions['headExists'] } => memReader(f);
+const tarballs = (r: FakeRegistry): string[] => r.requests.map((q) => q.path).filter((p) => p.startsWith('/-/'));
+const brief = (fs: { kind: string; name: string; version?: string }[]): unknown[] =>
+  fs.map(({ kind, name, version }) => ({ kind, name, version }));
+
+/** Committed scenario fixtures, pointed at a live fake registry. */
+async function scenario(name: ScenarioName) {
+  const r = await start(SCENARIOS[name].registry);
+  const side = async (s: 'base' | 'head'): Promise<Files> => {
+    const f = await readScenarioFixtures(name, s);
+    f['package-lock.json'] = pointAtRegistry(f['package-lock.json']!, r);
+    return f;
+  };
+  const base = project(await side('base'));
+  const head = project(await side('head'));
+  const opts: CheckOptions = { head: head.read, headExists: head.exists, base: base.read, baseExists: base.exists, client: client(r) };
+  return { r, opts, base, head };
+}
+
+describe('runCheck: scenarios', () => {
+  it.each(NAMES)('%s → expected findings exactly', async (name) => {
+    const { opts } = await scenario(name);
+    const report = await runCheck(opts);
+    expect(brief(report.findings)).toEqual(SCENARIOS[name].expected);
+  });
+
+  it('Review Focus 1: only the version that changed is flagged, with its lockfile path and line', async () => {
+    const { opts, head } = await scenario('multiple-versions');
+    const lock = (await head.read('package-lock.json'))!;
+    const line = lock.split('\n').findIndex((l) => l.includes('"packages/b/node_modules/@kitty-fixture/multi"')) + 1;
+    const [f, ...rest] = (await runCheck(opts)).findings;
+    expect(rest).toEqual([]);
+    expect(f).toMatchObject({
+      kind: 'CHANGED_APPROVED',
+      name: `${S}multi`,
+      version: '2.0.1',
+      fromVersion: '1.0.0',
+      lockfile: 'package-lock.json',
+      line,
+    });
+  });
+
+  it('builds the report envelope and summary', async () => {
+    const { opts } = await scenario('workspaces');
+    const report = await runCheck(opts);
+    expect(report.schemaVersion).toBe(1);
+    expect(report.tool).toEqual({ name: 'scriptkitty', version: VERSION });
+    expect(report.lockfiles).toEqual([{ path: 'package-lock.json', pm: 'npm' }]);
+    // ws-dep, ws-native and the two workspace members; link entries are not dependencies.
+    expect(report.summary).toEqual({ deps: 4, scripted: 1, changed: 0, new: 1, unverifiable: 0, pending: 0, incomplete: 0 });
+  });
+
+  it('Shai-Hulud detail names the changed digest against the pin', async () => {
+    const { opts } = await scenario('approved-launched-file-changed');
+    const [f] = (await runCheck(opts)).findings;
+    expect(f!.detail).toMatch(/^digest [0-9a-f]{12} not in approved set \(1 approved\)$/);
+    expect(f!.fromVersion).toBe('1.0.0');
+  });
+
+  it('R31 detail: unapproved install code changed since base', async () => {
+    const { opts } = await scenario('unapproved-script-changed');
+    const [f] = (await runCheck(opts)).findings;
+    expect(f!.detail).toBe('install code changed since base (not approved)');
+  });
+
+  it('without a base, unapproved scripted packages are PENDING', async () => {
+    const { opts } = await scenario('unapproved-script-changed');
+    const { base: _b, baseExists: _e, ...headOnly } = opts;
+    const report = await runCheck(headOnly);
+    expect(brief(report.findings)).toEqual([{ kind: 'PENDING', name: `${S}drifted`, version: '1.0.1' }]);
+    expect(report.summary.pending).toBe(1);
+  });
+
+  it('a base without the lockfile → everything scripted is new', async () => {
+    const { opts } = await scenario('unapproved-script-changed');
+    const empty = project({});
+    const report = await runCheck({ ...opts, base: empty.read, baseExists: empty.exists });
+    expect(report.findings).toMatchObject([{ kind: 'NEW_SCRIPTED', name: `${S}drifted`, detail: 'new install scripts, not approved' }]);
+  });
+
+  it('fetches base tarballs only for unpinned scripted names', async () => {
+    const pinned = await scenario('bump-no-change');
+    await runCheck(pinned.opts);
+    // head no-change@1.0.1 is fingerprinted; base no-change is pinned → not needed; plain has no scripts
+    expect(tarballs(pinned.r)).toEqual(['/-/no-change-1.0.1.tgz']);
+
+    const drift = await scenario('unapproved-script-changed');
+    await runCheck(drift.opts);
+    expect(tarballs(drift.r).sort()).toEqual(['/-/drifted-1.0.0.tgz', '/-/drifted-1.0.1.tgz']);
+  });
+
+  it('deep downloads registry tarballs the lockfile says are script-free', async () => {
+    const { opts, r } = await scenario('bump-no-change');
+    const report = await runCheck({ ...opts, deep: true });
+    expect(report.findings).toEqual([]);
+    expect(tarballs(r).sort()).toEqual(['/-/no-change-1.0.1.tgz', '/-/plain-1.0.1.tgz']);
+  });
+
+  it('lockfile option selects a detected lockfile; an undetected one is a usage error', async () => {
+    const { opts } = await scenario('bump-adds-postinstall');
+    expect((await runCheck({ ...opts, lockfile: 'package-lock.json' })).findings).toHaveLength(1);
+    await expect(runCheck({ ...opts, lockfile: 'pnpm-lock.yaml' })).rejects.toThrow(UsageError);
+    await expect(runCheck({ ...opts, lockfile: 'pnpm-lock.yaml' })).rejects.toThrow('"pnpm-lock.yaml"');
+  });
+
+  it('INCOMPLETE analysis is counted', async () => {
+    const pkgs: FakePkg[] = [{ name: `${S}broken`, version: '1.0.0', scripts: { postinstall: 'node x.js' }, files: { 'x.js': '' }, corruptTarball: true }];
+    const r = await start(pkgs);
+    const head = project(npmProject({ registry: pkgs, deps: [{ name: `${S}broken`, version: '1.0.0' }], dist: (n, v) => r.dist(n, v) }));
+    const report = await runCheck({ head: head.read, headExists: head.exists, client: client(r) });
+    expect(brief(report.findings)).toEqual([{ kind: 'INCOMPLETE', name: `${S}broken`, version: '1.0.0' }]);
+    expect(report.summary).toMatchObject({ deps: 1, scripted: 1, incomplete: 1 });
+  });
+});
+
+describe('runCheck: approved only by the package manager', () => {
+  async function pmApproved(name: ScenarioName, pkg: string) {
+    const s = SCENARIOS[name];
+    const r = await start(s.registry);
+    const mk = (deps: Dep[]) => project(npmProject({ registry: s.registry, deps, allowScripts: [pkg], dist: (n, v) => r.dist(n, v) }));
+    const base = mk(s.base);
+    const head = mk(s.head);
+    return { r, report: await runCheck({ head: head.read, headExists: head.exists, base: base.read, baseExists: base.exists, client: client(r) }) };
+  }
+
+  it('same digest as base → PM_APPROVED_UNPINNED', async () => {
+    const { report } = await pmApproved('bump-no-change', `${S}no-change`);
+    expect(report.findings).toMatchObject([{ kind: 'PM_APPROVED_UNPINNED', name: `${S}no-change`, version: '1.0.1' }]);
+  });
+
+  it('digest differs from base → CHANGED_APPROVED', async () => {
+    const { report } = await pmApproved('approved-launched-file-changed', `${S}shai-hulud`);
+    expect(report.findings).toMatchObject([
+      { kind: 'CHANGED_APPROVED', name: `${S}shai-hulud`, version: '1.0.1', fromVersion: '1.0.0' },
+    ]);
+    expect(report.findings[0]!.detail).toMatch(/differs from base/);
+    expect(report.summary.changed).toBe(1);
+  });
+
+  it('base had no install scripts → CHANGED_APPROVED without downloading the base tarball', async () => {
+    const { report, r } = await pmApproved('bump-adds-postinstall', `${S}adds-script`);
+    expect(report.findings).toMatchObject([{ kind: 'CHANGED_APPROVED', name: `${S}adds-script`, version: '1.1.0' }]);
+    expect(report.findings[0]!.detail).toMatch(/base had no install scripts/);
+    expect(tarballs(r)).toEqual(['/-/adds-script-1.1.0.tgz']);
+  });
+});
+
+describe('runCheck: several lockfiles', () => {
+  it('analyses every detected lockfile and keeps each package attributed to its own', async () => {
+    const extra: ResolvedPackage = { name: `${S}from-pnpm`, version: '1.0.0', source: 'tarball', resolved: 'https://example.invalid/x.tgz', hasInstallScript: 'unknown', lockfile: 'pnpm-lock.yaml' };
+    registerAdapter({
+      pm: 'pnpm',
+      filenames: ['pnpm-lock.yaml'],
+      parse: (content, path) => (JSON.parse(content) as ResolvedPackage[]).map((p) => ({ ...p, lockfile: path })),
+    });
+    const { opts } = await scenario('bump-adds-postinstall');
+    const files: Files = { 'package.json': (await opts.head('package.json'))!, 'package-lock.json': (await opts.head('package-lock.json'))!, 'pnpm-lock.yaml': JSON.stringify([extra]) };
+    const head = project(files);
+    const report = await runCheck({ ...opts, head: head.read, headExists: head.exists });
+    expect(report.lockfiles).toEqual([
+      { path: 'package-lock.json', pm: 'npm' },
+      { path: 'pnpm-lock.yaml', pm: 'pnpm' },
+    ]);
+    expect(report.findings.map((f) => [f.kind, f.name, f.lockfile])).toEqual([
+      ['NEW_SCRIPTED', `${S}adds-script`, 'package-lock.json'],
+      ['UNVERIFIABLE', `${S}from-pnpm`, 'pnpm-lock.yaml'],
+    ]);
+    const only = await runCheck({ ...opts, head: head.read, headExists: head.exists, lockfile: 'pnpm-lock.yaml' });
+    expect(only.lockfiles).toEqual([{ path: 'pnpm-lock.yaml', pm: 'pnpm' }]);
+    expect(only.findings.map((f) => f.name)).toEqual([`${S}from-pnpm`]);
+  });
+});
+
+describe('runCheck with a git base ref', () => {
+  it('reads the base from git and the head from disk', async () => {
+    const name = 'approved-launched-file-changed';
+    const { r } = await scenario(name);
+    const dir = mkdtempSync(join(tmpdir(), 'scriptkitty-engine-'));
+    try {
+      const put = async (side: 'base' | 'head'): Promise<void> => {
+        const f = await readScenarioFixtures(name, side);
+        f['package-lock.json'] = pointAtRegistry(f['package-lock.json']!, r);
+        for (const [rel, text] of Object.entries(f)) {
+          mkdirSync(dirname(join(dir, rel)), { recursive: true });
+          writeFileSync(join(dir, rel), text);
+        }
+      };
+      const git = (...a: string[]): string => execFileSync('git', ['-c', 'commit.gpgsign=false', ...a], { cwd: dir, encoding: 'utf8' });
+      git('init', '-q');
+      git('config', 'user.name', 'kitty-fixture');
+      git('config', 'user.email', 'kitty-fixture@example.invalid');
+      await put('base');
+      git('add', '.');
+      git('commit', '-q', '-m', 'base');
+      await put('head');
+      const base = gitReader(dir, 'HEAD');
+      const report = await runCheck({ head: fsReader(dir), headExists: fsExists(dir), base: base.read, baseExists: base.exists, client: client(r) });
+      expect(brief(report.findings)).toEqual(SCENARIOS[name].expected);
+
+      const missing = gitReader(dir, 'f'.repeat(40));
+      await expect(
+        runCheck({ head: fsReader(dir), headExists: fsExists(dir), base: missing.read, baseExists: missing.exists, client: client(r) }),
+      ).rejects.toThrow('fetch-depth: 0');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('runInit', () => {
+  const NOW = new Date('2026-12-21T12:00:00.000Z');
+  const reg: FakePkg[] = [
+    { name: `${S}approved`, version: '1.0.0', scripts: { postinstall: 'node a.js' }, files: { 'a.js': 'a' } },
+    { name: `${S}approved`, version: '2.0.0', scripts: { postinstall: 'node a.js' }, files: { 'a.js': 'a2' } },
+    { name: `${S}unapproved`, version: '1.0.0', scripts: { install: 'node b.js' }, files: { 'b.js': 'b' } },
+    { name: `${S}plain`, version: '1.0.0', files: { 'index.js': '' } },
+    { name: `${S}broken`, version: '1.0.0', scripts: { postinstall: 'node c.js' }, files: { 'c.js': 'c' }, corruptTarball: true },
+  ];
+  const deps: Dep[] = [
+    { name: `${S}approved`, version: '1.0.0' },
+    { name: `${S}approved`, version: '2.0.0', workspace: 'w' },
+    { name: `${S}unapproved`, version: '1.0.0' },
+    { name: `${S}plain`, version: '1.0.0' },
+    { name: `${S}broken`, version: '1.0.0' },
+    { name: `${S}git-ok`, version: '1.0.0', gitCommit: 'c'.repeat(40) },
+    { name: `${S}git-branch`, version: '1.0.0', gitCommit: 'd'.repeat(40) },
+    { name: `${S}git-unapproved`, version: '1.0.0', gitCommit: 'e'.repeat(40) },
+  ];
+  const approved = [`${S}approved`, `${S}broken`, `${S}plain`, `${S}git-ok`, `${S}git-branch`];
+  const existing = addPin(emptyPins(), { pkg: { name: `${S}kept`, version: '0.1.0', source: 'git', commit: 'f'.repeat(40), hasInstallScript: false, lockfile: 'package-lock.json' }, scripted: 'unknown' }, NOW);
+
+  async function setup(pinFile?: string) {
+    const r = await start(reg);
+    const f = npmProject({ registry: reg, workspaces: { w: {} }, deps, allowScripts: approved, dist: (n, v) => r.dist(n, v), ...(pinFile !== undefined ? { pinFile } : {}) });
+    // git-branch resolves to a mutable branch, which can never be pinned
+    f['package-lock.json'] = f['package-lock.json']!.replaceAll(`#${'d'.repeat(40)}`, '#main');
+    return { r, head: project(f) };
+  }
+
+  it('pins PM-approved scripted packages; lists the rest as pending without aborting', async () => {
+    const { r, head } = await setup(serializePins(existing));
+    const { pins, pending } = await runInit({ head: head.read, headExists: head.exists, client: client(r), now: NOW });
+    expect(Object.keys(pins.registry)).toEqual([`${S}approved`]);
+    expect(pins.registry[`${S}approved`]!.map((e) => [e.firstVersion, e.approvedAt])).toEqual([
+      ['1.0.0', NOW.toISOString()],
+      ['2.0.0', NOW.toISOString()],
+    ]);
+    expect(pins.sources).toEqual({
+      [`${S}git-ok`]: { source: 'git', ref: 'c'.repeat(40) },
+      [`${S}kept`]: { source: 'git', ref: 'f'.repeat(40) },
+    });
+    expect(pending.map((a) => `${a.pkg.name}@${a.pkg.version}`).sort()).toEqual([
+      `${S}broken@1.0.0`,
+      `${S}git-branch@1.0.0`,
+      `${S}git-unapproved@1.0.0`,
+      `${S}unapproved@1.0.0`,
+    ]);
+    expect(pending.find((a) => a.pkg.name === `${S}broken`)!.incomplete).toMatch(/^integrity: /);
+  });
+
+  it('is idempotent: a second run over its own pins adds nothing', async () => {
+    const first = await setup();
+    const once = await runInit({ head: first.head.read, headExists: first.head.exists, client: client(first.r), now: NOW });
+    const again = await setup(serializePins(once.pins));
+    const twice = await runInit({ head: again.head.read, headExists: again.head.exists, client: client(again.r), now: new Date('2027-01-01T00:00:00.000Z') });
+    expect(serializePins(twice.pins)).toBe(serializePins(once.pins));
+    expect(twice.pending.length).toBe(once.pending.length);
+    // the pins round-trip through the strict parser
+    expect(parsePins(serializePins(twice.pins))).toEqual(twice.pins);
+  });
+
+  it('never replaces an existing source pin for another ref', async () => {
+    const old = { name: `${S}git-ok`, version: '0.9.0', source: 'git' as const, commit: '9'.repeat(40), hasInstallScript: false, lockfile: 'package-lock.json' };
+    const { r, head } = await setup(serializePins(addPin(emptyPins(), { pkg: old, scripted: 'unknown' }, NOW)));
+    const { pins, pending } = await runInit({ head: head.read, headExists: head.exists, client: client(r), now: NOW });
+    expect(pins.sources[`${S}git-ok`]).toEqual({ source: 'git', ref: '9'.repeat(40) });
+    expect(pending.map((a) => a.pkg.name)).toContain(`${S}git-ok`);
+  });
+});

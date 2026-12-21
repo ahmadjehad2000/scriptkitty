@@ -1,0 +1,9 @@
+{
+  "name": "@kitty-fixture/root",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@kitty-fixture/no-change": "1.0.0",
+    "@kitty-fixture/plain": "1.0.0"
+  }
+}

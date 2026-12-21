@@ -1,0 +1,13 @@
+{
+  "registry": {
+    "@kitty-fixture/no-change": [
+      {
+        "approvedAt": "2026-12-21T00:00:00.000Z",
+        "digest": "71f7ff703c60e075ffe81039f08d528ee4dd3b997d6fa69ca0aa841ac08d7c79",
+        "firstVersion": "1.0.0"
+      }
+    ]
+  },
+  "sources": {},
+  "version": 1
+}

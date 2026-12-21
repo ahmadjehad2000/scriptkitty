@@ -1,0 +1,9 @@
+{
+  "name": "@kitty-fixture/root",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@kitty-fixture/git-pinned": "git+ssh://git@git.kitty-fixture.invalid/kitty-fixture/git-pinned.git#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "@kitty-fixture/git-new": "git+ssh://git@git.kitty-fixture.invalid/kitty-fixture/git-new.git#bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  }
+}

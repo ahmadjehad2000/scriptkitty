@@ -90,11 +90,26 @@ async function loadHead(o: { head: ReadFile; headExists: Exists; lockfile?: stri
 }
 
 /**
- * R52 fold: how macOS (case-insensitive, normalization-insensitive) and Windows (case-insensitive, trailing
- * dots and spaces dropped) compare one path segment.
+ * R52 fold: how macOS (case-insensitive, normalization-insensitive, default-ignorable code points ignored) and
+ * Windows (case-insensitive by upper-casing, trailing dots and spaces dropped) compare one path segment.
+ * Upper-casing first folds ı (U+0131) and ſ (U+017F) onto i and s as NTFS's upcase table and APFS do; folding
+ * more names together than a file system does only adds lookups that hit. Linear in the input (B1): the trailing
+ * strip is an index loop, never a backtracking regex.
  */
-const fold = (s: string): string => s.normalize('NFC').toLowerCase().replace(/[. ]+$/, '');
+function fold(s: string): string {
+  const t = s.normalize('NFC').toUpperCase().toLowerCase().replace(/\p{Default_Ignorable_Code_Point}/gu, '');
+  let e = t.length;
+  while (e > 0 && (t[e - 1] === '.' || t[e - 1] === ' ')) e--;
+  return t.slice(0, e);
+}
 const PACKAGE_JSON = 'package.json';
+/** B3: a Windows 8.3 short name (`KITTY-~1`) can name any long directory, so it is never looked up. */
+const SHORT_NAME = /~[0-9]/;
+/** B3: longer than any path a file system resolves; counted as shadowed without a lookup. */
+const MAX_SHADOW_DIR = 4096;
+
+/** A directory listing grouped by folded name (m1: each entry is folded once per listing). */
+type FoldedListing = Map<string, DirEntry[]>;
 
 /**
  * R51/R52: the package manager installs `<dir>` instead of an entry when `<dir>/package.json` exists (Yarn 1's
@@ -106,44 +121,57 @@ const PACKAGE_JSON = 'package.json';
  * `resolved: file:<dir>` (no integrity or commit: nothing in the lockfile pins it), keeping only the
  * shadowing dirs in `localShadow`; a miss drops the field. Counted as a hit without further checks (yarn
  * would still read it from disk, and a false hit only adds a finding): a dir the reader cannot look up
- * safely (outside the root, absolute, backslash, NUL, a segment that folds to nothing), a fold-equal entry
- * that is neither a directory nor a file (a symlink), a listing the reader refuses (UsageError), and a
- * reader without `list`.
+ * safely (outside the root, absolute, backslash, NUL, a segment that folds to nothing), a dir with a Windows
+ * 8.3 short-name segment or longer than 4096 chars (B3), a fold-equal entry that is neither a directory nor
+ * a file (a symlink), a listing the reader refuses (UsageError), and a reader without `list`.
  */
 async function resolveLocalShadows(pkgs: ResolvedPackage[], read: ReadFile): Promise<ResolvedPackage[]> {
   const list = read.list;
-  const listings = new Map<string, Promise<DirEntry[] | undefined | 'refused'>>();
-  const listing = (rel: string): Promise<DirEntry[] | undefined | 'refused'> => {
+  const listings = new Map<string, Promise<FoldedListing | undefined | 'refused'>>();
+  const listing = (rel: string): Promise<FoldedListing | undefined | 'refused'> => {
     let l = listings.get(rel);
     if (l === undefined) {
-      l = list!(rel).catch((e: unknown) => {
-        if (e instanceof UsageError) return 'refused' as const;
-        throw e;
-      });
+      l = list!(rel).then(
+        (entries) => {
+          if (entries === undefined) return undefined;
+          const byFold: FoldedListing = new Map();
+          for (const e of entries) {
+            const k = fold(e.name);
+            const same = byFold.get(k);
+            if (same === undefined) byFold.set(k, [e]);
+            else same.push(e);
+          }
+          return byFold;
+        },
+        (e: unknown) => {
+          if (e instanceof UsageError) return 'refused' as const;
+          throw e;
+        },
+      );
       listings.set(rel, l);
     }
     return l;
   };
-  const walk = async (rel: string, segs: string[]): Promise<boolean> => {
+  const walk = async (rel: string, segs: string[], i: number): Promise<boolean> => {
     const entries = await listing(rel);
     if (entries === 'refused') return true;
     if (entries === undefined) return false;
-    if (segs.length === 0) return entries.some((e) => fold(e.name) === PACKAGE_JSON);
-    const want = fold(segs[0]!);
-    for (const e of entries) {
-      if (fold(e.name) !== want || e.kind === 'file') continue;
+    if (i === segs.length) return entries.has(PACKAGE_JSON);
+    for (const e of entries.get(fold(segs[i]!)) ?? []) {
+      if (e.kind === 'file') continue;
       if (e.kind === 'other') return true;
-      if (await walk(rel === '' ? e.name : `${rel}/${e.name}`, segs.slice(1))) return true;
+      if (await walk(rel === '' ? e.name : `${rel}/${e.name}`, segs, i + 1)) return true;
     }
     return false;
   };
   const shadowed = async (lockfile: string, dir: string): Promise<boolean> => {
+    if (dir.length > MAX_SHADOW_DIR || SHORT_NAME.test(dir)) return true;
     const rel = path.posix.join(path.posix.dirname(lockfile), dir);
     if (dir.includes('\\') || dir.includes('\0') || path.posix.isAbsolute(dir) || rel === '..' || rel.startsWith('../')) return true;
     if (list === undefined) return true;
     const segs = rel === '.' ? [] : rel.split('/');
     if (segs.some((g) => fold(g) === '')) return true;
-    return walk('', segs);
+    return walk('', segs, 0);
   };
   return Promise.all(
     pkgs.map(async (pkg) => {

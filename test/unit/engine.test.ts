@@ -475,6 +475,74 @@ describe('runCheck: yarn classic local shadows are found as macOS and Windows fi
     }
   });
 
+  // B2: NTFS and APFS compare by upper-casing (ı and ſ upper-case to I and S), and ignore default-ignorable code points
+  const FOLDED: [string, string][] = [
+    ['kitty', 'k\u0131tty/package.json'],
+    ['k\u0131tty', 'KITTY/package.json'],
+    ['latest', 'late\u017ft/package.json'],
+    ['late\u017ft', 'LATEST/package.json'],
+    ['latest', 'lat\u200best/package.json'],
+    ['la\u00adtest', 'latest/package.json'],
+  ];
+  for (const [range, file] of FOLDED) {
+    it(`B2: head: ${JSON.stringify(range)} is shadowed by ${JSON.stringify(file)}`, async () => {
+      const r = await start(reg);
+      const head = project({ 'package.json': ROOT_PKG, 'yarn.lock': yarnLock(r, range), [file]: EVIL });
+      const report = await runCheck({ head: head.read, headExists: head.exists, client: client(r) });
+      expect(brief(report.findings)).toEqual([{ kind: 'UNVERIFIABLE', name: `${S}sh`, version: '1.0.0' }]);
+    });
+  }
+
+  it('B3: a Windows 8.3 short name (`~<digit>`) in a shadow dir counts as shadowed without a lookup, whatever the tree holds', async () => {
+    for (const range of ['KITTY-~1', 'kitty~2', 'a/LONGNA~1/b']) {
+      const r = await start(reg);
+      const head = project({ 'package.json': ROOT_PKG, 'yarn.lock': yarnLock(r, range), 'kitty-fixture-long-name/package.json': EVIL });
+      const report = await runCheck({ head: head.read, headExists: head.exists, client: client(r) });
+      expect(report.findings.map((f) => [f.kind, f.detail]), range).toEqual([
+        ['UNVERIFIABLE', `file dependency: not pinned; local directory ${JSON.stringify(range)} shadows the lockfile entry`],
+      ]);
+    }
+  });
+
+  it('B1/B3: a huge ". . . x" range is shadowed (over 4096 chars) and checked in linear time', async () => {
+    const r = await start(reg);
+    const range = '. '.repeat(60_000) + 'x';
+    const head = project({ 'package.json': ROOT_PKG, 'yarn.lock': yarnLock(r, range) });
+    const t = performance.now();
+    const report = await runCheck({ head: head.read, headExists: head.exists, client: client(r) });
+    expect(performance.now() - t).toBeLessThan(1500);
+    expect(brief(report.findings)).toEqual([{ kind: 'UNVERIFIABLE', name: `${S}sh`, version: '1.0.0' }]);
+  });
+
+  it('B1: a huge ". . . x" entry name in a listing is folded in linear time', async () => {
+    const r = await start(reg);
+    const huge = '. '.repeat(60_000) + 'x';
+    const head = project({ 'package.json': ROOT_PKG, 'yarn.lock': yarnLock(r, 'latest'), [`${huge}/f`]: 'x' });
+    const t = performance.now();
+    const report = await runCheck({ head: head.read, headExists: head.exists, client: client(r) });
+    expect(performance.now() - t).toBeLessThan(1500);
+    expect(brief(report.findings)).toEqual([{ kind: 'PENDING', name: `${S}sh`, version: '1.0.0' }]);
+  });
+
+  it('m1: k shadow candidates against an n-entry listing fold each entry once, not k·n times', async () => {
+    const r = await start(reg);
+    const n = 4000;
+    const one = yarnLock(r, 'tag0');
+    const block = one.slice(one.indexOf('"'));
+    let lock = one.slice(0, one.indexOf('"'));
+    const files: Files = { 'package.json': ROOT_PKG };
+    for (let i = 0; i < n; i++) {
+      lock += (i === 0 ? '' : '\n') + block.replace('@tag0', `@tag${i}`);
+      files[`D${'x'.repeat(40)}${i}/f`] = 'x';
+    }
+    files['yarn.lock'] = lock;
+    const head = project(files);
+    const t = performance.now();
+    const report = await runCheck({ head: head.read, headExists: head.exists, client: client(r) });
+    expect(performance.now() - t).toBeLessThan(1500);
+    expect(new Set(report.findings.map((f) => f.kind))).toEqual(new Set(['PENDING']));
+  }, 30_000);
+
   it('real readers: head on disk (fsReader) and base at a git ref (gitReader) find `Latest/` for range "latest"', async () => {
     const r = await start(reg);
     const dir = mkdtempSync(join(tmpdir(), 'kitty-r52-'));

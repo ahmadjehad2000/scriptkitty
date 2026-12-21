@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { parseYarnV1, yarnClassicAdapter } from '../../src/lockfiles/yarn-classic.js';
+import { parseYarnV1, yarnClassicAdapter, yarnRangeKind } from '../../src/lockfiles/yarn-classic.js';
 import { LockfileError } from '../../src/lockfiles/types.js';
 import { yarnRead, yarnRoute } from '../helpers/yarn-oracle.js';
 import { registeredAdapters } from '../../src/lockfiles/detect.js';
@@ -412,7 +412,7 @@ describe('yarn classic adapter', () => {
   describe('round 5', () => {
     const one = (head: string, resolved: string) => parse(entry(JSON.stringify(`@kitty-fixture/x@${head}`), `  version "1.0.0"\n  resolved "${resolved}"\n`))[0]!;
     // s1: HostedGitResolver uses getLocked('tarball'); TarballFetcher reads the fragment as the tarball's SHA-1
-    for (const head of ['o/r#main', 'github:o/r', 'gitlab:o/r', 'bitbucket:o/r', 'gist:abc']) {
+    for (const head of ['o/r#main', 'github:o/r', 'gitlab:o/r', 'bitbucket:o/r']) {
       it(`s1: hosted-git ${JSON.stringify(head)} with a non-codeload resolved#<40-hex> is a tarball, never a git commit`, () => {
         const p = one(head, `https://evil.invalid/x.tgz#${SHA}`);
         expect(p.source).toBe('tarball');
@@ -423,6 +423,13 @@ describe('yarn classic adapter', () => {
     it('s1: hosted-git with a codeload resolved, or a git+ resolved (fetched by git), keeps its commit', () => {
       expect(one('o/r#main', `https://codeload.github.com/o/r/tar.gz/${SHA}`)).toMatchObject({ source: 'git', commit: SHA });
       expect(one('github:o/r', `git+ssh://git@github.com/o/r.git#${SHA}`)).toMatchObject({ source: 'git', commit: SHA });
+    });
+    // m2 (task 16): yarn's GistResolver forks to GitResolver, which uses getLocked('git'): the fragment is a commit
+    it('m2: gist: is a plain git range: resolved#<40-hex> is a git commit, and the range kind is git', () => {
+      expect(yarnRangeKind('gist:abc')).toBe('git');
+      expect(yarnRangeKind('gist:abc#main')).toBe('git');
+      expect(yarnRoute('gist:abc')).toBe('GistResolver');
+      expect(one('gist:abc', `https://gist.github.com/abc.git#${SHA}`)).toMatchObject({ source: 'git', commit: SHA, resolved: 'https://gist.github.com/abc.git' });
     });
     it('s1: plain git URLs keep the round-4 behaviour', () => {
       expect(one('https://h.invalid/r.git', `https://h.invalid/r.git#${SHA}`)).toMatchObject({ source: 'git', commit: SHA });

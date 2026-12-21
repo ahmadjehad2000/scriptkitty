@@ -360,7 +360,7 @@ function gitHostVerdict(raw: string): 'git' | 'ambiguous' | undefined {
   return undefined;
 }
 
-/** 'git' is GitResolver (git URLs); 'hosted-git' the hosted resolvers (github, gitlab, gist, bitbucket). */
+/** 'git' is GitResolver (git URLs, and gist, which forks to it); 'hosted-git' the hosted resolvers (github, gitlab, bitbucket). */
 export type YarnRangeKind = 'git' | 'hosted-git' | 'tarball' | 'file' | 'link' | 'other' | 'ambiguous';
 
 /**
@@ -379,7 +379,9 @@ export function yarnRangeKind(raw: string): YarnRangeKind {
   if (raw.startsWith('github:') || GITHUB_SHORTHAND.test(raw)) return 'hosted-git';
   if (raw.startsWith('file:') || /^\.{1,2}[\\/]/.test(raw) || path.posix.isAbsolute(raw) || path.win32.isAbsolute(raw)) return 'file';
   if (raw.startsWith('link:')) return 'link';
-  if (raw.startsWith('gitlab:') || raw.startsWith('gist:') || raw.startsWith('bitbucket:')) return 'hosted-git';
+  // m2: GistResolver forks to GitResolver (getLocked('git')): a gist range is fetched by git at its commit
+  if (raw.startsWith('gist:')) return 'git';
+  if (raw.startsWith('gitlab:') || raw.startsWith('bitbucket:')) return 'hosted-git';
   return 'other';
 }
 

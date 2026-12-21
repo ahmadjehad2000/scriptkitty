@@ -63,6 +63,11 @@ describe('yarn classic adapter', () => {
     ]);
   });
 
+  it('the oracle detects a YAML fallback even when it yields object entries', () => {
+    const t = `${H}"@kitty-fixture/x@^1":\n  version "1.0.0"\n  uid 'a\n  resolved "https://evil.invalid/x.tgz"'\n`;
+    expect(yarnRead(t).fellBack).toBe(true);
+  });
+
   it('the fixtures are read natively by yarn itself, with the same specifiers', () => {
     for (const f of ['adapter', 'real']) {
       const text = readFileSync(new URL(`../fixtures/yarn-classic/${f}/yarn.lock`, import.meta.url), 'utf8');
@@ -210,48 +215,62 @@ describe('yarn classic adapter', () => {
   describe('R49: input yarn 1.22.22 would read differently or through its YAML fallback', () => {
     const G = `  version "1.0.0"\n${R}  integrity sha512-GOOD==\n`;
     const EV = 'https://evil.invalid/x.tgz';
-    const cases: [string, string][] = [
-      ['C1 colon-key override', entry('"@kitty-fixture/x@^1"', `${G}  resolved: "${EV}"\n  integrity: sha512-EVIL==\n`)],
-      ['C1 colon-key version', entry('"@kitty-fixture/x@^1"', `${G}  version: "6.6.6"\n`)],
-      ['C1 comma key', entry('"@kitty-fixture/x@^1"', `${G}  resolved, x "${EV}"\n`)],
-      ['C2 lone CR hides a header', entry('"@kitty-fixture/x@^1"', `${G}  foo bar\r"@kitty-fixture/evil@^1":\n  version "6.6.6"\n  resolved "${EV}"\n`)],
-      ['C2 CR CR LF', entry('"@kitty-fixture/x@^1"', `${G}\r\r\n`)],
-      ['C2 lone CR at end of file', entry() + '\r'],
-      ['C3 whitespace-only indented line', entry('"@kitty-fixture/x@^1"', `${G}   \n`)],
-      ['C3 bare numeric version', entry('"@kitty-fixture/x@^1"', `  version 1.0.0\n${R}`)],
-      ['C3 unquoted URL value', entry('"@kitty-fixture/x@^1"', `  version "1.0.0"\n  resolved https://r.example/x.tgz\n`)],
-      ['C3 unquoted integrity with two hashes', entry('"@kitty-fixture/x@^1"', `${G}  integrity sha512-A sha1-B\n`)],
-      ['C3 unquoted value with comma', entry('"@kitty-fixture/x@^1"', `${G}  foo a,b\n`)],
-      ['C3 value starting with a digit', entry('"@kitty-fixture/x@^1"', `${G}  foo 1abc\n`)],
-      ['C3 value starting with true', entry('"@kitty-fixture/x@^1"', `${G}  foo trueish\n`)],
-      ['C3 key starting with true', entry('"@kitty-fixture/x@^1"', `${G}  trueish "x"\n`)],
-      ['C3 unquoted scoped header', `${H}@kitty-fixture/x@^1:\n${G}`],
-      ['C3 unquoted specifier with a space', `${H}kitty x@^1:\n${G}`],
-      ['C3 escape ending the quote early', entry('"@kitty-fixture/x@^1"', `${G}  foo "a\\\\\\"b"\n`)],
-      ['C3 YAML single-quote scalar', entry('"@kitty-fixture/x@^1"', `${G}  foo 'a\n  resolved "${EV}"'\n`)],
-      ['C3 YAML explicit key', entry('"@kitty-fixture/x@^1"', `${G}  ? resolved\n  : "${EV}"\n`)],
-      ['tab inside a line', entry('"@kitty-fixture/x@^1"', `${G}  foo\t"x"\n`)],
-      ['comment after a value', entry('"@kitty-fixture/x@^1"', `${G}  foo "x" # c\n`)],
-      ['indented comment', entry('"@kitty-fixture/x@^1"', `${G}  # c\n`)],
-      ['blank line inside a block', entry('"@kitty-fixture/x@^1"', `  version "1.0.0"\n\n${R}`)],
-      ['comment line inside a block', entry('"@kitty-fixture/x@^1"', `  version "1.0.0"\n# c\n${R}`)],
-      ['blank line inside a nested block', entry('"@kitty-fixture/x@^1"', `${G}  dependencies:\n    a "1"\n\n    b "2"\n`)],
-      ['merge conflict markers', `${H}<<<<<<< HEAD\n${entry().slice(H.length)}=======\n>>>>>>> x\n`],
-      ['name field overriding the header name', entry('"@kitty-fixture/x@^1"', `${G}  name "@kitty-fixture/evil"\n`)],
-      ['unknown field', entry('"@kitty-fixture/x@^1"', `${G}  frobnicate "x"\n`)],
-      ['multi-key nested line', entry('"@kitty-fixture/x@^1"', `${G}  dependencies:\n    a, b "1"\n`)],
-      ['header name with a newline', `${H}"@kitty-fixture/x\\n::error::pwned@^1":\n${G}`],
-      ['unquoted header name starting with a digit', `${H}1a@^1:\n${G}`],
-      ['header name that is a workflow command', `${H}"::error::x@^1":\n${G}`],
-      ['header name that is a conflict marker', `${H}"<<<<<<< x@1":\n${G}`],
-      ['header name too long', `${H}"@kitty-fixture/${'a'.repeat(300)}@^1":\n${G}`],
-      ['empty key', entry('"@kitty-fixture/x@^1"', `${G}  "" "x"\n`)],
+    const TOK = /cannot tokenise/;
+    const KV = /not `key "value"` or `key:`/;
+    const SPEC = /invalid specifier/;
+    const cases: [string, string, RegExp][] = [
+      ['C1 colon-key override', entry('"@kitty-fixture/x@^1"', `${G}  resolved: "${EV}"\n  integrity: sha512-EVIL==\n`), KV],
+      ['C1 colon-key version', entry('"@kitty-fixture/x@^1"', `${G}  version: "6.6.6"\n`), KV],
+      ['C1 comma key', entry('"@kitty-fixture/x@^1"', `${G}  resolved, x "${EV}"\n`), KV],
+      ['C2 lone CR hides a header', entry('"@kitty-fixture/x@^1"', `${G}  uid bar\r"@kitty-fixture/evil@^1":\n  version "6.6.6"\n  resolved "${EV}"\n`), /carriage return/],
+      ['C2 CR CR LF', entry('"@kitty-fixture/x@^1"', `${G}\r\r\n`), /carriage return/],
+      ['C2 lone CR at end of file', entry() + '\r', /carriage return/],
+      ['C3 whitespace-only indented line', entry('"@kitty-fixture/x@^1"', `${G}   \n`), /whitespace only/],
+      ['C3 bare numeric version', entry('"@kitty-fixture/x@^1"', `  version 1.0.0\n${R}`), /number token/],
+      ['C3 unquoted URL value', entry('"@kitty-fixture/x@^1"', `  version "1.0.0"\n  resolved https://r.example/x.tgz\n`), KV],
+      ['C3 unquoted integrity with two hashes', entry('"@kitty-fixture/x@^1"', `${G}  integrity sha512-A sha1-B\n`), KV],
+      ['C3 unquoted value with comma', entry('"@kitty-fixture/x@^1"', `${G}  uid a,b\n`), KV],
+      ['C3 value starting with a digit', entry('"@kitty-fixture/x@^1"', `${G}  uid 1abc\n`), /number token/],
+      ['C3 value starting with true', entry('"@kitty-fixture/x@^1"', `${G}  uid trueish\n`), /boolean/],
+      ['C3 header starting with true', `${H}trueish@^1:\n${G}`, /boolean/],
+      ['C3 unquoted scoped header', `${H}@kitty-fixture/x@^1:\n${G}`, TOK],
+      ['C3 unquoted specifier with a space', `${H}kitty x@^1:\n${G}`, /not a block header/],
+      ['C3 escape ending the quote early', entry('"@kitty-fixture/x@^1"', `${G}  uid "a\\\\\\"b"\n`), /invalid quoted string/],
+      ['C3 YAML single-quote scalar', entry('"@kitty-fixture/x@^1"', `${G}  uid 'a\n  resolved "${EV}"'\n`), TOK],
+      ['C3 YAML explicit key', entry('"@kitty-fixture/x@^1"', `${G}  ? resolved\n  : "${EV}"\n`), TOK],
+      ['tab inside a line', entry('"@kitty-fixture/x@^1"', `${G}  uid\t"x"\n`), KV],
+      ['comment after a value', entry('"@kitty-fixture/x@^1"', `${G}  uid "x" # c\n`), /comment after content/],
+      ['indented comment', entry('"@kitty-fixture/x@^1"', `${G}  # c\n`), /indented comment/],
+      ['blank line inside a block', entry('"@kitty-fixture/x@^1"', `  version "1.0.0"\n\n${R}`), /blank or comment line inside a block/],
+      ['comment line inside a block', entry('"@kitty-fixture/x@^1"', `  version "1.0.0"\n# c\n${R}`), /blank or comment line inside a block/],
+      ['blank line inside a nested block', entry('"@kitty-fixture/x@^1"', `${G}  dependencies:\n    a "1"\n\n    b "2"\n`), /blank or comment line inside a block/],
+      ['merge conflict markers', `${H}<<<<<<< HEAD\n${entry().slice(H.length)}=======\n>>>>>>> x\n`, TOK],
+      ['name field overriding the header name', entry('"@kitty-fixture/x@^1"', `${G}  name "@kitty-fixture/evil"\n`), /"name" that differs/],
+      ['unknown field', entry('"@kitty-fixture/x@^1"', `${G}  frobnicate "x"\n`), /unknown field/],
+      ['multi-key nested line', entry('"@kitty-fixture/x@^1"', `${G}  dependencies:\n    a, b "1"\n`), KV],
+      ['header name with a newline', `${H}"@kitty-fixture/x\\n::error::pwned@^1":\n${G}`, SPEC],
+      ['unquoted header name starting with a digit', `${H}1a@^1:\n${G}`, /number token/],
+      ['header name that is a workflow command', `${H}"::error::x@^1":\n${G}`, SPEC],
+      ['header name that is a conflict marker', `${H}"<<<<<<< x@1":\n${G}`, SPEC],
+      ['header name too long', `${H}"@kitty-fixture/${'a'.repeat(300)}@^1":\n${G}`, SPEC],
+      ['empty key', entry('"@kitty-fixture/x@^1"', `${G}  "" "x"\n`), KV],
     ];
-    for (const [label, text] of cases) {
+    for (const [label, text, re] of cases) {
       it(`refuses ${label}`, () => {
-        err(text, /./);
+        err(text, re);
       });
     }
+    it('N1: a header mixing file:/link: and registry ranges without `resolved` is refused', () => {
+      const body = '  version "1.0.1"\n';
+      err(entry('"@kitty-fixture/x@^1.0.0", "@kitty-fixture/x@file:../nothing"', body), /no "resolved"/);
+      err(entry('"@kitty-fixture/x@link:../a", "@kitty-fixture/x@^1.0.0"', body), /no "resolved"/);
+      err(entry('"@kitty-fixture/x@file:../a", "@kitty-fixture/x@link:../a"', body), /no "resolved"/);
+      err(entry('"@kitty-fixture/x@file:../a", "@kitty-fixture/x@file:../b"', body), /different file:\/link: ranges/);
+    });
+    it('N1: a pure file: header without `resolved` takes its range', () => {
+      const p = parse(entry('"@kitty-fixture/x@file:../a"', '  version "1.0.1"\n'))[0]!;
+      expect(p).toMatchObject({ source: 'file', resolved: 'file:../a' });
+    });
     it('allows an empty uid (yarn writes `uid ""` for link: entries)', () => {
       expect(parse(entry('"@kitty-fixture/x@link:../x"', '  version "0.0.0"\n  uid ""\n'))[0]).toMatchObject({ source: 'link' });
     });

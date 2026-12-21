@@ -263,9 +263,9 @@ export const yarnClassicAdapter: LockfileAdapter = {
         new LockfileError(`${lockfilePath}:${h.line}: entry ${quoteClip(h.specifiers[0]!)} ${what}`);
       let name: string | undefined;
       let urlRange = false;
-      let fileRange = false;
-      let linkRange = false;
-      let firstRange = '';
+      let fileCount = 0;
+      let linkCount = 0;
+      const localRanges = new Set<string>();
       const headerNames = new Set<string>();
       for (const spec of h.specifiers) {
         headerNames.add(spec.slice(0, spec.indexOf('@', 1)));
@@ -273,11 +273,11 @@ export const yarnClassicAdapter: LockfileAdapter = {
         if (sn === undefined) throw bad(`has an invalid specifier ${quoteClip(spec)}`);
         if (name !== undefined && name !== sn.name) throw bad('has specifiers for different package names');
         name = sn.name;
-        if (firstRange === '') firstRange = sn.range;
         headerNames.add(sn.name);
         if (URL_RANGE.test(sn.range)) urlRange = true;
-        if (/^file:/i.test(sn.range)) fileRange = true;
-        if (/^link:/i.test(sn.range)) linkRange = true;
+        if (/^file:/i.test(sn.range)) fileCount++;
+        else if (/^link:/i.test(sn.range)) linkCount++;
+        localRanges.add(sn.range);
       }
       for (const [f, v] of Object.entries(h.fields)) {
         const isBlock = typeof v !== 'string';
@@ -305,10 +305,14 @@ export const yarnClassicAdapter: LockfileAdapter = {
       let resolved: string | undefined;
       let commit: string | undefined;
       if (rawResolved === undefined) {
-        if (fileRange) source = 'file';
-        else if (linkRange) source = 'link';
+        // R48/N1: without `resolved`, EVERY specifier must be file: (or every one link:), else yarn would
+        // resolve the registry ones from the packument without any pin.
+        const n = h.specifiers.length;
+        if (fileCount === n) source = 'file';
+        else if (linkCount === n) source = 'link';
         else throw bad('has no "resolved"');
-        resolved = firstRange;
+        if (localRanges.size !== 1) throw bad('has different file:/link: ranges and no "resolved"');
+        resolved = [...localRanges][0]!;
       } else {
         const hash = rawResolved.indexOf('#');
         let url = rawResolved;

@@ -105,8 +105,6 @@ export const npmAdapter: LockfileAdapter = {
       if (!isLink && version === undefined) throw bad('has no version');
       const name = nameField ?? nameFromKey(key);
       if (name === '') throw bad('has an empty name');
-      // R85a: registry names only (node_modules/ keys and explicit name fields), not folder basenames.
-      if ((nameField !== undefined || key.includes(NM)) && !isValidPackageName(name)) throw bad('has an invalid package name');
 
       let source: Source;
       let commit: string | undefined;
@@ -127,6 +125,9 @@ export const npmAdapter: LockfileAdapter = {
         } else if (c) ({ source, commit } = c);
         else source = resolved === undefined ? 'registry' : 'tarball';
       }
+      // R85a: every entry that can be reported as a registry/remote package has a validated name; only
+      // workspace members and links, whose "name" is a folder basename in this repository, are exempt.
+      if (source !== 'workspace' && source !== 'link' && !isValidPackageName(name)) throw bad('has an invalid package name');
       const pkg: ResolvedPackage = {
         name,
         version: version ?? '',

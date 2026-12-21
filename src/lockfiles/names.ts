@@ -12,7 +12,11 @@ export function isValidPackageName(name: unknown): name is string {
   if (name.startsWith('.') || name.startsWith('_')) return false;
   if (name.trim() !== name) return false;
   if (BLOCKED.includes(name.toLowerCase())) return false;
-  if (encodeURIComponent(name) === name) return true;
-  const m = SCOPED.exec(name);
-  return m !== null && m[1] !== undefined && encodeURIComponent(m[1]) === m[1] && encodeURIComponent(m[2]!) === m[2];
+  try {
+    if (encodeURIComponent(name) === name) return true;
+    const m = SCOPED.exec(name);
+    return m !== null && m[1] !== undefined && encodeURIComponent(m[1]) === m[1] && encodeURIComponent(m[2]!) === m[2];
+  } catch {
+    return false; // encodeURIComponent throws URIError on a lone surrogate
+  }
 }

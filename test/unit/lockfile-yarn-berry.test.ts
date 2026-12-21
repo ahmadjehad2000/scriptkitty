@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { readApprovals } from '../../src/approvals/index.js';
 import { parseYarnBerryApprovals } from '../../src/approvals/yarn.js';
-import { runCheck } from '../../src/core/engine.js';
+import { analyzeNames, runCheck } from '../../src/core/engine.js';
 import { UsageError, type Report } from '../../src/core/model.js';
 import { detectLockfiles, registeredAdapters } from '../../src/lockfiles/detect.js';
 import { LockfileError } from '../../src/lockfiles/types.js';
@@ -553,29 +553,88 @@ describe('yarn berry: the registry Yarn fetches from (R57) and what it verifies 
     }
   });
 
-  it('R67: a new registry entry with a committed cache zip in the cache folder is unverifiable', async () => {
+  const r67b = async (fn: (h: { good: Awaited<ReturnType<typeof startFakeRegistry>>; run: (files: Record<string, string>, base?: ReturnType<typeof tree> | null) => Promise<Report>; brief: (r: Report) => unknown[]; zipName: string; local: string; sameDep: ReturnType<typeof tree> }) => Promise<void>) => {
     const good = await startFakeRegistry(GOOD);
     try {
-      const zip = `.yarn/cache/@kitty-fixture-sh-npm-1.0.0-0123456789-aaaa.zip`;
-      const run = async (files: Record<string, string>, withBase = false) => {
-        const head = tree({ 'yarn.lock': shLock(), '.yarnrc.yml': rc(good.url), ...files });
-        const base = tree({ 'yarn.lock': shLock(), '.yarnrc.yml': rc(good.url) });
-        return runCheck({ head: head.read, headExists: head.exists, ...(withBase ? { base: base.read, baseExists: base.exists } : {}), client: await clientFor(head.read) });
+      const zipName = '@kitty-fixture-sh-npm-1.0.0-0123456789-aaaa.zip';
+      const local = `${rc(good.url)}enableGlobalCache: false\n`;
+      const newDep = tree({ 'yarn.lock': `${META}${ROOT}`, '.yarnrc.yml': rc(good.url) });
+      const sameDep = tree({ 'yarn.lock': shLock(), '.yarnrc.yml': rc(good.url) });
+      const run = async (files: Record<string, string>, base: ReturnType<typeof tree> | null = newDep): Promise<Report> => {
+        const head = tree({ 'yarn.lock': shLock(), '.yarnrc.yml': local, ...files });
+        return runCheck({ head: head.read, headExists: head.exists, ...(base !== null ? { base: base.read, baseExists: base.exists } : {}), client: await clientFor(head.read) });
       };
-      expect((await run({})).findings).toEqual([]);
-      expect((await run({ '.yarn/cache/other-npm-1.0.0-0123456789-aaaa.zip': 'z' })).findings).toEqual([]);
-      const committed = await run({ [zip]: 'z' });
-      expect(committed.findings.map((f) => [f.kind, f.name, f.detail])).toEqual([
-        ['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/committed Yarn cache zip .*\.yarn\/cache/)],
-      ]);
-      // cacheFolder from the head .yarnrc.yml
-      const moved = await run({ '.yarnrc.yml': `${rc(good.url)}cacheFolder: ./deps\n`, 'deps/@kitty-fixture-sh-npm-1.0.0-0123456789-aaaa.zip': 'z' });
-      expect(moved.findings.map((f) => f.kind)).toEqual(['UNVERIFIABLE']);
-      // with a base entry of the same locator and checksum, the zip was already there: unchanged
-      expect((await run({ [zip]: 'z' }, true)).findings).toEqual([]);
+      const brief = (r: Report) => r.findings.map((f) => [f.kind, f.name, f.detail]);
+      await fn({ good, run, brief, zipName, local, sameDep });
     } finally {
       await good.close();
     }
+  };
+
+  it('R67b: a new dependency with a committed zip in the project cache (enableGlobalCache: false) is unverifiable against a base', async () => {
+    await r67b(async ({ run, brief, zipName, local, sameDep }) => {
+      // a new dependency with a committed zip in the project cache (enableGlobalCache: false)
+      expect((await run({})).findings).toEqual([]);
+      expect((await run({ '.yarn/cache/other-npm-1.0.0-0123456789-aaaa.zip': 'z' })).findings).toEqual([]);
+      expect(brief(await run({ [`.yarn/cache/${zipName}`]: 'z' }))).toEqual([
+        ['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/committed Yarn cache zip .*\.yarn\/cache/)],
+      ]);
+      expect((await run({ '.yarnrc.yml': `${local}cacheFolder: ./deps\n`, [`deps/${zipName}`]: 'z' })).findings.map((f) => f.kind)).toEqual(['UNVERIFIABLE']);
+      // same locator and checksum in the base: the zip was already reviewed there
+      expect((await run({ [`.yarn/cache/${zipName}`]: 'z' }, sameDep)).findings).toEqual([]);
+    });
+  });
+
+  it('R67b (I1): without a base the lockfile alone decides, so approve/init pins match check --base', async () => {
+    await r67b(async ({ run, zipName, local }) => {
+      // I1: without a base the lockfile alone decides (approve and init pin what check --base then matches)
+      expect((await run({ [`.yarn/cache/${zipName}`]: 'z' }, null)).findings).toEqual([]);
+      const head = tree({ 'yarn.lock': shLock(), '.yarnrc.yml': local, [`.yarn/cache/${zipName}`]: 'z' });
+      const names = await analyzeNames({ head: head.read, headExists: head.exists, client: await clientFor(head.read), names: [`${S}sh`] });
+      expect(names.analyzed.map((x) => x.pkg.source)).toEqual(['registry']);
+    });
+  });
+
+  it('R67b (N3): with the global cache the cache is globalFolder/cache; a cache folder that cannot be told counts for every entry', async () => {
+    await r67b(async ({ good, run, brief, zipName, local, sameDep }) => {
+      // N3: with the global cache (Yarn 4's default), the cache is globalFolder/cache; .yarn/cache is not read
+      const global = rc(good.url);
+      expect((await run({ '.yarnrc.yml': global, [`.yarn/cache/${zipName}`]: 'z' })).findings).toEqual([]);
+      expect(brief(await run({ '.yarnrc.yml': `${global}globalFolder: ./g\n`, [`g/cache/${zipName}`]: 'z' }))).toEqual([
+        ['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/committed Yarn cache zip .*g\/cache/)],
+      ]);
+      // a cache folder that cannot be told: every Berry entry
+      for (const rcText of [`${global}globalFolder: /abs/g\n`, `${global}globalFolder: "\${HOME}/g"\n`, `${local}cacheFolder: /abs/c\n`, `${local}cacheFolder: ../c\n`, `${global}enableGlobalCache: maybe\n`]) {
+        expect(brief(await run({ '.yarnrc.yml': rcText }, sameDep)), rcText).toEqual([['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/cannot tell/)]]);
+      }
+    });
+  });
+
+  it('R67b (N2): a non-default checksumBehavior makes every entry with a committed zip unverifiable', async () => {
+    await r67b(async ({ run, brief, zipName, local, sameDep }) => {
+      // N2: checksumBehavior other than the default: every entry with a committed zip, even one the base has
+      for (const v of ['ignore', 'update', 'reset']) {
+        expect(brief(await run({ '.yarnrc.yml': `${local}checksumBehavior: ${v}\n`, [`.yarn/cache/${zipName}`]: 'z' }, sameDep)), v).toEqual([
+          ['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/checksumBehavior/)],
+        ]);
+      }
+      expect((await run({ '.yarnrc.yml': `${local}checksumBehavior: throw\n`, [`.yarn/cache/${zipName}`]: 'z' }, sameDep)).findings).toEqual([]);
+      expect((await run({ '.yarnrc.yml': `${local}checksumBehavior: ignore\n` }, sameDep)).findings).toEqual([]);
+    });
+  });
+
+  it('R67b (N4): committed files under pnpUnpluggedFolder make their package (or, unmapped, every entry) unverifiable', async () => {
+    await r67b(async ({ run, brief, local, sameDep }) => {
+      // N4: committed files under pnpUnpluggedFolder (default .yarn/unplugged)
+      const unplugged = `@kitty-fixture-sh-npm-1.0.0-0123456789/node_modules/${S}sh/package.json`;
+      expect(brief(await run({ [`.yarn/unplugged/${unplugged}`]: '{}' }, sameDep))).toEqual([
+        ['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/unplugged/)],
+      ]);
+      expect((await run({ '.yarnrc.yml': `${local}pnpUnpluggedFolder: ./unp\n`, [`unp/${unplugged}`]: '{}' }, sameDep)).findings.map((f) => f.kind)).toEqual(['UNVERIFIABLE']);
+      expect(brief(await run({ '.yarn/unplugged/zzz-npm-1.0.0-0123456789/x.js': 'x' }, sameDep))).toEqual([
+        ['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/unplugged .*zzz/)],
+      ]);
+    });
   });
 
   it('C3: a source pin covers the checksum Yarn verifies; a changed checksum is no longer pinned', async () => {

@@ -1,0 +1,189 @@
+name: release
+
+# A pushed tag v<version> releases that commit, and only that commit:
+#   build           the five standalone binaries (bun build --compile from SHA-256-pinned official Bun archives),
+#                   SHA256SUMS over them, and the npm tarball. Read-only; no install script runs.
+#   attest          a build provenance attestation for every binary and for SHA256SUMS (gh attestation verify).
+#   github-release  the GitHub release with the binaries and SHA256SUMS. The only job that can write the repository.
+#   npm-publish     npm publish --provenance of the tarball built above, through npm trusted publishing (an OIDC
+#                   token, no stored npm token), behind the `release` environment (required reviewers approve it).
+# Each job holds only the permissions it uses. Verifying a download: docs/runtimes.md.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    outputs:
+      tarball: ${{ steps.pack.outputs.tarball }}
+      tarball-sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: The tag names this commit and its version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          test "$REF_TYPE" = tag
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "v$(node -p 'require("./package.json").version')" = "$TAG"
+          test "v$(sed -n "s/^export const VERSION = '\(.*\)';\$/\1/p" src/version.ts)" = "$TAG"
+      - run: npm ci --ignore-scripts
+      # Bun runs the build and compiles every target from these executables (--compile-executable-path), so the
+      # binaries depend only on pinned inputs. Sums: SHASUMS256.txt of the bun-v1.4.4 release.
+      - name: Install Bun 1.4.4 and its executables for every target (official release, SHA-256 pinned)
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/bun"
+          mkdir -p "$d"
+          while read -r sum zip; do
+            curl -fsSL --retry 3 -o "$d/$zip" "https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/$zip"
+            (cd "$d" && echo "$sum  $zip" | sha256sum -c -)
+            unzip -q "$d/$zip" -d "$d"
+          done <<'EOF'
+          bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c  bun-linux-x64.zip
+          baa6bb36f51d6e58561e02bbea825038a9df454f673d6d776e8bbf86f8c7850e  bun-linux-aarch64.zip
+          50a3491f73abc2fe81673171a85762d3bc2cc1680ccecadd983de99adf77977e  bun-darwin-x64.zip
+          c240d7f0ccb90c263a849fcdb09b7ee62630d921348ed6aafda86b9d577bc510  bun-darwin-aarch64.zip
+          cd2c0fccc78f3ede1f50ca827a15f063eda13d4d150a3d0674f4f6e323d864a5  bun-windows-x64.zip
+          EOF
+          echo "$d/bun-linux-x64" >> "$GITHUB_PATH"
+      - run: test "$(bun --version)" = "1.4.4"
+      - run: npm run typecheck
+      - run: npm test
+        env:
+          SCRIPTKITTY_REQUIRE_BUN: '1'
+      - run: npm run build
+      - name: Binaries and SHA256SUMS
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/bun"
+          mkdir -p out
+          for t in linux-x64:bun-linux-x64/bun linux-arm64:bun-linux-aarch64/bun darwin-x64:bun-darwin-x64/bun darwin-arm64:bun-darwin-aarch64/bun windows-x64:bun-windows-x64/bun.exe; do
+            npm run compile -- --target="bun-${t%%:*}" --compile-executable-path="$d/${t#*:}" --outfile="out/scriptkitty-${t%%:*}"
+          done
+          test "$(out/scriptkitty-linux-x64 --version)" = "$(node -p 'require("./package.json").version')"
+          (cd out && sha256sum scriptkitty-linux-x64 scriptkitty-linux-arm64 scriptkitty-darwin-x64 scriptkitty-darwin-arm64 scriptkitty-windows-x64.exe > SHA256SUMS)
+          cat out/SHA256SUMS
+      - name: npm tarball
+        id: pack
+        run: |
+          set -euo pipefail
+          npm pack --ignore-scripts --pack-destination out
+          f="scriptkitty-$(node -p 'require("./package.json").version').tgz"
+          test -f "out/$f"
+          echo "tarball=$f" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum "out/$f" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  attest:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: out
+      - name: SHA256SUMS matches the binaries
+        working-directory: out
+        run: sha256sum -c SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            out/scriptkitty-linux-x64
+            out/scriptkitty-linux-arm64
+            out/scriptkitty-darwin-x64
+            out/scriptkitty-darwin-arm64
+            out/scriptkitty-windows-x64.exe
+            out/SHA256SUMS
+
+  github-release:
+    needs: [build, attest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: out
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd out
+          sha256sum -c SHA256SUMS
+          {
+            echo 'Verify a download before you run it (see docs/runtimes.md):'
+            echo
+            echo '```sh'
+            echo "gh attestation verify scriptkitty-linux-x64 --repo $GITHUB_REPOSITORY"
+            echo "gh attestation verify SHA256SUMS --repo $GITHUB_REPOSITORY"
+            echo 'sha256sum --ignore-missing -c SHA256SUMS'
+            echo '```'
+            echo
+            echo 'SHA256SUMS:'
+            echo
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } > "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "scriptkitty $TAG" --notes-file "$RUNNER_TEMP/notes.md" \
+            scriptkitty-linux-x64 scriptkitty-linux-arm64 scriptkitty-darwin-x64 scriptkitty-darwin-arm64 scriptkitty-windows-x64.exe SHA256SUMS
+
+  npm-publish:
+    needs: [build, attest, github-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: out
+      # Trusted publishing needs npm 11.5.1 or newer; Node 24 bundles it. No npm token exists anywhere: npm trades
+      # this job's OIDC token for a short-lived publish token, if npmjs.com lists this workflow and environment.
+      - name: Publish the tarball built from the tag
+        env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          TARBALL_SHA256: ${{ needs.build.outputs.tarball-sha256 }}
+        run: |
+          set -euo pipefail
+          node -e 'const [a, b, c] = process.argv[1].split(".").map(Number); process.exit(a > 11 || (a === 11 && (b > 5 || (b === 5 && c >= 1))) ? 0 : 1)' "$(npm --version)"
+          echo "$TARBALL_SHA256  out/$TARBALL" | sha256sum -c -
+          npm publish "out/$TARBALL" --provenance --access public --ignore-scripts

@@ -4,6 +4,9 @@
  * Bun 1.4.4; dist-check rebuilds it and requires no diff). pre-commit runs it from its clone of this repository
  * (language: script), where dist/ does not exist and nothing is installed, so it cannot use bin/scriptkitty.js →
  * dist/cli.js. Same CLI, same arguments, yaml inlined, only Node builtins imported.
+ *
+ * Also the entry of the standalone release binaries (`npm run compile`, .github/workflows/release.yml): main() and
+ * its exit code, nothing else.
  */
 import { defaultIo, main } from '../../src/cli.js';
 

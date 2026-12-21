@@ -1,0 +1,135 @@
+name: runtimes
+
+# scriptkitty on Bun and Deno (ci.yml covers Node). Bun: the unit suite on the Bun runtime with the real-Bun
+# differential required, then the CLI and the standalone binary on the bump-adds-postinstall fixture. Deno: the CLI
+# with least-privilege flags (never -A) on the same fixture. Both must report what Node reports. Bun and Deno come
+# from their official release archives, checked against a pinned SHA-256.
+on:
+  push:
+  pull_request:
+
+permissions: {}
+
+jobs:
+  bun:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Node for the fake registry and the parts of the suite that start `node` (the hook bundle)
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Install Bun 1.4.4 (official release, SHA-256 pinned)
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/bun"
+          mkdir -p "$d"
+          curl -fsSL --retry 3 -o "$d/bun.zip" https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-linux-x64.zip
+          echo "bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c  $d/bun.zip" | sha256sum -c -
+          unzip -q "$d/bun.zip" -d "$d"
+          echo "$d/bun-linux-x64" >> "$GITHUB_PATH"
+      - run: test "$(bun --version)" = "1.4.4"
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - run: bun run build
+      # SCRIPTKITTY_REQUIRE_BUN=1: the real-Bun differential (test/fuzz/bun.diff.fuzz.test.ts) fails instead of
+      # skipping if `bun` is missing. The Yarn 1 oracle tests are left to ci.yml: the oracle is Yarn's own code,
+      # which runs on Node, and on Bun its url.parse routes some hosts differently.
+      - name: Unit suite on the Bun runtime
+        env:
+          SCRIPTKITTY_REQUIRE_BUN: '1'
+        run: bun x --bun vitest run --exclude test/unit/lockfile-yarn-classic.test.ts --exclude test/fuzz/yarn-classic.diff.fuzz.test.ts
+      - name: Fixture repository and fake registry
+        run: |
+          set -euo pipefail
+          npx tsc -p test/e2e/tsconfig.json
+          node build/e2e/test/e2e/action-fixture.js "$RUNNER_TEMP/fixture" "$RUNNER_TEMP/fixture-ready" > "$RUNNER_TEMP/fixture.log" 2>&1 &
+          for _ in $(seq 1 300); do [ -f "$RUNNER_TEMP/fixture-ready" ] && break; sleep 0.1; done
+          test -f "$RUNNER_TEMP/fixture-ready" || { cat "$RUNNER_TEMP/fixture.log"; exit 1; }
+      # In a checkout, `bun` would load the checkout's .env and bunfig.toml (whose preload runs any script):
+      # --no-env-file and --config=/dev/null, as docs/runtimes.md says. The binary is built without either.
+      - name: CLI on Bun and the linux-x64 binary report what Node reports
+        run: |
+          set -euo pipefail
+          reg="$(sed -n 's/^registry=//p' "$RUNNER_TEMP/fixture-ready")"
+          base="$(sed -n 's/^base=//p' "$RUNNER_TEMP/fixture-ready")"
+          npm run compile -- --target=bun-linux-x64 --outfile "$RUNNER_TEMP/scriptkitty-linux-x64"
+          test "$("$RUNNER_TEMP/scriptkitty-linux-x64" --version)" = "$(node -p 'require("./package.json").version')"
+          cd "$RUNNER_TEMP/fixture"
+          node "$GITHUB_WORKSPACE/bin/scriptkitty.js" check --base "$base" --registry "$reg" --format json --output "$RUNNER_TEMP/node.json"
+          for who in bun binary; do
+            code=0
+            if [ "$who" = bun ]; then
+              bun --no-env-file --config=/dev/null "$GITHUB_WORKSPACE/bin/scriptkitty.js" check --base "$base" --registry "$reg" --format json --fail-on any --output "$RUNNER_TEMP/$who.json" || code="$?"
+            else
+              "$RUNNER_TEMP/scriptkitty-linux-x64" check --base "$base" --registry "$reg" --format json --fail-on any --output "$RUNNER_TEMP/$who.json" || code="$?"
+            fi
+            test "$code" = 1
+            node -e '
+              const fs = require("node:fs");
+              const [a, b] = process.argv.slice(1).map((f) => JSON.parse(fs.readFileSync(f, "utf8")));
+              const pick = (r) => JSON.stringify({ summary: r.summary, findings: r.findings });
+              if (pick(a) !== pick(b) || b.summary.new !== 1 || b.findings[0].kind !== "NEW_SCRIPTED") {
+                console.error(pick(a)); console.error(pick(b)); process.exit(1);
+              }' "$RUNNER_TEMP/node.json" "$RUNNER_TEMP/$who.json"
+          done
+          test -z "$(git status --porcelain)"
+
+  deno:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - name: Install Deno 2.9.9 (official release, SHA-256 pinned)
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/deno"
+          mkdir -p "$d"
+          curl -fsSL --retry 3 -o "$d/deno.zip" https://github.com/denoland/deno/releases/download/v2.9.9/deno-x86_64-unknown-linux-gnu.zip
+          echo "96d071a7efe3104f3aab665ea4cfd7be8268a9b0e1ecdb4648b0108da91dd909  $d/deno.zip" | sha256sum -c -
+          unzip -q "$d/deno.zip" -d "$d"
+          echo "$d" >> "$GITHUB_PATH"
+      - run: test "$(deno --version | head -n 1 | cut -d ' ' -f 2)" = "2.9.9"
+      - name: Fixture repository and fake registry
+        run: |
+          set -euo pipefail
+          npx tsc -p test/e2e/tsconfig.json
+          node build/e2e/test/e2e/action-fixture.js "$RUNNER_TEMP/fixture" "$RUNNER_TEMP/fixture-ready" > "$RUNNER_TEMP/fixture.log" 2>&1 &
+          for _ in $(seq 1 300); do [ -f "$RUNNER_TEMP/fixture-ready" ] && break; sleep 0.1; done
+          test -f "$RUNNER_TEMP/fixture-ready" || { cat "$RUNNER_TEMP/fixture.log"; exit 1; }
+      # The permissions of docs/runtimes.md: read files, read env (.npmrc names the token variables), the home
+      # directory path (cache), spawn git only, the registry host only. No write: check writes nothing but its cache,
+      # which it skips when it cannot write, so the report goes to stdout. docs/runtimes.md adds --no-config for
+      # npm:scriptkitty in a checkout; this run is the repository's own build, whose `yaml` import Deno resolves
+      # through the repository's package.json and node_modules.
+      - name: CLI on Deno (least privilege) reports what Node reports
+        run: |
+          set -euo pipefail
+          reg="$(sed -n 's/^registry=//p' "$RUNNER_TEMP/fixture-ready")"
+          base="$(sed -n 's/^base=//p' "$RUNNER_TEMP/fixture-ready")"
+          cd "$RUNNER_TEMP/fixture"
+          node "$GITHUB_WORKSPACE/bin/scriptkitty.js" check --base "$base" --registry "$reg" --format json --output "$RUNNER_TEMP/node.json"
+          code=0
+          deno run --no-prompt --allow-read --allow-env --allow-sys=homedir --allow-run=git --allow-net=127.0.0.1 "$GITHUB_WORKSPACE/bin/scriptkitty.js" check --base "$base" --registry "$reg" --format json --fail-on any > "$RUNNER_TEMP/deno.json" || code="$?"
+          test "$code" = 1
+          node -e '
+            const fs = require("node:fs");
+            const [a, b] = process.argv.slice(1).map((f) => JSON.parse(fs.readFileSync(f, "utf8")));
+            const pick = (r) => JSON.stringify({ summary: r.summary, findings: r.findings });
+            if (pick(a) !== pick(b) || b.summary.new !== 1 || b.findings[0].kind !== "NEW_SCRIPTED") {
+              console.error(pick(a)); console.error(pick(b)); process.exit(1);
+            }' "$RUNNER_TEMP/node.json" "$RUNNER_TEMP/deno.json"
+          test -z "$(git status --porcelain)"

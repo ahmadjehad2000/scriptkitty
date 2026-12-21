@@ -1,0 +1,53 @@
+name: dogfood
+
+# scriptkitty on its own lockfile. Every package in package-lock.json that runs install scripts must be pinned in
+# scriptkitty.lock.json with the same install-time code (check --fail-on any: pending, new, changed, unverifiable or
+# incomplete all fail), and the runtime dependencies (what `npm install scriptkitty` brings) must run none at all.
+on:
+  push:
+  pull_request:
+
+permissions: {}
+
+jobs:
+  dogfood:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - name: Every install script in our lockfile is pinned
+        run: node bin/scriptkitty.js check --fail-on any
+      # Both views: the lockfile's hasInstallScript flag, and the installed package.json of every runtime dependency
+      # (install scripts, or a binding.gyp that npm would build with node-gyp).
+      - name: Runtime dependencies run no install scripts
+        run: |
+          set -euo pipefail
+          npm ls --omit=dev --all --parseable > "$RUNNER_TEMP/runtime-deps.txt"
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const bad = [];
+            const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+            for (const [key, p] of Object.entries(lock.packages)) {
+              if (key !== "" && p.dev !== true && p.hasInstallScript === true) bad.push(`${key} (package-lock.json hasInstallScript)`);
+            }
+            const dirs = fs.readFileSync(process.argv[1], "utf8").split("\n").filter(Boolean).slice(1);
+            if (dirs.length === 0) bad.push("npm ls listed no runtime dependency (yaml is one)");
+            for (const dir of dirs) {
+              const pj = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
+              const s = pj.scripts ?? {};
+              for (const k of ["preinstall", "install", "postinstall", "prepare"]) if (s[k] !== undefined) bad.push(`${pj.name}@${pj.version} ${k}: ${s[k]}`);
+              if (fs.existsSync(path.join(dir, "binding.gyp"))) bad.push(`${pj.name}@${pj.version} binding.gyp`);
+            }
+            console.log(`runtime dependencies: ${dirs.map((d) => path.basename(d)).join(", ")}`);
+            if (bad.length > 0) { console.error(bad.join("\n")); process.exit(1); }
+          ' "$RUNNER_TEMP/runtime-deps.txt"

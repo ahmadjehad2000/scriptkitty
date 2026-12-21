@@ -413,7 +413,7 @@ describe('workflows, recipes and action.yml', () => {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
   const read = (rel: string): string => readFileSync(join(root, rel), 'utf8');
   const WORKFLOWS = [
-    ...['ci', 'conformance', 'action-e2e', 'dist-check'].map((n) => `.github/workflows/${n}.yml`),
+    ...['ci', 'conformance', 'action-e2e', 'dist-check', 'runtimes', 'dogfood', 'codeql', 'release'].map((n) => `.github/workflows/${n}.yml`),
     ...['scriptkitty-analyze', 'scriptkitty-comment'].map((n) => `.github/workflows/examples/${n}.yml`),
   ];
   type Step = { uses?: string; run?: string; with?: Record<string, unknown> };

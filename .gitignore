@@ -5,3 +5,7 @@ coverage/
 .superpowers/
 *.log
 build/
+
+# Release binaries (npm run compile) and the release workflow's out/ directory: never committed
+/scriptkitty-*
+/out/

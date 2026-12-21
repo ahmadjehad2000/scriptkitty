@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -21,6 +22,7 @@ import { regenerateBerryLockfile } from '../fixtures/yarn-berry/regen.js';
 import { berryBuildAllowed, berryConfigFor, berryFetcher, berryModule, berryRead, structUtils } from '../helpers/berry-oracle.js';
 import { memReader } from '../helpers/npm-project.js';
 import { fsExists, fsReader } from '../../src/util/fsread.js';
+import { gitHeadReader, gitReader } from '../../src/util/git.js';
 
 const fixture = (f: string): string => readFileSync(new URL(`../fixtures/yarn-berry/adapter/${f}`, import.meta.url), 'utf8');
 const lock = fixture('yarn.lock');
@@ -1001,6 +1003,58 @@ describe('yarn berry: the registry Yarn fetches from (R57) and what it verifies 
       expect(brief(await check(ynm, ynm))).toEqual([['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/too many files/)]]);
     } finally {
       BERRY_COMPARE_LIMITS.files = saved;
+      await good.close();
+    }
+  });
+
+  it('R71: with git, the committed-artifact scans read the head commit: an install in the working tree stays quiet, a commit flags', async () => {
+    const good = await startFakeRegistry(GOOD);
+    const dir = mkdtempSync(join(tmpdir(), 'kitty-r71-'));
+    try {
+      const put = (files: Record<string, string>): void => {
+        for (const [rel, text] of Object.entries(files)) {
+          mkdirSync(dirname(join(dir, rel)), { recursive: true });
+          writeFileSync(join(dir, rel), text);
+        }
+      };
+      const git = (...a: string[]): string => execFileSync('git', ['-c', 'commit.gpgsign=false', ...a], { cwd: dir, encoding: 'utf8' });
+      git('init', '-q');
+      git('config', 'user.name', 'kitty-fixture');
+      git('config', 'user.email', 'kitty-fixture@example.invalid');
+      put({ 'package.json': PJ, ...ynmBase(good.url) });
+      git('add', '.');
+      git('commit', '-q', '-m', 'base');
+      const baseSha = git('rev-parse', 'HEAD').trim();
+      // what `yarn install` or a restored CI cache leaves behind: a node_modules, a rewritten zip, a new zip
+      put({ ...ynmTree(good.url), [ZIP]: 'PK other bytes', [`.yarn/cache/${S.replace('/', '-')}x-npm-1.0.0-0123456789-10c0.zip`]: 'PK' });
+      const run = async (committed: boolean): Promise<Report> => {
+        const base = gitReader(dir, baseSha);
+        const head = await gitHeadReader(dir);
+        expect(head).toBeDefined();
+        return runCheck({
+          head: fsReader(dir),
+          headExists: fsExists(dir),
+          ...(committed ? { headCommitted: head!.read } : {}),
+          base: base.read,
+          baseExists: base.exists,
+          client: await clientFor(fsReader(dir)),
+        });
+      };
+      expect((await run(true)).findings).toEqual([]);
+      // read from the working tree, the same files count as committed
+      expect(kinds(await run(false))).toEqual([['UNVERIFIABLE', `${S}sh`]]);
+      git('add', '-A');
+      git('commit', '-q', '-m', 'head');
+      expect(kinds(await run(true))).toEqual([['UNVERIFIABLE', `${S}sh`]]);
+      // outside a git repository there is no head commit
+      const plain = mkdtempSync(join(tmpdir(), 'kitty-r71-plain-'));
+      try {
+        expect(await gitHeadReader(plain)).toBeUndefined();
+      } finally {
+        rmSync(plain, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
       await good.close();
     }
   });

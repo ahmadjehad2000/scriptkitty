@@ -318,6 +318,23 @@ describe('check', () => {
     expect(r0.requests.length).toBeGreaterThan(0);
     expect(r0.requests.every((q) => !q.hasAuth)).toBe(true);
   });
+
+  it('R71: with --base in a git repository, a node_modules left by an install is not taken as committed', async () => {
+    const r = await start([{ name: `${S}sh`, version: '1.0.0', files: { 'index.js': '1' } }]);
+    const dir = newDir('r71');
+    const lock = `lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      '${S}sh':\n        specifier: 1.0.0\n        version: 1.0.0\npackages:\n  '${S}sh@1.0.0':\n    resolution: {integrity: ${r.dist(`${S}sh`, '1.0.0').integrity}}\nsnapshots:\n  '${S}sh@1.0.0': {}\n`;
+    const git = gitInit(dir);
+    write(dir, { 'package.json': `{"name":"${S}root","private":true,"dependencies":{"${S}sh":"1.0.0"}}`, 'pnpm-lock.yaml': lock, '.npmrc': `registry=${r.url}\n` });
+    git('add', '.');
+    git('commit', '-q', '-m', 'base');
+    write(dir, { [`node_modules/.pnpm/${S.slice(0, -1)}+sh@1.0.0/node_modules/${S}sh/package.json`]: `{"name":"${S}sh","scripts":{"postinstall":"x"}}` });
+    const quiet = await run(['check', '--base', 'HEAD', '--format', 'json'], { cwd: dir });
+    expect(validateReport(JSON.parse(quiet.out)).findings).toEqual([]);
+    git('add', '-A');
+    git('commit', '-q', '-m', 'head');
+    const flagged = await run(['check', '--base', 'HEAD~1', '--format', 'json'], { cwd: dir });
+    expect(validateReport(JSON.parse(flagged.out)).findings.map((f) => [f.kind, f.name])).toEqual([['UNVERIFIABLE', `${S}sh`]]);
+  });
 });
 
 describe('approve / revoke', () => {

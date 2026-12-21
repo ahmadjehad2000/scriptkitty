@@ -37,7 +37,7 @@ import { renderJson } from './report/json.js';
 import { sanitizeText } from './report/sanitize.js';
 import { guardLine, renderText } from './report/text.js';
 import { fsExists, fsReader, MAX_FILE_BYTES, type ReadFile } from './util/fsread.js';
-import { gitReader } from './util/git.js';
+import { gitHeadReader, gitReader } from './util/git.js';
 import { quoteClip } from './util/lines.js';
 import { VERSION } from './version.js';
 
@@ -311,12 +311,15 @@ async function check(io: Io, a: Args, deps: Deps): Promise<number> {
     ]);
   }
   const client = await makeClient(io, a, projectRead, deps);
+  // R71: committed artifacts (compared only against a base) are read from the head commit inside a git repository
+  const committed = base === undefined ? undefined : await gitHeadReader(io.cwd);
   const report = await runCheck({
     head,
     headExists,
     client,
     machine: await machineConfig(io),
     ...(base !== undefined ? { base: base.read, baseExists: base.exists } : {}),
+    ...(committed !== undefined ? { headCommitted: committed.read } : {}),
     ...(lockfile !== undefined ? { lockfile } : {}),
     deep: bool(a, 'deep'),
   });

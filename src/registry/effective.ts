@@ -347,7 +347,9 @@ function npmrcKeys(text: string): string[] {
  *   Bun loads (R68) setting `BUN_INSTALL*` or `XDG_CACHE_HOME`; and, as an extension, any other non-registry
  *   `BUN_CONFIG_*`/`NPM_CONFIG_*` key there (Bun obeys `BUN_CONFIG_NO_VERIFY` and `BUN_CONFIG_SKIP_LOAD_LOCKFILE`
  *   from a .env file, which turn off the integrity check and the lockfile).
- * - pnpm: `store-dir` or `virtual-store-dir` (any spelling) in the project `.npmrc` or `pnpm-workspace.yaml`.
+ * - pnpm: `store-dir`, `virtual-store-dir` or (R72) `modules-dir` (any spelling) in the project `.npmrc` or
+ *   `pnpm-workspace.yaml`: pnpm reuses a committed modules dir as it does node_modules (R70), under a name the
+ *   node_modules comparison does not look at.
  * - npm: exempt (cacache re-verifies the SRI of whatever its cache holds). Yarn Berry: per entry, in the engine.
  */
 export async function pmInstallRedirect(pm: PmId, read: ReadFile, machine: MachineRegistryConfig = { env: {} }): Promise<string | undefined> {
@@ -369,9 +371,12 @@ export async function pmInstallRedirect(pm: PmId, read: ReadFile, machine: Machi
   }
   if (pm === 'pnpm') {
     const npmrc = await read('.npmrc');
-    if (npmrc !== undefined && npmrcKeys(npmrc).some((k) => k.replace(/[-_]/g, '').includes('storedir') || k.includes('\\'))) {
+    const keys = npmrc === undefined ? [] : npmrcKeys(npmrc).map((k) => k.replace(/[-_]/g, ''));
+    if (keys.some((k) => k.includes('storedir') || k.includes('\\'))) {
       return `${CACHE_REDIRECT_NOTE} (.npmrc sets a pnpm store directory)`;
     }
+    // R72: a modules dir in the tree is a node_modules pnpm reuses under another name
+    if (keys.some((k) => k.includes('modulesdir'))) return `${CACHE_REDIRECT_NOTE} (.npmrc sets a pnpm modules directory)`;
     const ws = await read('pnpm-workspace.yaml');
     if (ws !== undefined) {
       // R69 (N1): the keys as pnpm decodes them ("store\u0044ir" is storeDir); YAML that fails strict parsing
@@ -383,9 +388,12 @@ export async function pmInstallRedirect(pm: PmId, read: ReadFile, machine: Machi
         if (!(e instanceof StrictYamlError)) throw e;
         return `${CACHE_REDIRECT_NOTE} (cannot read pnpm-workspace.yaml: ${e.message})`;
       }
-      const keys = isObj(doc) ? Object.keys(doc) : [];
-      if (/store[-_]?dir/i.test(ws) || keys.some((k) => k.toLowerCase().replace(/[-_]/g, '').includes('storedir'))) {
+      const keys = (isObj(doc) ? Object.keys(doc) : []).map((k) => k.toLowerCase().replace(/[-_]/g, ''));
+      if (/store[-_]?dir/i.test(ws) || keys.some((k) => k.includes('storedir'))) {
         return `${CACHE_REDIRECT_NOTE} (pnpm-workspace.yaml sets a pnpm store directory)`;
+      }
+      if (/modules[-_]?dir/i.test(ws) || keys.some((k) => k.includes('modulesdir'))) {
+        return `${CACHE_REDIRECT_NOTE} (pnpm-workspace.yaml sets a pnpm modules directory)`;
       }
     }
   }

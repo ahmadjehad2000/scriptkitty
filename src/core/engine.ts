@@ -16,6 +16,8 @@
  * - Local shadows (R51/R52): an entry whose `localShadow` directory has a package.json in the same tree as
  *   its lockfile (head tree for head, base tree for base), matched as macOS and Windows match names,
  *   becomes a `file` entry before anything else.
+ * - Committed artifacts (R67c/R67d/R70, with a base only): read from the head commit (`headCommitted`, R71) when
+ *   given, so an install run before scriptkitty or a restored cache does not count as committed.
  */
 import * as path from 'node:path';
 import { readApprovals } from '../approvals/index.js';
@@ -58,6 +60,13 @@ export interface CheckOptions {
   deep?: boolean;
   /** R57: env and user config the package managers read too (default: none). */
   machine?: MachineRegistryConfig;
+  /**
+   * R71: the head commit's tree (git objects), which the committed-artifact scans (Yarn Berry install folders,
+   * committed node_modules) read instead of `head`, so what an install or a restored CI cache left in the working
+   * tree does not count as committed. Used only when it holds every head lockfile byte for byte (it is the commit
+   * checked out); otherwise, and by default, the scans read `head`.
+   */
+  headCommitted?: ReadFile;
 }
 
 export interface InitOptions {
@@ -912,6 +921,23 @@ function analyzeBase(
   );
 }
 
+/** R71: the tree the committed-artifact scans read: the head commit when it holds the head lockfiles as read. */
+async function committedTree(o: CheckOptions, h: HeadState): Promise<ReadFile> {
+  const c = o.headCommitted;
+  if (c === undefined) return o.head;
+  for (const l of h.lockfiles) {
+    let same: boolean;
+    try {
+      same = (await c(l.path)) === (await o.head(l.path));
+    } catch (e) {
+      if (!(e instanceof UsageError)) throw e;
+      same = false;
+    }
+    if (!same) return o.head;
+  }
+  return c;
+}
+
 const uniqueIds = (pkgs: ResolvedPackage[]): number => new Set(pkgs.map((p) => `${p.name}@${p.version}`)).size;
 
 export async function runCheck(o: CheckOptions): Promise<Report> {
@@ -926,9 +952,12 @@ export async function runCheck(o: CheckOptions): Promise<Report> {
   }
   // R67b: Berry's committed-artifact rules need a base; without one the lockfile alone decides (as for approve
   // and init, so their pins match)
-  if (o.base !== undefined) h.pkgs = await applyBerryCache(h.pkgs, h.lockfiles, o.head, o.base);
-  // R70: so do committed node_modules trees, for every package manager but npm
-  if (o.base !== undefined) h.pkgs = await applyCommittedNodeModules(h.pkgs, h.lockfiles, o.head, o.base);
+  if (o.base !== undefined) {
+    const committed = await committedTree(o, h);
+    h.pkgs = await applyBerryCache(h.pkgs, h.lockfiles, committed, o.base);
+    // R70: so do committed node_modules trees, for every package manager but npm
+    h.pkgs = await applyCommittedNodeModules(h.pkgs, h.lockfiles, committed, o.base);
+  }
   const deepFor = approvedDeep(o.deep === true, h.pins, approvals);
   const analyzed = await analyzeHead(h.pkgs, o.client, deepFor);
   const base = basePkgs === undefined ? undefined : await analyzeBase(basePkgs, analyzed, h.pins, o.client, deepFor);

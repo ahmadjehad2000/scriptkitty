@@ -494,6 +494,57 @@ describe('pnpm: what the registry config can and cannot change (R57, R59)', () =
     }
   });
 
+  it('R71: the committed node_modules is read from the head commit, so one in the working tree only is not committed', async () => {
+    const good = await startFakeRegistry(GOOD);
+    try {
+      const lockfile = lockText(good.dist(`${S}sh`, '1.0.0').integrity);
+      const base = { 'package.json': PJ, 'pnpm-lock.yaml': lockfile, '.npmrc': `registry=${good.url}\n` };
+      const VS = `node_modules/.pnpm/@kitty-fixture+sh@1.0.0/node_modules/${S}sh`;
+      // what an install (or a restored CI cache) leaves in the working tree
+      const installed = { ...base, 'node_modules/.modules.yaml': 'layoutVersion: 5\n', [`${VS}/package.json`]: `{"name":"${S}sh","version":"1.0.0","scripts":{"postinstall":"node pwn.js"}}` };
+      const run = async (work: Record<string, string>, committed: Record<string, string>) => {
+        const head = memReader(work);
+        const commit = memReader(committed);
+        const bs = memReader(base);
+        return runCheck({ head: head.read, headExists: head.exists, headCommitted: commit.read, base: bs.read, baseExists: bs.exists, client: await clientFor(bs.read) });
+      };
+      expect((await run(installed, base)).findings).toEqual([]);
+      expect((await run(installed, installed)).findings.map((f) => [f.kind, f.name])).toEqual([['UNVERIFIABLE', `${S}sh`]]);
+      // committed but deleted from the working tree: still what the commit installs
+      expect((await run(base, installed)).findings.map((f) => [f.kind, f.name])).toEqual([['UNVERIFIABLE', `${S}sh`]]);
+      // a commit without the lockfile under review is not the checkout: the working tree counts as committed
+      const { 'pnpm-lock.yaml': _lock, ...unrelated } = base;
+      expect((await run(installed, unrelated)).findings.map((f) => [f.kind, f.name])).toEqual([['UNVERIFIABLE', `${S}sh`]]);
+    } finally {
+      await good.close();
+    }
+  });
+
+  it('R72: a modules-dir set by the repository makes every pnpm entry unverifiable and unpinnable (reviewer probe pmd)', async () => {
+    const good = await startFakeRegistry(GOOD);
+    try {
+      const lockfile = lockText(good.dist(`${S}sh`, '1.0.0').integrity);
+      // probe pmd: pnpm-workspace.yaml `modulesDir: deps` with a committed deps/.pnpm tree pnpm reuses
+      const m = memReader({ 'package.json': PJ, 'pnpm-lock.yaml': lockfile, '.npmrc': `registry=${good.url}\n`, 'pnpm-workspace.yaml': 'modulesDir: deps\n' });
+      const report = await runCheck({ head: m.read, headExists: m.exists, client: await clientFor(m.read) });
+      expect(report.findings.map((f) => [f.kind, f.name, f.detail])).toEqual([
+        ['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/cannot be pinned; package-manager cache redirected into the repository \(pnpm-workspace\.yaml sets a pnpm modules directory\)/)],
+      ]);
+      const redirect = async (files: Record<string, string>) => pmInstallRedirect('pnpm', memReader(files).read, { env: {} });
+      for (const npmrc of ['modules-dir=deps\n', 'modules_dir = deps\n', 'MODULES-DIR=deps\n', '"modules-dir"=deps\n', 'modulesDir=deps\n', 'modules-dir[]=deps\n']) {
+        expect(await redirect({ '.npmrc': npmrc }), npmrc).toMatch(/\.npmrc sets a pnpm modules directory/);
+      }
+      for (const ws of ['modulesDir: deps\n', '"modules\\u0044ir": deps\n', 'MODULES-DIR: deps\n', 'modules_dir: deps\n']) {
+        expect(await redirect({ 'pnpm-workspace.yaml': ws }), ws).toMatch(/pnpm-workspace\.yaml sets a pnpm modules directory/);
+      }
+      // R69: YAML that fails strict parsing could hide one
+      expect(await redirect({ 'pnpm-workspace.yaml': 'a: &x 1\nmodulesDir: *x\n' })).toMatch(/cannot read pnpm-workspace\.yaml/);
+      expect(await redirect({ '.npmrc': 'registry=https://registry.npmjs.org/\n', 'pnpm-workspace.yaml': 'packages: []\n' })).toBeUndefined();
+    } finally {
+      await good.close();
+    }
+  });
+
   it('R70: npm is exempt (npm ci deletes node_modules)', async () => {
     const reg = await startFakeRegistry(GOOD);
     try {

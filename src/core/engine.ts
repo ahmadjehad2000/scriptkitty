@@ -26,6 +26,7 @@ import { hasSri } from '../registry/integrity.js';
 import { pmInstallRedirect, pmRegistryFor, pmTarballUrl, sameRegistry, underRegistry, type MachineRegistryConfig, type RegistryOf } from '../registry/effective.js';
 import type { DirEntry, ReadFile } from '../util/fsread.js';
 import { quoteClip } from '../util/lines.js';
+import { isObj, parseStrictYaml } from '../util/yamlstrict.js';
 import { VERSION } from '../version.js';
 import { diff } from './diff.js';
 import { analyzeAll } from './fingerprinter.js';
@@ -307,6 +308,94 @@ async function applyInstallRedirects(
   });
 }
 
+/**
+ * R67 (Yarn Berry): Yarn installs a registry entry from its cache zip when one is there, checked against the
+ * lockfile checksum only, never against the registry scriptkitty fingerprints. A head yarn-berry registry entry
+ * is therefore UNVERIFIABLE (a `tarball` whose ref is its locator; the source pin binds the checksum, R58) when
+ * - a base yarn-berry entry has the same locator (name, version and URL) but none has its checksum (contentId):
+ *   the bytes changed under an unchanged version; or
+ * - no base entry has its locator, and the head's cache folder (`cacheFolder` in the head .yarnrc.yml, default
+ *   `.yarn/cache`) holds a zip named for the package: a committed cache entry, which Yarn installs as it is.
+ * A cache folder that cannot be listed (an interpolated or absolute path, a tree without listings) counts as
+ * holding one. Without a cache folder there is nothing for the second rule to find.
+ */
+async function applyBerryCache(
+  pkgs: ResolvedPackage[],
+  lockfiles: { path: string; adapter: LockfileAdapter }[],
+  read: ReadFile,
+  base: ResolvedPackage[] | undefined,
+): Promise<ResolvedPackage[]> {
+  const berry = new Set(lockfiles.filter((l) => l.adapter.pm === 'yarn-berry').map((l) => l.path));
+  if (berry.size === 0) return pkgs;
+  const locator = (p: ResolvedPackage): string => JSON.stringify([p.name, p.version, p.resolved ?? null]);
+  const baseIds = new Map<string, Set<string | undefined>>();
+  for (const p of base ?? []) {
+    if (p.source !== 'registry' && p.source !== 'tarball') continue;
+    const k = locator(p);
+    const ids = baseIds.get(k) ?? new Set<string | undefined>();
+    ids.add(p.contentId);
+    baseIds.set(k, ids);
+  }
+  let zips: Promise<string[] | 'unknown'> | undefined;
+  const cacheFolder = berryCacheFolder(read);
+  const listZips = (): Promise<string[] | 'unknown'> =>
+    (zips ??= cacheFolder.then(async (dir) => {
+      if (dir === 'unknown' || read.list === undefined) return 'unknown';
+      let ents: DirEntry[] | undefined;
+      try {
+        ents = await read.list(dir);
+      } catch (e) {
+        if (!(e instanceof UsageError)) throw e;
+        return 'unknown';
+      }
+      return (ents ?? []).filter((d) => d.name.toLowerCase().endsWith('.zip')).map((d) => d.name.toLowerCase());
+    }));
+  const out: ResolvedPackage[] = [];
+  for (const pkg of pkgs) {
+    if (!berry.has(pkg.lockfile) || pkg.source !== 'registry') {
+      out.push(pkg);
+      continue;
+    }
+    const ids = baseIds.get(locator(pkg));
+    let note: string | undefined;
+    if (ids !== undefined) {
+      if (!ids.has(pkg.contentId)) note = `its Yarn checksum ${quoteClip(pkg.contentId ?? '(none)')} differs from the base entry of the same version: Yarn installs the cache zip that checksum names, which scriptkitty cannot compare with the registry`;
+    } else {
+      const z = await listZips();
+      const slug = `${pkg.name.replace('/', '-').toLowerCase()}-`;
+      const dir = await cacheFolder;
+      if (z === 'unknown') note = `Yarn may install a committed cache zip for it (its cache folder cannot be listed)`;
+      else if (z.some((n) => n.startsWith(slug))) note = `a committed Yarn cache zip for it is in ${quoteClip(dir as string)}: Yarn installs that zip, not the registry tarball`;
+    }
+    if (note === undefined) {
+      out.push(pkg);
+      continue;
+    }
+    out.push({ ...pkg, source: 'tarball', resolved: pkg.resolved ?? `${pkg.name}@npm:${pkg.version}`, registryNote: note });
+  }
+  return out;
+}
+
+/** Yarn Berry's cache folder in the tree, relative to its root: `cacheFolder` from .yarnrc.yml or `.yarn/cache`. */
+async function berryCacheFolder(read: ReadFile): Promise<string | 'unknown'> {
+  const text = await read('.yarnrc.yml');
+  if (text === undefined) return '.yarn/cache';
+  let doc: unknown;
+  try {
+    doc = parseStrictYaml(text, { failsafe: true, yarnSubset: true, sequences: true, singleQuotes: true });
+  } catch {
+    return 'unknown';
+  }
+  if (doc === null || doc === undefined || doc === '') return '.yarn/cache';
+  if (!isObj(doc)) return 'unknown';
+  const v = doc['cacheFolder'];
+  if (v === undefined) return '.yarn/cache';
+  if (typeof v !== 'string' || v.includes('$') || v.startsWith('/') || v.includes('\\') || /^[A-Za-z]:/.test(v)) return 'unknown';
+  const parts = v.split('/').filter((x) => x !== '' && x !== '.');
+  if (parts.some((x) => x === '..')) return 'unknown';
+  return parts.join('/');
+}
+
 const pmsOf = (ls: { adapter: LockfileAdapter }[]): PmId[] => [...new Set(ls.map((l) => l.adapter.pm))];
 
 const baseLockfileError = (e: unknown): unknown => (e instanceof LockfileError ? new LockfileError(`base ref: ${e.message}`) : e);
@@ -316,7 +405,7 @@ const baseLockfileError = (e: unknown): unknown => (e instanceof LockfileError ?
  * pooled; diff matches by name), so a lockfile or PM switch does not empty the base. No lockfile at
  * all → empty base; a binary-only bun.lockb is skipped (its PM contributes nothing). With `lockfile`, the base's lockfile at that path is used when it has one.
  */
-async function loadBase(o: CheckOptions, base: ReadFile, h: HeadState): Promise<{ pkgs: ResolvedPackage[]; approvals: PmApproval[] }> {
+async function loadBase(o: CheckOptions, base: ReadFile, h: HeadState): Promise<{ pkgs: ResolvedPackage[]; approvals: PmApproval[]; pmOf: Map<string, PmId> }> {
   const exists = o.baseExists ?? (async (rel: string) => (await base(rel)) !== undefined);
   let found: Awaited<ReturnType<typeof detectLockfiles>>;
   try {
@@ -342,8 +431,9 @@ async function loadBase(o: CheckOptions, base: ReadFile, h: HeadState): Promise<
     throw baseLockfileError(e);
   }
   pkgs = await resolveLocalShadows(pkgs, base);
+  const pmOf = new Map(found.map((l) => [l.path, l.adapter.pm] as const));
   try {
-    return { pkgs, approvals: await readApprovals(pmsOf(h.lockfiles), base) };
+    return { pkgs, approvals: await readApprovals(pmsOf(h.lockfiles), base), pmOf };
   } catch (e) {
     throw e instanceof UsageError ? new UsageError(`base ref: ${e.message}`) : e;
   }
@@ -406,12 +496,15 @@ export async function runCheck(o: CheckOptions): Promise<Report> {
   const h = await loadHead(o);
   let approvals = h.approvals;
   let basePkgs: ResolvedPackage[] | undefined;
+  let baseBerry: ResolvedPackage[] | undefined;
   if (o.base !== undefined) {
     const b = await loadBase(o, o.base, h);
     basePkgs = b.pkgs;
+    baseBerry = b.pkgs.filter((p) => b.pmOf.get(p.lockfile) === 'yarn-berry');
     // R36: a PR cannot approve its own install scripts; only approvals the base already had count.
     approvals = h.approvals.filter((a) => b.approvals.some((x) => x.name === a.name && x.pm === a.pm));
   }
+  h.pkgs = await applyBerryCache(h.pkgs, h.lockfiles, o.head, baseBerry);
   const deepFor = approvedDeep(o.deep === true, h.pins, approvals);
   const analyzed = await analyzeHead(h.pkgs, o.client, deepFor);
   const base = basePkgs === undefined ? undefined : await analyzeBase(basePkgs, analyzed, h.pins, o.client, deepFor);
@@ -450,6 +543,7 @@ export interface AnalyzeNamesOptions {
  */
 export async function analyzeNames(o: AnalyzeNamesOptions): Promise<{ analyzed: Analyzed[]; pins: PinFile }> {
   const h = await loadHead(o);
+  h.pkgs = await applyBerryCache(h.pkgs, h.lockfiles, o.head, undefined);
   const want = new Set(o.names);
   const analyzed = await analyzeHead(
     h.pkgs.filter((p) => want.has(p.name)),
@@ -469,6 +563,7 @@ export async function analyzeNames(o: AnalyzeNamesOptions): Promise<{ analyzed: 
  */
 export async function runInit(o: InitOptions): Promise<{ pins: PinFile; pending: Analyzed[] }> {
   const h = await loadHead(o);
+  h.pkgs = await applyBerryCache(h.pkgs, h.lockfiles, o.head, undefined);
   const analyzed = await analyzeHead(h.pkgs, o.client, approvedDeep(o.deep === true, h.pins, h.approvals));
   const approved = new Set(h.approvals.map((a) => a.name));
   let pins = h.pins;

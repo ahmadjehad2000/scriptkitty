@@ -530,6 +530,54 @@ describe('yarn berry: the registry Yarn fetches from (R57) and what it verifies 
     }
   });
 
+  it('R67: a registry entry whose checksum drifted from the base entry of the same locator is unverifiable (pinnable by checksum)', async () => {
+    const good = await startFakeRegistry(GOOD);
+    try {
+      const base = tree({ 'yarn.lock': shLock(), '.yarnrc.yml': rc(good.url) });
+      const run = async (headLock: string, extra: Record<string, string> = {}) => {
+        const head = tree({ 'yarn.lock': headLock, '.yarnrc.yml': rc(good.url), ...extra });
+        return runCheck({ head: head.read, headExists: head.exists, base: base.read, baseExists: base.exists, client: await clientFor(base.read) });
+      };
+      // same locator, same checksum: a registry entry as before
+      expect((await run(shLock())).findings).toEqual([]);
+      // same locator, another checksum: Yarn installs the zip that checksum names (e.g. a committed cache zip)
+      const drift = await run(shLock(undefined, '10c0/bbbb'));
+      expect(drift.findings.map((f) => [f.kind, f.name, f.detail])).toEqual([
+        ['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/^tarball dependency: not pinned; .*checksum .*differs from the base/)],
+      ]);
+      // pinnable: the pin binds the checksum Yarn verifies
+      const pins = JSON.stringify({ version: 1, registry: {}, sources: { [`${S}sh`]: { source: 'tarball', ref: `${S}sh@npm:1.0.0`, contentId: '10c0/bbbb' } } });
+      expect((await run(shLock(undefined, '10c0/bbbb'), { 'scriptkitty.lock.json': pins })).findings).toEqual([]);
+    } finally {
+      await good.close();
+    }
+  });
+
+  it('R67: a new registry entry with a committed cache zip in the cache folder is unverifiable', async () => {
+    const good = await startFakeRegistry(GOOD);
+    try {
+      const zip = `.yarn/cache/@kitty-fixture-sh-npm-1.0.0-0123456789-aaaa.zip`;
+      const run = async (files: Record<string, string>, withBase = false) => {
+        const head = tree({ 'yarn.lock': shLock(), '.yarnrc.yml': rc(good.url), ...files });
+        const base = tree({ 'yarn.lock': shLock(), '.yarnrc.yml': rc(good.url) });
+        return runCheck({ head: head.read, headExists: head.exists, ...(withBase ? { base: base.read, baseExists: base.exists } : {}), client: await clientFor(head.read) });
+      };
+      expect((await run({})).findings).toEqual([]);
+      expect((await run({ '.yarn/cache/other-npm-1.0.0-0123456789-aaaa.zip': 'z' })).findings).toEqual([]);
+      const committed = await run({ [zip]: 'z' });
+      expect(committed.findings.map((f) => [f.kind, f.name, f.detail])).toEqual([
+        ['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/committed Yarn cache zip .*\.yarn\/cache/)],
+      ]);
+      // cacheFolder from the head .yarnrc.yml
+      const moved = await run({ '.yarnrc.yml': `${rc(good.url)}cacheFolder: ./deps\n`, 'deps/@kitty-fixture-sh-npm-1.0.0-0123456789-aaaa.zip': 'z' });
+      expect(moved.findings.map((f) => f.kind)).toEqual(['UNVERIFIABLE']);
+      // with a base entry of the same locator and checksum, the zip was already there: unchanged
+      expect((await run({ [zip]: 'z' }, true)).findings).toEqual([]);
+    } finally {
+      await good.close();
+    }
+  });
+
   it('C3: a source pin covers the checksum Yarn verifies; a changed checksum is no longer pinned', async () => {
     const url = 'https://cdn.invalid/sh-1.0.0.tgz';
     const lockText = (checksum: string) => entry(`${S}sh@${url}`, `${S}sh@${url}`, { extra: `  checksum: ${checksum}\n` }) + ROOT;

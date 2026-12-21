@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { constants as fsConstants, mkdir, open, rename, rm, writeFile, type FileHandle } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -23,14 +23,33 @@ export function createFsCache(dir: string, maxBytes = 200 * 1024 * 1024): Cache 
   return {
     async get(key) {
       const file = join(dir, sha256Hex(key));
+      let fh: FileHandle | undefined;
       try {
-        if ((await stat(file)).size > maxBytes) {
+        // One handle for check and read: no stat-then-read race. O_NOFOLLOW (where the platform
+        // has it) refuses a planted symlink (to /dev/zero, another file...); O_NONBLOCK keeps a
+        // planted FIFO from blocking the open. Anything but a regular file is then a miss.
+        const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+        fh = await open(file, flags);
+        const st = await fh.stat();
+        if (!st.isFile()) return undefined;
+        if (st.size > maxBytes) {
+          await fh.close();
+          fh = undefined;
           await rm(file, { force: true });
           return undefined;
         }
-        return new Uint8Array(await readFile(file));
+        const buf = new Uint8Array(st.size);
+        let off = 0;
+        while (off < buf.length) {
+          const { bytesRead } = await fh.read(buf, off, buf.length - off, off);
+          if (bytesRead === 0) return undefined; // truncated underneath us
+          off += bytesRead;
+        }
+        return buf;
       } catch {
         return undefined;
+      } finally {
+        await fh?.close().catch(() => undefined);
       }
     },
     async put(key, data) {

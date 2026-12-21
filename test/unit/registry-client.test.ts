@@ -1,4 +1,5 @@
-import { mkdtemp, readdir, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -384,6 +385,25 @@ describe('fs cache', () => {
     expect(await c.get('k')).toBeUndefined();
     expect(await readdir(base)).toEqual([]);
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'treats a symlink (e.g. to /dev/zero), a directory or a non-file as a miss without hanging',
+    async () => {
+      const base = await mkdtemp(join(tmpdir(), 'kitty-cache-'));
+      dirs.push(base);
+      const c = createFsCache(base, 1024);
+      await symlink('/dev/zero', join(base, sha256Hex('zero')));
+      await writeFile(join(base, 'real'), new Uint8Array([1, 2]));
+      await symlink(join(base, 'real'), join(base, sha256Hex('link')));
+      await mkdir(join(base, sha256Hex('dir')));
+      expect(await c.get('zero')).toBeUndefined();
+      expect(await c.get('link')).toBeUndefined();
+      expect(await c.get('dir')).toBeUndefined();
+      execFileSync('mkfifo', [join(base, sha256Hex('fifo'))]);
+      expect(await c.get('fifo')).toBeUndefined();
+    },
+    5000,
+  );
 
   it('writes atomically under sha256(key), dir mode 0700, no temp leftovers', async () => {
     const base = await mkdtemp(join(tmpdir(), 'kitty-cache-'));

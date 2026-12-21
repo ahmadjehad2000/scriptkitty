@@ -168,18 +168,39 @@ describe('check', () => {
     expect(res.err).toContain('fetch-depth: 0');
   });
 
-  it('--format json passes validateReport; sarif/gitlab not yet supported; others unknown', async () => {
+  it('--format json passes validateReport; unknown formats exit 2', async () => {
     const { r, dir } = await gitScenario('approved-launched-file-changed');
     const res = await run(['check', '--base', 'HEAD', '--format=json', ...reg(r)], { cwd: dir });
     expect(res.code).toBe(0);
     const report = validateReport(JSON.parse(res.out));
     expect(report.summary.changed).toBe(1);
-    for (const f of ['sarif', 'gitlab']) {
-      const x = await run(['check', '--format', f, ...reg(r)], { cwd: dir });
-      expect(x.code).toBe(2);
-      expect(x.err).toContain('not yet supported');
+    const x = await run(['check', '--format', 'xml', ...reg(r)], { cwd: dir });
+    expect(x.code).toBe(2);
+    expect(x.err).toContain('expected text, json, sarif or gitlab');
+  });
+
+  it('--format sarif and --format gitlab render the same findings, and the exit code does not depend on the format', async () => {
+    const { r, dir } = await gitScenario('approved-launched-file-changed');
+    const json = validateReport(JSON.parse((await run(['check', '--base', 'HEAD', '--format', 'json', ...reg(r)], { cwd: dir })).out));
+    expect(json.findings.length).toBeGreaterThan(0);
+    for (const failOn of [[], ['--fail-on']]) {
+      const codes = new Set<number>();
+      for (const f of ['text', 'json', 'sarif', 'gitlab']) codes.add((await run(['check', '--base', 'HEAD', '--format', f, ...failOn, ...reg(r)], { cwd: dir })).code);
+      expect([...codes]).toEqual([failOn.length === 0 ? 0 : 1]);
     }
-    expect((await run(['check', '--format', 'xml', ...reg(r)], { cwd: dir })).code).toBe(2);
+    const sarif = await run(['check', '--base', 'HEAD', '--format=sarif', ...reg(r)], { cwd: dir });
+    const s = JSON.parse(sarif.out);
+    expect(s.version).toBe('2.1.0');
+    expect(s.runs[0].results.map((x: { ruleId: string }) => x.ruleId)).toEqual(json.findings.map((f) => f.kind));
+    expect(s.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri).toBe('package-lock.json');
+    const gl = await run(['check', '--base', 'HEAD', '--format', 'gitlab', ...reg(r)], { cwd: dir });
+    const g = JSON.parse(gl.out) as { check_name: string; fingerprint: string; location: { path: string } }[];
+    expect(g.map((x) => x.check_name)).toEqual(json.findings.map((f) => f.kind));
+    expect(g[0]!.location.path).toBe('package-lock.json');
+    expect(new Set(g.map((x) => x.fingerprint)).size).toBe(g.length);
+    const out = await run(['check', '--base', 'HEAD', '--format', 'sarif', '--output', 'r.sarif', ...reg(r)], { cwd: dir });
+    expect(out.out).toBe('');
+    expect(JSON.parse(readFileSync(join(dir, 'r.sarif'), 'utf8')).version).toBe('2.1.0');
   });
 
   it('--output writes the report to a file (mode 0644) and nothing to stdout', async () => {

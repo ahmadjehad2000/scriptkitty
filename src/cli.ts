@@ -33,7 +33,9 @@ import { defaultCacheDir, createFsCache } from './registry/cache.js';
 import { createRegistryClient, type ClientOptions, type RegistryClient } from './registry/client.js';
 import { loadRegistryConfigFromDisk, readUserNpmrc, userNpmrcFile, type RegistryConfig } from './registry/config.js';
 import type { MachineRegistryConfig } from './registry/effective.js';
+import { renderGitlab } from './report/gitlab.js';
 import { renderJson } from './report/json.js';
+import { renderSarif } from './report/sarif.js';
 import { sanitizeText } from './report/sanitize.js';
 import { guardLine, renderText } from './report/text.js';
 import { fsExists, fsReader, MAX_FILE_BYTES, type ReadFile } from './util/fsread.js';
@@ -87,7 +89,7 @@ check options:
                             scripts only warn (PENDING, not in the default --fail-on set)
   --base-lockfile <path>    compare against a lockfile on disk; it has no base approvals, so
                             package-manager approvals are ignored
-  --format text|json        output format (default text)
+  --format text|json|sarif|gitlab  output format (default text)
   --fail-on[=list]          exit 1 on these findings: changed,new,unverifiable,pending,incomplete,
                             any, none (bare: changed,new,unverifiable); incomplete analysis exits 3
   --lockfile <path>         analyse only this detected lockfile
@@ -277,8 +279,9 @@ async function baseLockfileReader(
 
 async function check(io: Io, a: Args, deps: Deps): Promise<number> {
   const format = str(a, 'format') ?? 'text';
-  if (format === 'sarif' || format === 'gitlab') throw new UsageError(`format not yet supported: ${format}`);
-  if (format !== 'text' && format !== 'json') throw new UsageError(`unknown format ${q(format)}; expected text or json`);
+  if (!['text', 'json', 'sarif', 'gitlab'].includes(format)) {
+    throw new UsageError(`unknown format ${q(format)}; expected text, json, sarif or gitlab`);
+  }
   const failOn = parseFailOn(a.flags.get('fail-on'));
   const baseRef = str(a, 'base');
   const baseFile = str(a, 'base-lockfile');
@@ -325,7 +328,14 @@ async function check(io: Io, a: Args, deps: Deps): Promise<number> {
     deep: bool(a, 'deep'),
   });
   const color = output === undefined && io.isTTY === true && !io.env['NO_COLOR'];
-  const text = format === 'json' ? renderJson(report) : renderText(report, { color });
+  const text =
+    format === 'json'
+      ? renderJson(report)
+      : format === 'sarif'
+        ? renderSarif(report)
+        : format === 'gitlab'
+          ? renderGitlab(report)
+          : renderText(report, { color });
   if (output === undefined || outAbs === undefined) io.stdout(text);
   else await atomicWrite(path.dirname(outAbs), path.basename(outAbs), text, `--output ${q(output)}`);
   return exitCode(report.findings, failOn);

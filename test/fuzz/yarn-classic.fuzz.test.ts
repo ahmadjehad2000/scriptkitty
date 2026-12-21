@@ -20,21 +20,21 @@ const piece = fc.constantFrom(
 );
 
 describe('yarn classic fuzz', () => {
-  it('arbitrary text after the header throws only LockfileError', () => {
-    fc.assert(fc.property(fc.string({ maxLength: 300 }), (s) => attempt(H + s)), { numRuns: 500 });
+  it('arbitrary text after the header throws only LockfileError', async () => {
+    await fc.assert(fc.property(fc.string({ maxLength: 300 }), (s) => attempt(H + s)), { numRuns: 500 });
   });
 
-  it('arbitrary text with or without a header throws only LockfileError', () => {
-    fc.assert(fc.property(fc.string({ unit: 'binary', maxLength: 200 }), (s) => attempt(s)), { numRuns: 300 });
+  it('arbitrary text with or without a header throws only LockfileError', async () => {
+    await fc.assert(fc.property(fc.string({ unit: 'binary', maxLength: 200 }), (s) => attempt(s)), { numRuns: 300 });
   });
 
-  it('token soup in lockfile shape throws only LockfileError', () => {
-    fc.assert(fc.property(fc.array(piece, { maxLength: 60 }), (ps) => attempt(H + ps.join(''))), { numRuns: 800 });
+  it('token soup in lockfile shape throws only LockfileError', async () => {
+    await fc.assert(fc.property(fc.array(piece, { maxLength: 60 }), (ps) => attempt(H + ps.join(''))), { numRuns: 800 });
   });
 
-  it('mutated valid entries throw only LockfileError', () => {
+  it('mutated valid entries throw only LockfileError', async () => {
     const valid = `${H}"@kitty-fixture/x@^1", "@kitty-fixture/x@~1.2":\n  version "1.0.0"\n  resolved "https://r.example/@kitty-fixture/x/-/x-1.0.0.tgz#0123456789abcdef0123456789abcdef01234567"\n  integrity sha512-AAAA\n  dependencies:\n    "@kitty-fixture/y" "^1"\n`;
-    fc.assert(
+    await fc.assert(
       fc.property(fc.nat(valid.length), fc.nat(5), fc.string({ maxLength: 4 }), (at, del, ins) => attempt(valid.slice(0, at) + ins + valid.slice(at + del))),
       { numRuns: 800 },
     );

@@ -91,9 +91,9 @@ const line = fc.oneof(
 const doc = fc.array(line, { maxLength: 14 }).map((ls) => H + ls.join(''));
 
 describe('yarn classic differential fuzz (R49 oracle: yarn 1.22.22)', () => {
-  it('generated documents: accepted means yarn reads the same, natively', () => {
+  it('generated documents: accepted means yarn reads the same, natively', async () => {
     let accepted = 0;
-    fc.assert(
+    await fc.assert(
       fc.property(doc, (t) => {
         if (check(t)) accepted++;
       }),
@@ -102,10 +102,10 @@ describe('yarn classic differential fuzz (R49 oracle: yarn 1.22.22)', () => {
     expect(accepted).toBeGreaterThan(50);
   });
 
-  it('single-character mutations of a valid file', () => {
+  it('single-character mutations of a valid file', async () => {
     const valid = `${H}"@kitty-fixture/x@^1", "@kitty-fixture/x@~1.2":\n  version "1.0.0"\n  resolved "https://r.example/@kitty-fixture/x/-/x-1.0.0.tgz#0123456789abcdef0123456789abcdef01234567"\n  integrity sha512-AAAA==\n  dependencies:\n    "@kitty-fixture/y" "^1"\n\n"@kitty-fixture/y@file:../y":\n  version "1.0.0"\n  resolved "file:../y"\n`;
     expect(check(valid)).toBe(true);
-    fc.assert(
+    await fc.assert(
       fc.property(fc.nat(valid.length), fc.nat(3), fc.string({ maxLength: 3 }), tok, (at, del, ins, t) => {
         check(valid.slice(0, at) + ins + valid.slice(at + del));
         check(valid.slice(0, at) + t + valid.slice(at + del));
@@ -132,10 +132,10 @@ describe('yarn classic differential fuzz (R49 oracle: yarn 1.22.22)', () => {
   const range = fc.oneof(urlish, urlish, pathish, shorthand, semverish, semverSoup, tags, alias, fc.array(fc.constantFrom('.', '/', '\\', ':', '@', 'a', 'github.com', '#', ' ', 'file', 'link', '1'), { maxLength: 6 }).map((t) => t.join('')));
   const REG = 'https://registry.yarnpkg.com/@kitty-fixture/x/-/x-1.0.0.tgz';
 
-  it('m3: routing agrees with yarn: local ranges never take a registry resolved, git hosts are never local, disk-consulting ranges carry a shadow', () => {
+  it('m3: routing agrees with yarn: local ranges never take a registry resolved, git hosts are never local, disk-consulting ranges carry a shadow', async () => {
     let refused = 0;
     let accepted = 0;
-    fc.assert(
+    await fc.assert(
       fc.property(range, (r) => {
         let y: string | null;
         try {
@@ -168,9 +168,9 @@ describe('yarn classic differential fuzz (R49 oracle: yarn 1.22.22)', () => {
     expect(refused).toBeGreaterThan(500);
   });
 
-  it('m3: yarnRangeKind is the class yarn routes to (or ambiguous, which the adapter refuses)', () => {
+  it('m3: yarnRangeKind is the class yarn routes to (or ambiguous, which the adapter refuses)', async () => {
     const seen = new Set<string>();
-    fc.assert(
+    await fc.assert(
       fc.property(range, (r) => {
         let y: string | null;
         try {

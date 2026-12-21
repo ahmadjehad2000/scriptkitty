@@ -33,20 +33,20 @@ const wantedAll = new Set([...names, 'x', 'abs', 'e', 'a', 'package/a.js']);
 const filesArb = fc.dictionary(fc.constantFrom(...names), fc.string({ maxLength: 700 }), { maxKeys: 5 });
 
 describe('readTarGz fuzz', () => {
-  it('random bytes: Map or TarError only', () => {
-    fc.assert(
+  it('random bytes: Map or TarError only', async () => {
+    await fc.assert(
       fc.property(fc.uint8Array({ maxLength: 4096 }), (b) => check(b, wantedAll)),
       { numRuns: 500 },
     );
   });
-  it('random bytes inside valid gzip: Map or TarError only', () => {
-    fc.assert(
+  it('random bytes inside valid gzip: Map or TarError only', async () => {
+    await fc.assert(
       fc.property(fc.uint8Array({ maxLength: 4096 }), (b) => check(new Uint8Array(gzipSync(b)), wantedAll)),
       { numRuns: 500 },
     );
   });
-  it('mutated valid tar inside gzip: Map or TarError only', () => {
-    fc.assert(
+  it('mutated valid tar inside gzip: Map or TarError only', async () => {
+    await fc.assert(
       fc.property(filesArb, fc.array(fc.tuple(fc.nat(8192), fc.nat(255)), { maxLength: 24 }), (files, muts) => {
         const tar = writeTar(files);
         for (const [i, v] of muts) if (i < tar.length) tar[i] = v;
@@ -55,8 +55,8 @@ describe('readTarGz fuzz', () => {
       { numRuns: 500 },
     );
   });
-  it('mutated gzip bytes: Map or TarError only', () => {
-    fc.assert(
+  it('mutated gzip bytes: Map or TarError only', async () => {
+    await fc.assert(
       fc.property(filesArb, fc.array(fc.tuple(fc.nat(2048), fc.nat(255)), { maxLength: 8 }), (files, muts) => {
         const gz = writeTarGz(files);
         for (const [i, v] of muts) if (i < gz.length) gz[i] = v;
@@ -66,7 +66,7 @@ describe('readTarGz fuzz', () => {
     );
   });
 
-  it('differential vs node-tar (pacote options): throws TarError or agrees on every wanted path', () => {
+  it('differential vs node-tar (pacote options): throws TarError or agrees on every wanted path', async () => {
     const top = fc.constantFrom('package/', 'package/', 'package/', 'package/', 'package/', 'package/', 'package/', './package/', 'other/', '/', 'package//');
     const rest = fc.constantFrom('a.js', 'a.js', 'a.js', 'b/c.js', 'b/c.js', 'd/e', 'A.js', 'b/c.js', 'b/../a.js', './a.js', 'a.js/', 'back\\a.js', 'c:a.js', 'C:a.js', 'c:/a.js', '.gitignore', '.npmignore', 'b/.gitignore', 'd', 'd/e', 'a.js ', 'a.js.');
     const nameArb = fc.tuple(top, rest).map(([t, r]) => t + r);
@@ -117,7 +117,7 @@ describe('readTarGz fuzz', () => {
     const wantedList = ['a.js', 'A.js', 'b/c.js', 'd', 'd/e', 'a.js ', 'a.js.'];
     const wanted = new Set(wantedList);
     let accepted = 0;
-    fc.assert(
+    await fc.assert(
       fc.property(fc.array(entryArb, { minLength: 1, maxLength: 3 }), mutArb, (groups, muts) => {
         const entries = groups.flat().map(tarEntry);
         for (const [i, [off, str, eight]] of muts) {

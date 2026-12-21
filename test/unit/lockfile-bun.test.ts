@@ -493,11 +493,18 @@ describe('bun: repository .env files (R68) and redirected caches (R67), as Bun 1
         expect((await of({ ...bunfig, [file]: `# x\n${line}\n` }))(A), `${file}: ${line}`).toBeUndefined();
       }
     }
-    // .env.<NODE_ENV> only when NODE_ENV says so (Bun 1.4.4 does not load .env.development otherwise)
-    const dev = { ...bunfig, '.env.development': 'BUN_CONFIG_REGISTRY=https://e.invalid/\n' };
-    expect((await of(dev))(A)).toBe('https://b.invalid/');
-    expect((await of(dev, { NODE_ENV: 'development' }))(A)).toBeUndefined();
     expect((await of({ ...bunfig, '.env': 'OTHER=1\n' }))(A)).toBe('https://b.invalid/');
+  });
+
+  it('R68b (I2): every root .env* file counts, whatever NODE_ENV scriptkitty runs with (Bun may run with another)', async () => {
+    for (const file of ['.env.test', '.env.development', '.env.staging', '.env.test.local', '.env.ci']) {
+      const files = { ...bunfig, [file]: 'BUN_CONFIG_REGISTRY=https://e.invalid/\n' };
+      expect((await of(files))(A), file).toBeUndefined();
+      expect((await of(files, { NODE_ENV: 'production' }))(A), file).toBeUndefined();
+    }
+    expect(await redirect({ '.env.test': 'BUN_INSTALL_CACHE_DIR=.kcache\n' })).toMatch(/package-manager cache redirected into the repository \(\.env\.test sets BUN_INSTALL_CACHE_DIR\)/);
+    // only root files whose name starts with .env
+    expect((await of({ ...bunfig, 'sub/.env': 'BUN_CONFIG_REGISTRY=https://e.invalid/\n', 'env.txt': 'BUN_CONFIG_REGISTRY=x\n' }))(A)).toBe('https://b.invalid/');
   });
 
   it('R67 (C3): a cache or global dir set by the repository (bunfig, .npmrc, .env) redirects every bun entry', async () => {

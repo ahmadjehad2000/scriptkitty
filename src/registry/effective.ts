@@ -29,8 +29,8 @@
  *   default https://registry.yarnpkg.com.
  */
 import { UsageError, type PmId } from '../core/model.js';
-import type { ReadFile } from '../util/fsread.js';
-import { isObj, parseStrictYaml } from '../util/yamlstrict.js';
+import type { DirEntry, ReadFile } from '../util/fsread.js';
+import { isObj, parseStrictYaml, StrictYamlError } from '../util/yamlstrict.js';
 
 /** Machine config the package manager and scriptkitty share (never from the tree under review). */
 export interface MachineRegistryConfig {
@@ -268,27 +268,41 @@ async function bunRegistry(read: ReadFile, machine: MachineRegistryConfig): Prom
 }
 
 /**
- * R68: the .env files Bun 1.4.4 loads from the project directory before an install (observed with real installs:
- * `.env`, `.env.local`, `.env.production` and `.env.production.local` with NODE_ENV unset; `.env.<NODE_ENV>` and
- * its `.local` when NODE_ENV is set). Reading one Bun skips only adds findings.
+ * R68b: the root `.env*` files, each read as if Bun loaded it. Bun 1.4.4 loads `.env`, `.env.local`,
+ * `.env.production` and `.env.production.local` with NODE_ENV unset, and `.env.<NODE_ENV>` (+ `.local`) when it is
+ * set (observed), but the NODE_ENV Bun runs with is not scriptkitty's: every root file whose name starts with
+ * `.env` counts (over-inclusive). A tree that cannot be listed falls back to the names Bun knows.
  */
-function bunDotenvFiles(env: Record<string, string | undefined>): string[] {
-  const files = ['.env', '.env.local', '.env.production', '.env.production.local'];
-  const nodeEnv = env['NODE_ENV'];
-  if (nodeEnv !== undefined && /^[A-Za-z0-9_-]+$/.test(nodeEnv)) files.push(`.env.${nodeEnv}`, `.env.${nodeEnv}.local`);
-  return [...new Set(files)];
+async function bunDotenvFiles(read: ReadFile, env: Record<string, string | undefined>): Promise<string[] | 'unlistable'> {
+  if (read.list === undefined) {
+    const files = ['.env', '.env.local'];
+    for (const n of ['production', 'development', 'test', env['NODE_ENV']]) {
+      if (n !== undefined && /^[A-Za-z0-9_-]+$/.test(n)) files.push(`.env.${n}`, `.env.${n}.local`);
+    }
+    return [...new Set(files)];
+  }
+  let ents: DirEntry[] | undefined;
+  try {
+    ents = await read.list('');
+  } catch (e) {
+    if (!(e instanceof UsageError)) throw e;
+    return 'unlistable';
+  }
+  return (ents ?? []).filter((d) => d.kind !== 'dir' && d.name.toLowerCase().startsWith('.env')).map((d) => d.name).sort();
 }
 
 const UNREADABLE = '\u0000unreadable';
 
 /**
- * Every identifier-like token of each .env file Bun loads, upper-cased, wherever it stands (a key, a value, a
+ * Every identifier-like token of each root .env* file (R68b), upper-cased, wherever it stands (a key, a value, a
  * comment): whatever Bun's dotenv parser reads as a key is among them, whatever quoting or `export` surrounds
  * it. A file that cannot be read gives UNREADABLE.
  */
 async function bunDotenvKeys(read: ReadFile, env: Record<string, string | undefined>): Promise<{ file: string; token: string }[]> {
   const out: { file: string; token: string }[] = [];
-  for (const file of bunDotenvFiles(env)) {
+  const files = await bunDotenvFiles(read, env);
+  if (files === 'unlistable') return [{ file: 'the repository root', token: UNREADABLE }];
+  for (const file of files) {
     let text: string | undefined;
     try {
       text = await read(file);
@@ -359,7 +373,21 @@ export async function pmInstallRedirect(pm: PmId, read: ReadFile, machine: Machi
       return `${CACHE_REDIRECT_NOTE} (.npmrc sets a pnpm store directory)`;
     }
     const ws = await read('pnpm-workspace.yaml');
-    if (ws !== undefined && /store[-_]?dir/i.test(ws)) return `${CACHE_REDIRECT_NOTE} (pnpm-workspace.yaml sets a pnpm store directory)`;
+    if (ws !== undefined) {
+      // R69 (N1): the keys as pnpm decodes them ("store\u0044ir" is storeDir); YAML that fails strict parsing
+      // could hide one, so it counts as a redirect
+      let doc: unknown;
+      try {
+        doc = parseStrictYaml(ws);
+      } catch (e) {
+        if (!(e instanceof StrictYamlError)) throw e;
+        return `${CACHE_REDIRECT_NOTE} (cannot read pnpm-workspace.yaml: ${e.message})`;
+      }
+      const keys = isObj(doc) ? Object.keys(doc) : [];
+      if (/store[-_]?dir/i.test(ws) || keys.some((k) => k.toLowerCase().replace(/[-_]/g, '').includes('storedir'))) {
+        return `${CACHE_REDIRECT_NOTE} (pnpm-workspace.yaml sets a pnpm store directory)`;
+      }
+    }
   }
   return undefined;
 }

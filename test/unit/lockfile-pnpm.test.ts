@@ -451,6 +451,13 @@ describe('pnpm: what the registry config can and cannot change (R57, R59)', () =
         ]);
       }
       // npm is exempt: cacache re-verifies the SRI of whatever its cache holds
+      // R69 (N1): keys as pnpm decodes them; YAML that fails strict parsing is unknown, so every entry counts
+      const redirect = async (ws: string) => pmInstallRedirect('pnpm', memReader({ 'pnpm-workspace.yaml': ws }).read, { env: {} });
+      for (const ws of ['"store\\u0044ir": ./st\n', '"\\x73toreDir": ./st\n', '"virtual\\u0053toreDir": vs\n', 'packages: []\n"STORE-DIR": ./st\n']) {
+        expect(await redirect(ws), ws).toMatch(/package-manager cache redirected into the repository/);
+      }
+      for (const ws of ['a: &x 1\nb: *x\n', 'a: !!str 1\n', 'a: [\n']) expect(await redirect(ws), ws).toMatch(/cannot read pnpm-workspace\.yaml/);
+      expect(await redirect('packages:\n  - pkgs/*\nonlyBuiltDependencies:\n  - "@kitty-fixture/sh"\n')).toBeUndefined();
       const npmCache = await pmInstallRedirect('npm', memReader({ '.npmrc': 'cache=./c\n' }).read, { env: {} });
       expect(npmCache).toBeUndefined();
     } finally {

@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import * as fc from 'fast-check';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { runCheck } from '../../src/core/engine.js';
-import type { ResolvedPackage } from '../../src/core/model.js';
+import { SEVERITY, type ResolvedPackage } from '../../src/core/model.js';
 import { bunAdapter } from '../../src/lockfiles/bun.js';
 import { LockfileError } from '../../src/lockfiles/types.js';
 import { createRegistryClient, type RegistryClient } from '../../src/registry/client.js';
@@ -67,7 +67,8 @@ const run = promisify(execFile);
 
 /** An install script that only drops a marker file named after the package into $KITTY_MARKS. */
 const markerName = (name: string): string => name.replace('/', '+');
-const mark = (name: string): string => `touch "$KITTY_MARKS/${markerName(name)}"`;
+/** The marker names the package and the version Bun ran it as (Bun sets npm_package_version for scripts). */
+const mark = (name: string): string => `touch "$KITTY_MARKS/${markerName(name)}@$npm_package_version"`;
 const marked = (name: string, version: string, rest: Partial<FakePkg> = {}, hook = 'postinstall'): FakePkg => ({
   name,
   version,
@@ -232,33 +233,48 @@ async function bun(env: Env, args: string[], o: BunOpts = {}): Promise<{ code: n
 }
 
 /** A frozen install with scripts: the markers of every package whose script Bun ran. */
-async function install(env: Env, o: BunOpts = {}): Promise<{ code: number; out: string; ran: string[] }> {
+interface Ran {
+  name: string;
+  version: string;
+}
+
+async function install(env: Env, o: BunOpts = {}): Promise<{ code: number; out: string; ran: string[]; marks: Ran[] }> {
   const marks = join(env.dir, 'marks');
   rmSync(marks, { recursive: true, force: true });
   mkdirSync(marks);
   rmSync(join(env.dir, o.project ?? PROJECT, 'node_modules'), { recursive: true, force: true });
   const res = await bun(env, ['install', '--frozen-lockfile'], { ...o, marks });
-  const ran = readdirSync(marks).map((m) => m.replace('+', '/')).sort();
-  return { ...res, ran };
+  const found = readdirSync(marks)
+    .map((m): Ran => {
+      const at = m.lastIndexOf('@');
+      return { name: m.slice(0, at).replace('+', '/'), version: m.slice(at + 1) };
+    })
+    .sort((x, y) => `${x.name}@${x.version}`.localeCompare(`${y.name}@${y.version}`));
+  return { ...res, ran: [...new Set(found.map((r) => r.name))], marks: found };
 }
 
 /**
- * Script oracle (I1): each package whose script Bun ran has a finding in runCheck on the same tree, or
- * scriptkitty refuses the tree. Returns the names it reports.
+ * Script oracle (I1, m1 of round 2): each package version whose script Bun ran has a finding that asks for
+ * action in runCheck on the same tree, or scriptkitty refuses the tree. runCheck gets a base without approvals,
+ * so the fixture's trustedDependencies (which Bun needs to run anything) cannot turn a finding into the
+ * informational PM_APPROVED_UNPINNED (R36). A NEW_SCRIPTED, CHANGED_APPROVED or PENDING finding must name the
+ * version Bun ran; UNVERIFIABLE and INCOMPLETE name what scriptkitty could not check, so the name is enough.
  */
-async function scriptOracle(env: Env, ran: string[], label: string, project = PROJECT): Promise<void> {
+async function scriptOracle(env: Env, ran: Ran[], label: string, project = PROJECT): Promise<void> {
   const root = join(env.dir, project);
+  const base = memReader({ 'package.json': JSON.stringify({ name: `${S}root` }) });
   let report: Awaited<ReturnType<typeof runCheck>>;
   try {
-    report = await runCheck({ head: fsReader(root), headExists: fsExists(root), client: env.client });
+    report = await runCheck({ head: fsReader(root), headExists: fsExists(root), base: base.read, baseExists: base.exists, client: env.client });
   } catch (e) {
     if (e instanceof LockfileError) return;
     throw e;
   }
-  const reported = new Set(report.findings.map((f) => f.name));
-  for (const name of ran) {
-    if (name === `${S}ws` || name === `${S}pw` || name === `${S}root`) continue; // the repository's own code
-    expect(reported.has(name), `Bun ran the install script of ${name}, scriptkitty reports nothing for it: ${label}\n${JSON.stringify(report.findings.map((f) => [f.kind, f.name, f.version]))}`).toBe(true);
+  const covers = (r: Ran) => (f: (typeof report.findings)[number]): boolean =>
+    f.name === r.name && SEVERITY[f.kind] !== 'info' && (f.kind === 'UNVERIFIABLE' || f.kind === 'INCOMPLETE' || f.version === r.version);
+  for (const r of ran) {
+    if (r.name === `${S}ws` || r.name === `${S}pw` || r.name === `${S}root`) continue; // the repository's own code
+    expect(report.findings.some(covers(r)), `Bun ran the install script of ${r.name}@${r.version}, scriptkitty reports nothing that asks for action: ${label}\n${JSON.stringify(report.findings.map((f) => [f.kind, f.name, f.version]))}`).toBe(true);
   }
 }
 
@@ -436,7 +452,7 @@ async function checkVariant(env: Env, text: string, label0: string, stats: Stats
   if (res.code === 0) stats.bunOk++;
   else stats.bunFailed++;
   if (res.ran.length > 0) stats.scripted++;
-  await scriptOracle(env, res.ran, label);
+  await scriptOracle(env, res.marks, label);
   if (want.ok === 'no') {
     expect(res.code, `adapter predicts a failed download, Bun installed: ${label}`).not.toBe(0);
     return;
@@ -533,6 +549,8 @@ describe.skipIf(BUN === undefined)('bun.lock differential against real Bun (R61,
       manifest?: (pj: Record<string, unknown>) => void;
       lock?: (l: Lock) => void;
       ownCache?: boolean;
+      /** the environment Bun runs with (scriptkitty does not see it) */
+      env?: Record<string, string>;
       /** after a first install (populating a redirected cache), before the checked one */
       seed?: (project: string) => void;
       /** what the scenario is about: Bun must run this package's script (so the oracle is exercised) */
@@ -549,6 +567,13 @@ describe.skipIf(BUN === undefined)('bun.lock differential against real Bun (R61,
       {
         name: 'R68: .env BUN_CONFIG_REGISTRY moves an empty-slot entry without integrity to the other registry',
         files: { '.env': `BUN_CONFIG_REGISTRY=${O}\n` },
+        lock: (l) => { pkgs(l)[nKey]![1] = ''; pkgs(l)[nKey]![3] = ''; },
+        expectRan: nKey,
+      },
+      {
+        name: 'R68b: .env.test, loaded because Bun runs with NODE_ENV=test (scriptkitty does not know)',
+        files: { '.env.test': `BUN_CONFIG_REGISTRY=${O}\n` },
+        env: { NODE_ENV: 'test' },
         lock: (l) => { pkgs(l)[nKey]![1] = ''; pkgs(l)[nKey]![3] = ''; },
         expectRan: nKey,
       },
@@ -640,7 +665,7 @@ describe.skipIf(BUN === undefined)('bun.lock differential against real Bun (R61,
       const lock = parseJsonc(readFileSync(join(root, 'bun.lock'), 'utf8')) as Lock;
       sc.lock?.(lock);
       writeFileSync(join(root, 'bun.lock'), serialize(lock, PLAIN));
-      const o: BunOpts = { project, ...(sc.ownCache === true ? { ownCache: true } : {}) };
+      const o: BunOpts = { project, ...(sc.ownCache === true ? { ownCache: true } : {}), ...(sc.env !== undefined ? { env: sc.env } : {}) };
       if (sc.seed !== undefined) {
         const first = await bun(env, ['install', '--frozen-lockfile', '--ignore-scripts'], o);
         expect(first.code, `${sc.name}: ${first.out}`).toBe(0);
@@ -649,7 +674,7 @@ describe.skipIf(BUN === undefined)('bun.lock differential against real Bun (R61,
       const res = await install(env, o);
       const label = `${sc.name}\n${res.out}`;
       if (sc.expectRan !== undefined) expect(res.ran, label).toContain(sc.expectRan);
-      await scriptOracle(env, res.ran, label, project);
+      await scriptOracle(env, res.marks, label, project);
       rmSync(root, { recursive: true, force: true });
     }
   }, 300_000);
@@ -707,7 +732,7 @@ describe.skipIf(BUN === undefined)('bun.lock differential against real Bun (R61,
       observed[p.kind] = { ran, reported };
       // the oracle: Bun ran it → scriptkitty reports it (an entry, and a finding)
       if (ran) expect(reported, `${p.kind}: Bun ran the bundled e@1.0.0, the adapter skipped it\n${res.out}`).toBe(true);
-      await scriptOracle(env, res.ran, `${p.kind}\n${res.out}`, project);
+      await scriptOracle(env, res.marks, `${p.kind}\n${res.out}`, project);
       rmSync(root, { recursive: true, force: true });
     }
     if (process.env['SCRIPTKITTY_BUN_DIFF_STATS'] === '1') process.stderr.write(`bun.diff.fuzz C1: ${JSON.stringify(observed)}\n`);

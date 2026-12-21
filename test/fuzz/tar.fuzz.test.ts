@@ -16,17 +16,14 @@ const IMPLS: [string, Untar][] = [['tar7', untar as unknown as Untar], ['tar6', 
 const LIMITS = { maxEntryBytes: 1 << 16, maxTotalBytes: 1 << 20 };
 
 /**
- * How this OS's filesystem looks a name up: Windows matches case-insensitively and drops trailing dots and spaces of
- * each segment, macOS matches case-insensitively, Linux matches the exact bytes. So on Windows a lookup of `A.js`
- * or `a.js.` opens the `a.js` the extractor wrote. readTarGz returns exact names and refuses any archive with two
- * entries that fold together, so the file a lookup finds on disk is the one entry of the same fold class.
+ * How a Node fs lookup on this OS finds a name: Windows (NTFS) and macOS (APFS) match case-insensitively, Linux
+ * matches the exact bytes. So on Windows a lookup of `A.js` opens the `a.js` the extractor wrote. Trailing dots and
+ * spaces are NOT folded: Node passes every path to Windows as `\\?\...` (path.toNamespacedPath), which turns off
+ * Win32's trailing dot/space stripping, so `a.js ` is its own name for both node-tar and this lookup. readTarGz
+ * returns exact names and refuses any archive with two entries that fold together, so the file a lookup finds on
+ * disk is the one entry of the same fold class.
  */
-const diskFold = (p: string): string =>
-  process.platform === 'win32'
-    ? p.toLowerCase().split('/').map((s) => s.replace(/[. ]+$/, '')).join('/')
-    : process.platform === 'darwin'
-      ? p.toLowerCase()
-      : p;
+const diskFold = (p: string): string => (process.platform === 'win32' || process.platform === 'darwin' ? p.toLowerCase() : p);
 
 function check(gz: Uint8Array, wanted: Set<string>): void {
   try {

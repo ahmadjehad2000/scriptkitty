@@ -1,0 +1,6 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": { "rootDir": "../..", "outDir": "../../build/conformance", "declaration": false },
+  "include": [],
+  "files": ["run.ts"]
+}

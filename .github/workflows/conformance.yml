@@ -1,0 +1,82 @@
+name: conformance
+
+# Real package managers write the lockfiles of every scenario in test/scenarios.ts and scriptkitty must report
+# exactly the expected findings (test/conformance/run.ts). The weekly run is the alarm for lockfile format drift.
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  conformance:
+    name: conformance (${{ matrix.pm }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # pm: a key of PM_COMMANDS (test/conformance/pm-commands.ts); setup: its `setup` commands, joined with ' && '
+        # (test/unit/conformance-goldens.test.ts checks both). Yarn 1 and Yarn 4 are the repository's pinned
+        # devDependencies; Bun and Deno come from their official release archives, checked against a pinned SHA-256.
+        include:
+          - pm: npm@10
+            setup: npm i -g npm@10.9.9 --ignore-scripts
+          - pm: npm@11
+            setup: npm i -g npm@11.21.3 --ignore-scripts
+          - pm: npm@12
+            setup: npm i -g npm@12.2.3 --ignore-scripts
+          - pm: pnpm@9
+            setup: npm i -g pnpm@9.15.9 --ignore-scripts
+          - pm: pnpm@10
+            setup: npm i -g pnpm@10.28.0 --ignore-scripts
+          - pm: pnpm@11
+            setup: npm i -g pnpm@11.29.1 --ignore-scripts
+          - pm: yarn@1
+          - pm: yarn@4
+          - pm: bun@1
+          - pm: deno@2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: npm ci
+      - name: Install ${{ matrix.pm }}
+        if: matrix.setup != ''
+        env:
+          PM_SETUP: ${{ matrix.setup }}
+        run: $PM_SETUP
+      - name: Install Bun 1.4.4 (official release, SHA-256 pinned)
+        if: matrix.pm == 'bun@1'
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/bun"
+          mkdir -p "$d"
+          curl -fsSL --retry 3 -o "$d/bun.zip" https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-linux-x64.zip
+          echo "bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c  $d/bun.zip" | sha256sum -c -
+          unzip -q "$d/bun.zip" -d "$d"
+          echo "$d/bun-linux-x64" >> "$GITHUB_PATH"
+      - name: Install Deno 2.9.9 (official release, SHA-256 pinned)
+        if: matrix.pm == 'deno@2'
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/deno"
+          mkdir -p "$d"
+          curl -fsSL --retry 3 -o "$d/deno.zip" https://github.com/denoland/deno/releases/download/v2.9.9/deno-x86_64-unknown-linux-gnu.zip
+          echo "96d071a7efe3104f3aab665ea4cfd7be8268a9b0e1ecdb4648b0108da91dd909  $d/deno.zip" | sha256sum -c -
+          unzip -q "$d/deno.zip" -d "$d"
+          echo "$d" >> "$GITHUB_PATH"
+      # asserts the exact version, checks every lockfile flag against `<pm> <command> --help`, then runs all scenarios
+      - name: Conformance ${{ matrix.pm }}
+        env:
+          PM_KEY: ${{ matrix.pm }}
+        run: npm run conformance -- "$PM_KEY"

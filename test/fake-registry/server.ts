@@ -82,6 +82,14 @@ function build(pkg: FakePkg): Built {
   return { pkg, tgz, integrity, file: `${base}-${pkg.version}.tgz` };
 }
 
+/** Order of `x.y.z[-pre]` versions by their numeric parts (enough for the fixtures' versions). */
+function compareVersions(a: string, b: string): number {
+  const pa = a.split(/[.-]/).map(Number);
+  const pb = b.split(/[.-]/).map(Number);
+  for (let i = 0; i < 3; i++) if (pa[i] !== pb[i]) return (pa[i] ?? 0) - (pb[i] ?? 0);
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 export async function startFakeRegistry(pkgs: FakePkg[], opts: FakeOpts = {}): Promise<FakeRegistry> {
   const built = pkgs.map(build);
   const requests: FakeRequest[] = [];
@@ -149,7 +157,9 @@ export async function startFakeRegistry(pkgs: FakePkg[], opts: FakeOpts = {}): P
     if (rest.length === 0) {
       const map: Record<string, unknown> = {};
       for (const b of versions) map[b.pkg.version] = manifestOf(b);
-      return send(200, JSON.stringify({ name, versions: map }));
+      // pnpm reads dist-tags.latest of every packument it resolves from
+      const latest = versions.map((b) => b.pkg.version).sort(compareVersions).at(-1)!;
+      return send(200, JSON.stringify({ name, 'dist-tags': { latest }, versions: map }));
     }
     const hit = versions.find((x) => x.pkg.version === decodeURIComponent(rest[0]!));
     if (hit === undefined) return send(404, '{"error":"not found"}');

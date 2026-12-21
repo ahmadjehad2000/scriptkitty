@@ -1,6 +1,6 @@
 import type { Report } from '../core/model.js';
 import { codeSpan, escapeMd } from './sanitize.js';
-import { BERRY_NOTE, summaryLine } from './text.js';
+import { BERRY_NOTE, DENO_NOTE, summaryLine } from './text.js';
 
 export { escapeMd };
 
@@ -28,5 +28,6 @@ export function renderMarkdown(r: Report, o?: { pinFileChanged?: boolean }): str
     out.push('', escapeMd('note: Yarn 1 runs every install script; scriptkitty can report but not prevent them'));
   }
   if (r.lockfiles.some((l) => l.pm === 'yarn-berry')) out.push('', escapeMd(BERRY_NOTE));
+  if (r.lockfiles.some((l) => l.pm === 'deno')) out.push('', escapeMd(DENO_NOTE));
   return out.join('\n') + '\n';
 }

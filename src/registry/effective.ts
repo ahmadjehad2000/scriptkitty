@@ -15,7 +15,8 @@
  *   `.npmrc` and `NPM_CONFIG_REGISTRY` are never read. A trailing `/` is dropped.
  *   Not modelled, so unknown: `YARN_RC_FILENAME` (another rc file), `YARN_NPM_SCOPES` (for scoped names).
  *   Not read (lower precedence, so at worst a false finding): .yarnrc.yml files above the project, ~/.yarnrc.yml.
- * - npm, pnpm, Deno (npm config): `@scope:registry`, then `registry`, each from env (`npm_config_registry`),
+ * - Deno: R75, denoRegistry below.
+ * - npm, pnpm (npm config): `@scope:registry`, then `registry`, each from env (`npm_config_registry`),
  *   the project `.npmrc`, then the user `.npmrc`; default https://registry.npmjs.org. Keys are read as the `ini`
  *   package reads them (quotes, comments, a `[]` suffix); any but the canonical spelling of a registry key makes
  *   the file unknown (NC1). The engine consults this only for SRI-less entries without a URL (R59: Bun, Deno).
@@ -234,6 +235,85 @@ async function npmStyleRegistry(read: ReadFile, machine: MachineRegistryConfig, 
   };
 }
 
+/** Deno's built-in registry for the `jsr` scope (env JSR_NPM_URL). */
+export const DENO_JSR_DEFAULT = 'https://npm.jsr.io/';
+const DENO_SCOPE_KEY = /^@([a-z0-9][a-z0-9._~-]*):registry$/;
+/** A per-host key (`//host/path/:_authToken`...) Deno's ini reader takes as it is written: never a registry. */
+const DENO_HOST_KEY = /^\/\/[^\s"'#;\\=]*$/;
+
+/**
+ * R75: one .npmrc as Deno 2.9.9 reads its registry keys (libs/npmrc: its own ini reader, then `registry` and
+ * `@<scope>:registry` compared exactly). Only text both readers split alike is read: printable ASCII lines; a line
+ * that mentions `registry` (any case) must be exactly `registry=<url>` or `@<scope>:registry=<url>` with a plain
+ * value (or one in quotes), unless its key is a `//host…` setting. Anything else (a section, a quoted key, a
+ * comment or escape on such a line, `${VAR}`, `replace-registry-host`, a lone CR or any other character) makes the
+ * layer unknown.
+ */
+function denoNpmrcLayer(text: string): NpmrcLayer | undefined {
+  if (/[^\t\n\r\x20-\x7e]|\r(?!\n)/.test(text)) return undefined;
+  const out: NpmrcLayer = { scopes: new Map() };
+  for (const raw of text.split('\n')) {
+    const t = (raw.endsWith('\r') ? raw.slice(0, -1) : raw).trim();
+    if (t === '' || t.startsWith('#') || t.startsWith(';')) continue;
+    if (t.startsWith('[')) return undefined;
+    const eq = t.indexOf('=');
+    const key = (eq < 0 ? t : t.slice(0, eq)).trim();
+    if (DENO_HOST_KEY.test(key)) continue;
+    if (!/registry/i.test(t)) continue;
+    if (eq < 0) return undefined;
+    let value = t.slice(eq + 1).trim();
+    // a value in quotes is Deno's (and ini's) string without them
+    const q = /^"([^"\\]*)"$|^'([^'\\]*)'$/.exec(value);
+    if (q !== null) value = (q[1] ?? q[2]!).trim();
+    if (!/^[^\s"'#;\\$]+$/.test(value)) return undefined;
+    const v = valueOf(value);
+    if (key === 'registry') out.registry = v;
+    else {
+      const m = DENO_SCOPE_KEY.exec(key);
+      if (m === null) return undefined;
+      out.scopes.set(m[1]!, v);
+    }
+  }
+  return out;
+}
+
+/**
+ * R75 (Deno 2.9.9, libs/resolver/npmrc.rs + libs/npmrc; precedence observed with real installs): a scope's registry
+ * from the project .npmrc (beside the root package.json or deno.json), then the user's ~/.npmrc; the `jsr` scope
+ * otherwise env JSR_NPM_URL, then https://npm.jsr.io/; the default registry env NPM_CONFIG_REGISTRY (that exact
+ * name: npm_config_registry is not read) before the project .npmrc `registry`, then the user's, then
+ * https://registry.npmjs.org/. `replace-registry-host` (env or either file) moves even rebuilt tarball URLs (`never`
+ * sends an entry without one to registry.npmjs.org): unknown.
+ */
+async function denoRegistry(read: ReadFile, machine: MachineRegistryConfig): Promise<RegistryOf> {
+  const env = machine.env;
+  if (env['NPM_CONFIG_REPLACE_REGISTRY_HOST'] !== undefined || env['npm_config_replace_registry_host'] !== undefined) return UNKNOWN;
+  const layers: NpmrcLayer[] = [];
+  for (const text of [await read('.npmrc'), machine.userNpmrc]) {
+    if (text === undefined) continue;
+    const l = denoNpmrcLayer(text);
+    if (l === undefined) return UNKNOWN;
+    layers.push(l);
+  }
+  const envRaw = env['NPM_CONFIG_REGISTRY'];
+  const envReg: Value | undefined = envRaw === undefined ? undefined : valueOf(envRaw);
+  const jsrRaw = env['JSR_NPM_URL'];
+  const jsr: Value = jsrRaw === undefined ? { url: DENO_JSR_DEFAULT } : valueOf(jsrRaw);
+  return (name) => {
+    const scope = scopeOf(name);
+    if (scope !== undefined) {
+      for (const l of layers) {
+        const s = l.scopes.get(scope);
+        if (s !== undefined) return pick(s);
+      }
+      if (scope === 'jsr') return pick(jsr);
+    }
+    if (envReg !== undefined) return pick(envReg);
+    for (const l of layers) if (l.registry !== undefined) return pick(l.registry);
+    return NPM_DEFAULT;
+  };
+}
+
 const BUN_ENV = ['BUN_CONFIG_REGISTRY', 'NPM_CONFIG_REGISTRY', 'npm_config_registry'] as const;
 
 async function bunRegistry(read: ReadFile, machine: MachineRegistryConfig): Promise<RegistryOf> {
@@ -351,6 +431,8 @@ function npmrcKeys(text: string): string[] {
  *   `pnpm-workspace.yaml`: pnpm reuses a committed modules dir as it does node_modules (R70), under a name the
  *   node_modules comparison does not look at.
  * - npm: exempt (cacache re-verifies the SRI of whatever its cache holds). Yarn Berry: per entry, in the engine.
+ * - Deno 2.9.9: nothing in the tree moves its npm cache (DENO_DIR is env only; `nodeModulesDir` is a mode, not a
+ *   path; `.npmrc` cache keys are not read); a committed node_modules is R70's.
  */
 export async function pmInstallRedirect(pm: PmId, read: ReadFile, machine: MachineRegistryConfig = { env: {} }): Promise<string | undefined> {
   if (pm === 'bun') {
@@ -612,9 +694,10 @@ export async function pmRegistryFor(pm: PmId, read: ReadFile, machine: MachineRe
       return npmStyleRegistry(read, machine, YARN_DEFAULT);
     case 'bun':
       return bunRegistry(read, machine);
+    case 'deno':
+      return denoRegistry(read, machine);
     case 'npm':
     case 'pnpm':
-    case 'deno':
       return npmStyleRegistry(read, machine, NPM_DEFAULT);
   }
 }

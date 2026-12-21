@@ -41,6 +41,10 @@ function findingLine(f: Finding, color: boolean): string {
 export const BERRY_NOTE =
   'note: Yarn Berry may run every install script unless .yarnrc.yml sets enableScripts: false; scriptkitty can report but not prevent them';
 
+/** R74: Deno runs only the npm install scripts deno.json or the command line allows; a blanket allow approves nothing here. */
+export const DENO_NOTE =
+  'note: Deno runs an npm install script only for packages deno.json allowScripts or --allow-scripts=npm:<pkg> allows; a blanket allow (allowScripts: true, a bare --allow-scripts) approves nothing here, and --allow-scripts replaces deno.json allowScripts';
+
 /** R29: a line a CI runner would read as a workflow command (`::`, `##[`) is prefixed with `> `. */
 export function guardLine(line: string): string {
   return line.startsWith('::') || line.startsWith('##[') ? `> ${line}` : line;
@@ -54,5 +58,6 @@ export function renderText(r: Report, o: { color: boolean }): string {
   if (r.lockfiles.some((l) => l.pm === 'yarn-berry')) {
     lines.push(BERRY_NOTE);
   }
+  if (r.lockfiles.some((l) => l.pm === 'deno')) lines.push(DENO_NOTE);
   return lines.map(guardLine).join('\n') + '\n';
 }

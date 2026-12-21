@@ -152,3 +152,22 @@ describe('parseJsonc', () => {
     expect(performance.now() - t1).toBeLessThan(2000);
   });
 });
+
+describe('parseJsonc { json: true } (serde_json, Deno deno.lock)', () => {
+  const strictBad = (text: string, re: RegExp): void => {
+    expect(() => parseJsonc(text, { json: true }), JSON.stringify(text)).toThrow(re);
+    expect(() => parseJsonc(text, { json: true })).toThrow(LockfileError);
+  };
+  it('reads plain JSON as JSONC does', () => {
+    expect(parseJsonc('{"a":[1,"x",{"b":null}]}', { json: true })).toEqual({ a: [1, 'x', { b: null }] });
+  });
+  it('refuses comments, trailing commas and a byte order mark', () => {
+    strictBad('{"a":1 // c\n}', /comments are not allowed/);
+    strictBad('/* c */ {}', /comments are not allowed/);
+    strictBad('{"a":1,}', /trailing comma/);
+    strictBad('[1,]', /trailing comma/);
+    strictBad('\ufeff{}', /a byte order mark is not allowed/);
+    // the JSONC default still takes them
+    expect(parseJsonc('\ufeff{"a":[1,],} // c')).toEqual({ a: [1] });
+  });
+});

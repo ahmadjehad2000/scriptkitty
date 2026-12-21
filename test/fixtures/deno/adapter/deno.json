@@ -1,0 +1,13 @@
+{
+  "imports": {
+    "@kitty-fixture/j": "jsr:@kitty-fixture/j@1.0.0"
+  },
+  "links": [
+    "./local/linked"
+  ],
+  "allowScripts": [
+    "npm:@kitty-fixture/a",
+    "npm:@kitty-fixture/c@3",
+    "jsr:@kitty-fixture/j"
+  ]
+}

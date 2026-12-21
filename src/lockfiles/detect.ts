@@ -2,6 +2,7 @@ import type { ReadFile } from '../util/fsread.js';
 import { quoteClip } from '../util/lines.js';
 import { LockfileError, NoLockfileError, type LockfileAdapter } from './types.js';
 import { bunAdapter } from './bun.js';
+import { denoAdapter } from './deno.js';
 import { npmAdapter } from './npm.js';
 import { pnpmAdapter } from './pnpm.js';
 import { yarnBerryAdapter } from './yarn-berry.js';
@@ -34,6 +35,7 @@ registerAdapter(pnpmAdapter);
 registerAdapter(yarnClassicAdapter);
 registerAdapter(yarnBerryAdapter);
 registerAdapter(bunAdapter);
+registerAdapter(denoAdapter);
 
 const ORDER = [
   'package-lock.json',

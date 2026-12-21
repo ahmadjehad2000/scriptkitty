@@ -687,7 +687,7 @@ async function packageDirs(read: ReadFile, lockfiles: { path: string }[], pkgs: 
     if (isObj(ws)) patterns.push(...strings(ws['packages']));
     for (const f of ['deno.json', 'deno.jsonc']) {
       const d = await tryParse(f, parseJsonc);
-      if (isObj(d)) patterns.push(...strings(d['workspace']));
+      if (isObj(d)) patterns.push(...strings(d['workspace']), ...(isObj(d['workspace']) ? strings(d['workspace']['members']) : []));
     }
     for (const pat of patterns) {
       const why = await expand(r, pat);
@@ -732,7 +732,7 @@ async function treeChanges(cmp: ReturnType<typeof berryComparer>, head: ReadFile
 
 /**
  * R70: the package a changed path under a committed node_modules (or a Yarn pnpm store) belongs to: the name after
- * the deepest `node_modules/` (`@scope/name` for a scope); under `.pnpm/` or `.bun/`, the name of the
+ * the deepest `node_modules/` (`@scope/name` for a scope); under `.pnpm/`, `.bun/` or `.deno/`, the name of the
  * `<name>@<version>` folder (`+` for the scope's `/`); under `.store/`, the Yarn slug of the folder. Undefined for
  * state files and anything else no package owns (`.yarn-state.yml`, `.modules.yaml`, `.bin`, `.package-lock.json`...).
  */
@@ -745,7 +745,7 @@ function nodeModulesOwner(p: string): { name: string } | { slug: string } | unde
   if (a.startsWith('@')) return b === undefined ? undefined : { name: `${a}/${b}` };
   if (!a.startsWith('.')) return { name: a };
   if (b === undefined) return undefined;
-  if (a === '.pnpm' || a === '.bun') {
+  if (a === '.pnpm' || a === '.bun' || a === '.deno') {
     const at = b.indexOf('@', 1);
     return at < 0 ? undefined : { name: b.slice(0, at).replace('+', '/') };
   }

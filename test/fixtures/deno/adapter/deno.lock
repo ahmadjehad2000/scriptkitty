@@ -1,0 +1,96 @@
+{
+  "version": "5",
+  "specifiers": {
+    "jsr:@kitty-fixture/j@1.0.0": "1.0.0",
+    "npm:@kitty-fixture/a@1.0.0": "1.0.0",
+    "npm:@kitty-fixture/b@2": "2.0.0",
+    "npm:@kitty-fixture/flat@1.0.0": "1.0.0",
+    "npm:@kitty-fixture/jdep@1.0.0": "1.0.0",
+    "npm:@kitty-fixture/linked@4.0.0": "4.0.0",
+    "npm:@kitty-fixture/noint@1.0.0": "1.0.0",
+    "npm:@kitty-fixture/peer@2.0.0": "2.0.0",
+    "npm:@kitty-fixture/rdep@1.0.0": "1.0.0",
+    "npm:@kitty-fixture/usespeer@1.0.0": "1.0.0_@kitty-fixture+peer@2.0.0"
+  },
+  "jsr": {
+    "@kitty-fixture/j@1.0.0": {
+      "integrity": "974edc689e62dcf87012143ad289d1a3534bacb36acb38c9ef7eb30b80b7c7cf",
+      "dependencies": [
+        "npm:@kitty-fixture/jdep"
+      ]
+    }
+  },
+  "npm": {
+    "@kitty-fixture/a@1.0.0": {
+      "integrity": "sha512-ksybybX5NkVzy+sNhDzyg9l9okIiGBiKMuAt76OrT+7j0Phj3ETrnlPt2Z7007SMsPQZyDAoHKerEy4Kc4sLSA==",
+      "scripts": true
+    },
+    "@kitty-fixture/b@2.0.0": {
+      "integrity": "sha512-nfV0RM5ZeRLYo0PdqDn5F2G5Z7fJvZ1hK+BG91U83hAp7qSmmYLSLH472IY8MefWRs9R9Qa5umnpnZoCqYN2/Q==",
+      "dependencies": [
+        "@kitty-fixture/c"
+      ],
+      "deprecated": true,
+      "bin": true
+    },
+    "@kitty-fixture/c@3.0.0": {
+      "integrity": "sha512-S3fTs/n6sygcmwPij2fqVxAI3mRcrULvhwcYak7bT8kKs9BoBQBaodomBtJomUY9pq6UqTXQqfCxSZajYaKPaA==",
+      "scripts": true
+    },
+    "@kitty-fixture/flat@1.0.0": {
+      "integrity": "sha512-IWAamo+t8GBab8gewVitrV5vAoyXoBKAm0+UVkaxh9C6Bj4oqGXtG8aIQjJc3CbOT7cqNEyCFXXyw8AwpdPQtg==",
+      "tarball": "https://registry.npmjs.org/@kitty-fixture/flat/-/flat-latest.tgz"
+    },
+    "@kitty-fixture/jdep@1.0.0": {
+      "integrity": "sha512-H4RuHhkgSb07l8cpFZFoZXH7W3I7LJMj/ejWXyWZaTtRBnFhbSub9TPD1ATmYL0qGW55F0sFQYHcWMvSNsLAUw==",
+      "scripts": true
+    },
+    "@kitty-fixture/linked@4.0.0": {
+      "scripts": true
+    },
+    "@kitty-fixture/noint@1.0.0": {},
+    "@kitty-fixture/opt@1.0.0": {
+      "integrity": "sha512-eAKb29txokcxPo/LkPbsnMzOfCgK+NC/Be6D22M+R7BuAFj0PIEu31EuAY/Ct3ij0AVsWIwUi0hhYnEQ0GFjKA==",
+      "os": ["linux", "darwin"],
+      "cpu": ["x64", "arm64"]
+    },
+    "@kitty-fixture/peer@2.0.0": {
+      "integrity": "sha512-9/iS5c/TZsKgub5e63IWfAIMd5qt/3TmQYvYBAqia3MAU48LnHIc4JYF6slVXdEQLKClreexwQ0QWNTkExpxwA=="
+    },
+    "@kitty-fixture/rdep@1.0.0": {
+      "integrity": "sha512-pplMLnY9mVToC8aP0T3SBEr70Dqroa6Jprq6Ev/z3mxDksDonOjCJB90ZUQPfs7U02QpkvIaBeL5CYKxP/exZg=="
+    },
+    "@kitty-fixture/usespeer@1.0.0_@kitty-fixture+peer@2.0.0": {
+      "integrity": "sha512-mdqJTX/TeuIpfwROpT7b5dzcAhaSXdKw5AK+KDdB1uMw48qLfIu+WG6YfxLnuz7PcbJ7r1CdmortMTno1HgXkw==",
+      "dependencies": [
+        "@kitty-fixture/peer"
+      ],
+      "optionalDependencies": [
+        "@kitty-fixture/opt"
+      ],
+      "scripts": true
+    }
+  },
+  "remote": {
+    "http://127.0.0.1:4874/remote.ts": "fcf405b9d69d16d4123351a71bed167756d19a4e729df4a9ce41be58674af15f"
+  },
+  "workspace": {
+    "dependencies": [
+      "jsr:@kitty-fixture/j@1.0.0"
+    ],
+    "packageJson": {
+      "dependencies": [
+        "npm:@kitty-fixture/a@1.0.0",
+        "npm:@kitty-fixture/b@2",
+        "npm:@kitty-fixture/flat@1.0.0",
+        "npm:@kitty-fixture/linked@4.0.0",
+        "npm:@kitty-fixture/noint@1.0.0",
+        "npm:@kitty-fixture/peer@2.0.0",
+        "npm:@kitty-fixture/usespeer@1.0.0"
+      ]
+    },
+    "links": {
+      "npm:@kitty-fixture/linked@4.0.0": {}
+    }
+  }
+}

@@ -2,7 +2,8 @@ import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { detectLockfiles, registerAdapter } from '../../src/lockfiles/detect.js';
+import { denoAdapter } from '../../src/lockfiles/deno.js';
+import { detectLockfiles, registerAdapter, unregisterAdapter } from '../../src/lockfiles/detect.js';
 import { LockfileError } from '../../src/lockfiles/types.js';
 import { fsExists, fsReader } from '../../src/util/fsread.js';
 import { UsageError } from '../../src/core/model.js';
@@ -32,7 +33,12 @@ describe('detectLockfiles', () => {
     ]);
   });
   it('a listed lockfile with no accepting adapter fails closed', async () => {
-    await expect(det({ 'package-lock.json': LOCK, 'deno.lock': '{}' })).rejects.toThrow(/unsupported lockfile format: "deno.lock"/);
+    unregisterAdapter(denoAdapter);
+    try {
+      await expect(det({ 'package-lock.json': LOCK, 'deno.lock': '{}' })).rejects.toThrow(/unsupported lockfile format: "deno.lock"/);
+    } finally {
+      registerAdapter(denoAdapter);
+    }
   });
   it('no lockfile', async () => {
     await expect(det({})).rejects.toThrow(/no supported lockfile found/);

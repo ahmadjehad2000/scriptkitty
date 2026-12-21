@@ -64,8 +64,9 @@ describe('R57: the registry the package manager fetches a lockfile entry without
     await unknown('', { YARN_NPM_REGISTRY_SERVER: 'not a url' });
   });
 
-  it('npm-style (pnpm, npm, bun, deno): env, then project .npmrc, then the user .npmrc, then registry.npmjs.org', async () => {
-    for (const pm of ['pnpm', 'npm', 'bun', 'deno'] as const) {
+  // Deno reads .npmrc with its own reader and only NPM_CONFIG_REGISTRY: R75, in lockfile-deno.test.ts
+  it('npm-style (pnpm, npm, bun): env, then project .npmrc, then the user .npmrc, then registry.npmjs.org', async () => {
+    for (const pm of ['pnpm', 'npm', 'bun'] as const) {
       expect((await of(pm, {}))(`${S}a`), pm).toBe(NPM);
       expect((await of(pm, { '.yarnrc.yml': 'npmRegistryServer: "https://y.invalid"\n' }))(`${S}a`), pm).toBe(NPM);
       expect((await of(pm, { '.npmrc': 'registry=https://p.invalid/x\n@other:registry=https://o.invalid\n' }))(`${S}a`), pm).toBe('https://p.invalid/x/');

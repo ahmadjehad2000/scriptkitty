@@ -23,8 +23,17 @@ const NUMBER = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
 const HEX4 = /^[0-9a-fA-F]{4}$/;
 const SIMPLE_ESCAPES: Readonly<Record<string, string>> = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
 
-export function parseJsonc(text: string): unknown {
+export interface JsoncOptions {
+  /**
+   * Plain JSON, as serde_json reads it (Deno's deno.lock): comments, trailing commas and a leading byte order
+   * mark are refused too.
+   */
+  json?: boolean;
+}
+
+export function parseJsonc(text: string, opts: JsoncOptions = {}): unknown {
   const n = text.length;
+  const json = opts.json === true;
   let i = text.charCodeAt(0) === 0xfeff ? 1 : 0;
 
   const fail = (what: string, at = i): LockfileError => {
@@ -42,6 +51,7 @@ export function parseJsonc(text: string): unknown {
 
   const bad = text.indexOf('\ufffd');
   if (bad >= 0) throw fail('U+FFFD (invalid UTF-8) is not allowed', bad);
+  if (json && i === 1) throw fail('a byte order mark is not allowed', 0);
 
   /** Whitespace (JSON's four) and comments. */
   const skip = (): void => {
@@ -49,6 +59,8 @@ export function parseJsonc(text: string): unknown {
       const c = text.charCodeAt(i);
       if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) {
         i++;
+      } else if (json && c === 0x2f && (text.charCodeAt(i + 1) === 0x2f || text.charCodeAt(i + 1) === 0x2a)) {
+        throw fail('comments are not allowed');
       } else if (c === 0x2f && text.charCodeAt(i + 1) === 0x2f) {
         const start = i;
         i += 2;
@@ -148,9 +160,11 @@ export function parseJsonc(text: string): unknown {
   const parseObject = (depth: number): Record<string, unknown> => {
     i++; // '{'
     const obj = Object.create(null) as Record<string, unknown>;
+    let comma = false;
     for (;;) {
       skip();
       if (text[i] === '}') {
+        if (json && comma) throw fail('trailing comma');
         i++;
         return obj;
       }
@@ -164,7 +178,8 @@ export function parseJsonc(text: string): unknown {
       if (Object.prototype.hasOwnProperty.call(obj, key)) throw fail(`duplicate key ${quoteClip(key)}`, keyAt);
       obj[key] = value;
       skip();
-      if (text[i] === ',') i++;
+      comma = text[i] === ',';
+      if (comma) i++;
       else if (text[i] === '}') {
         i++;
         return obj;
@@ -175,16 +190,19 @@ export function parseJsonc(text: string): unknown {
   const parseArray = (depth: number): unknown[] => {
     i++; // '['
     const arr: unknown[] = [];
+    let comma = false;
     for (;;) {
       skip();
       if (text[i] === ']') {
+        if (json && comma) throw fail('trailing comma');
         i++;
         return arr;
       }
       if (text[i] === ',') throw fail('unexpected ","');
       arr.push(parseValue(depth));
       skip();
-      if (text[i] === ',') i++;
+      comma = text[i] === ',';
+      if (comma) i++;
       else if (text[i] === ']') {
         i++;
         return arr;

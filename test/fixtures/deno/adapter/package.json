@@ -1,0 +1,14 @@
+{
+  "name": "@kitty-fixture/root",
+  "version": "0.0.0",
+  "private": true,
+  "dependencies": {
+    "@kitty-fixture/a": "1.0.0",
+    "@kitty-fixture/b": "^2.0.0",
+    "@kitty-fixture/usespeer": "1.0.0",
+    "@kitty-fixture/peer": "2.0.0",
+    "@kitty-fixture/noint": "1.0.0",
+    "@kitty-fixture/flat": "1.0.0",
+    "@kitty-fixture/linked": "4.0.0"
+  }
+}

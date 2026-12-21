@@ -45,6 +45,15 @@ function memCache(): Cache & { store: Map<string, Uint8Array> } {
   const store = new Map<string, Uint8Array>();
   return { store, get: async (k) => store.get(k), put: async (k, d) => void store.set(k, d) };
 }
+const errOf = async (p: Promise<unknown>): Promise<RegistryError> => {
+  try {
+    await p;
+  } catch (e) {
+    if (e instanceof RegistryError) return e;
+    throw e;
+  }
+  throw new Error('expected rejection');
+};
 const errCode = async (p: Promise<unknown>): Promise<string> => {
   try {
     await p;
@@ -117,7 +126,7 @@ describe('tarball', () => {
   it('requires an integrity value, even offline', async () => {
     const r = await start([pkgA]);
     const c = client(r, { offline: true });
-    const e = await c.tarball('x', `${r.url}-/a.tgz`, undefined).catch((x: unknown) => x as RegistryError);
+    const e = await errOf(c.tarball('x', `${r.url}-/a.tgz`, undefined));
     expect(e.code).toBe('integrity');
     expect(e.message).toBe('no integrity available');
     expect(r.requests).toEqual([]);
@@ -285,7 +294,7 @@ describe('caching and offline', () => {
 describe('limits', () => {
   it('aborts oversized manifests and tarballs', async () => {
     const r = await start([pkgA]);
-    const e = await client(r, { maxManifestBytes: 20 }).manifest('@kitty-fixture/a', '1.0.0').catch((x: unknown) => x as RegistryError);
+    const e = await errOf(client(r, { maxManifestBytes: 20 }).manifest('@kitty-fixture/a', '1.0.0'));
     expect(e.code).toBe('network');
     expect(e.message).toMatch(/too large/);
     const m = await client(r).manifest('@kitty-fixture/a', '1.0.0');
@@ -297,7 +306,7 @@ describe('limits', () => {
     const r = await start([]);
     const big = (async () =>
       new Response(new ReadableStream({ pull: (c) => c.enqueue(new Uint8Array(1000)) }))) as typeof fetch;
-    const e = await client(r, { fetch: big, maxTarballBytes: 5000 }).tarball('x', `${r.url}x.tgz`, 'sha512-AAAA').catch((x: unknown) => x as RegistryError);
+    const e = await errOf(client(r, { fetch: big, maxTarballBytes: 5000 }).tarball('x', `${r.url}x.tgz`, 'sha512-AAAA'));
     expect(e.code).toBe('network');
     expect(e.message).toMatch(/too large/);
   });
@@ -323,7 +332,59 @@ describe('limits', () => {
   });
 });
 
+describe('timeouts', () => {
+  it('times out a server that never sends headers, then gives up', async () => {
+    const r = await start([pkgA], { stall: 'headers' });
+    const e = await errOf(client(r, { timeoutMs: 50, retries: 1 }).manifest('@kitty-fixture/a', '1.0.0'));
+    expect(e.code).toBe('network');
+    expect(e.message).toContain('timed out');
+    expect(r.requests).toHaveLength(2);
+  });
+
+  it('times out a body that trickles past the total deadline', async () => {
+    const r = await start([pkgA], { stall: 'body' });
+    const e = await errOf(client(r, { totalTimeoutMs: 300, retries: 0 }).manifest('@kitty-fixture/a', '1.0.0'));
+    expect(e.code).toBe('network');
+    expect(e.message).toContain('timed out');
+  });
+
+  it('does not time out a prompt response', async () => {
+    const r = await start([pkgA]);
+    await client(r, { timeoutMs: 5000, totalTimeoutMs: 5000 }).manifest('@kitty-fixture/a', '1.0.0');
+  });
+});
+
+describe('input validation', () => {
+  it('rejects odd names and versions before any request', async () => {
+    const r = await start([pkgA]);
+    const c = client(r);
+    for (const n of ['..', '.', '.x', '_x', 'a/b', '@s', '@s/', '@s/a/b', 'a b', '../x', '', 'a%2f']) {
+      expect(await errCode(c.manifest(n, '1.0.0'))).toBe('not-found');
+    }
+    for (const v of ['', '../1', '1/2', '1..2']) expect(await errCode(c.manifest('x', v))).toBe('not-found');
+    expect(r.requests).toEqual([]);
+  });
+
+  it('rejects an integrity string without a supported algorithm before downloading', async () => {
+    const r = await start([pkgA]);
+    const c = client(r);
+    for (const i of ['', 'md5-AAAA', 'garbage', 'sha512-']) {
+      expect(await errCode(c.tarball('x', `${r.url}-/a.tgz`, i))).toBe('integrity');
+    }
+    expect(r.requests).toEqual([]);
+  });
+});
+
 describe('fs cache', () => {
+  it('treats an oversized cache file as a miss and removes it', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'kitty-cache-'));
+    dirs.push(base);
+    const c = createFsCache(base, 4);
+    await c.put('k', new Uint8Array(10));
+    expect(await c.get('k')).toBeUndefined();
+    expect(await readdir(base)).toEqual([]);
+  });
+
   it('writes atomically under sha256(key), dir mode 0700, no temp leftovers', async () => {
     const base = await mkdtemp(join(tmpdir(), 'kitty-cache-'));
     dirs.push(base);

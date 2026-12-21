@@ -17,7 +17,7 @@
   ],
   "scripts": {
     "build": "tsc -p .",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc -p tsconfig.test.json",
     "test": "vitest run",
     "bundle:action": "bun build action/src/main.ts --target=node --outfile action/dist/index.js --minify-syntax"
   },

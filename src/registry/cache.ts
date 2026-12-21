@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile, rm } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -19,11 +19,16 @@ export function defaultCacheDir(env: Record<string, string | undefined>): string
  * file + rename). Reads are best-effort; callers must re-verify contents,
  * because the directory is not trusted.
  */
-export function createFsCache(dir: string): Cache {
+export function createFsCache(dir: string, maxBytes = 200 * 1024 * 1024): Cache {
   return {
     async get(key) {
+      const file = join(dir, sha256Hex(key));
       try {
-        return new Uint8Array(await readFile(join(dir, sha256Hex(key))));
+        if ((await stat(file)).size > maxBytes) {
+          await rm(file, { force: true });
+          return undefined;
+        }
+        return new Uint8Array(await readFile(file));
       } catch {
         return undefined;
       }

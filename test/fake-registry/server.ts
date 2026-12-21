@@ -25,6 +25,8 @@ export interface FakeOpts {
   tarballBase?: string;
   /** Extra headers on failFirst responses, e.g. Retry-After. */
   failHeaders?: Record<string, string>;
+  /** 'headers': accept and never respond. 'body': send headers, then 1 byte per 100ms. */
+  stall?: 'headers' | 'body';
 }
 
 export interface FakeRequest {
@@ -80,6 +82,13 @@ export async function startFakeRegistry(pkgs: FakePkg[], opts: FakeOpts = {}): P
       res.writeHead(code, { 'content-type': type, ...headers });
       res.end(body);
     };
+    if (opts.stall === 'headers') return;
+    if (opts.stall === 'body') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      const t = setInterval(() => res.write(' '), 100);
+      res.on('close', () => clearInterval(t));
+      return;
+    }
     if (failures > 0) {
       failures--;
       send(opts.status ?? 503, '{"error":"unavailable"}', 'application/json', opts.failHeaders);

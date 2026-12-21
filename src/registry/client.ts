@@ -36,6 +36,10 @@ export interface ClientOptions {
   sleep?: (ms: number) => Promise<void>;
   maxManifestBytes?: number;
   maxTarballBytes?: number;
+  /** Per attempt: time allowed until response headers arrive (default 30s). */
+  timeoutMs?: number;
+  /** Per attempt: total deadline including the body (default 120s). */
+  totalTimeoutMs?: number;
 }
 
 const MAX_MANIFEST = 10 * 1024 * 1024;
@@ -69,6 +73,9 @@ class Semaphore {
     }
   }
 }
+
+const NAME_RE = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/i;
+const SRI_ALGO = /(?:^|\s)(?:sha512|sha384|sha256|sha1)-[A-Za-z0-9+/]+={0,2}(?:\?\S*)?(?=\s|$)/;
 
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
@@ -104,7 +111,7 @@ function retryAfter(res: Response): number | undefined {
   return Math.min(Number(h.trim()) * 1000, MAX_RETRY_AFTER_MS);
 }
 
-async function readCapped(res: Response, max: number, what: string): Promise<Uint8Array> {
+async function readCapped(res: Response, max: number, what: string, timedOut: () => boolean): Promise<Uint8Array> {
   const declared = Number(res.headers.get('content-length'));
   if (Number.isFinite(declared) && declared > max) {
     await res.body?.cancel();
@@ -119,6 +126,7 @@ async function readCapped(res: Response, max: number, what: string): Promise<Uin
     try {
       step = await reader.read();
     } catch (e) {
+      if (timedOut()) throw new Retryable(`reading ${what} timed out`);
       throw new Retryable(`error reading ${what}: ${e instanceof Error ? e.message : String(e)}`);
     }
     if (step.done) break;
@@ -146,9 +154,39 @@ export function createRegistryClient(cfg: RegistryConfig, opts: ClientOptions = 
   const maxManifest = opts.maxManifestBytes ?? MAX_MANIFEST;
   const maxTarball = opts.maxTarballBytes ?? MAX_TARBALL;
   const cache = opts.cache;
+  const headerTimeout = opts.timeoutMs ?? 30_000;
+  const totalTimeout = opts.totalTimeoutMs ?? 120_000;
 
   /** One attempt, following redirects by hand so credentials never leave the registry's origin. */
   async function attempt(name: string, start: URL, max: number, what: string): Promise<Uint8Array> {
+    const ctl = new AbortController();
+    let timedOut = false;
+    const abort = (): void => {
+      timedOut = true;
+      ctl.abort();
+    };
+    const total = setTimeout(abort, totalTimeout);
+    let headerTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await attemptInner(name, start, max, what, ctl.signal, () => timedOut, (on) => {
+        clearTimeout(headerTimer);
+        headerTimer = on ? setTimeout(abort, headerTimeout) : undefined;
+      });
+    } finally {
+      clearTimeout(total);
+      clearTimeout(headerTimer);
+    }
+  }
+
+  async function attemptInner(
+    name: string,
+    start: URL,
+    max: number,
+    what: string,
+    signal: AbortSignal,
+    timedOut: () => boolean,
+    headerWatch: (on: boolean) => void,
+  ): Promise<Uint8Array> {
     const registryOrigin = parseHttpUrl(cfg.registryFor(name)).origin;
     let cur = start;
     for (let hop = 0; ; hop++) {
@@ -159,8 +197,12 @@ export function createRegistryClient(cfg: RegistryConfig, opts: ClientOptions = 
       }
       let res: Response;
       try {
-        res = await doFetch(cur.href, { headers, redirect: 'manual' });
+        headerWatch(true);
+        res = await doFetch(cur.href, { headers, redirect: 'manual', signal });
+        headerWatch(false);
       } catch (e) {
+        headerWatch(false);
+        if (timedOut()) throw new Retryable(`request to ${describe(cur)} timed out`);
         throw new Retryable(`request to ${describe(cur)} failed: ${e instanceof Error ? e.message : String(e)}`);
       }
       const s = res.status;
@@ -178,7 +220,7 @@ export function createRegistryClient(cfg: RegistryConfig, opts: ClientOptions = 
         cur = parseHttpUrl(next.href);
         continue;
       }
-      if (s === 200) return readCapped(res, max, what);
+      if (s === 200) return readCapped(res, max, what, timedOut);
       await res.body?.cancel();
       if (s === 401 || s === 403) {
         const hint = cfg.missingEnv.length > 0 ? `; unset environment variables: ${cfg.missingEnv.join(', ')}` : '';
@@ -246,7 +288,15 @@ export function createRegistryClient(cfg: RegistryConfig, opts: ClientOptions = 
   }
 
   return {
+    /**
+     * The result is a download-gating hint (does this package have a tarball, and
+     * where), NOT trusted script data: the manifest is not integrity-verified.
+     * Install scripts must be read from the verified tarball's package.json.
+     */
     async manifest(name, version) {
+      if (!NAME_RE.test(name) || name.length > 214 || version === '' || /[/\\]|\.\./.test(version)) {
+        throw new RegistryError('not-found', 'invalid package name or version');
+      }
       const registry = cfg.registryFor(name);
       const key = `${registry}|${name}|${version}`;
       const cached = await cacheGet(key);
@@ -265,6 +315,7 @@ export function createRegistryClient(cfg: RegistryConfig, opts: ClientOptions = 
 
     async tarball(name, url, integrity) {
       if (integrity === undefined || integrity === '') throw new RegistryError('integrity', 'no integrity available');
+      if (!SRI_ALGO.test(integrity)) throw new RegistryError('integrity', 'integrity has no supported algorithm');
       const cached = await cacheGet(integrity);
       if (cached !== undefined && verifySri(cached, integrity)) return cached;
       if (opts.offline === true) throw new RegistryError('offline', `tarball for ${name} is not in the cache and offline mode is on`);

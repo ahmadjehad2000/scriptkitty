@@ -1,0 +1,82 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "@kitty-fixture/root",
+      "dependencies": {
+        "@kitty-fixture/a": "^1.0.0",
+        "@kitty-fixture/alias": "npm:@kitty-fixture/b@^2.0.0",
+        "@kitty-fixture/c": "^3.0.0",
+        "@kitty-fixture/dir": "file:./local/dir",
+        "@kitty-fixture/flat": "1.0.0",
+        "@kitty-fixture/g": "git+file:///kitty-fixture/g.git",
+        "@kitty-fixture/gh": "github:kitty/gh#v1",
+        "@kitty-fixture/http": "http://127.0.0.1:4873/@kitty-fixture/a/-/a-1.1.0.tgz",
+        "@kitty-fixture/linked": "link:./local/linked",
+        "@kitty-fixture/m": "1.0.0",
+        "@kitty-fixture/mirror": "1.0.0",
+        "@kitty-fixture/noint": "1.0.0",
+        "@kitty-fixture/peer": "1.0.0",
+        "@kitty-fixture/tgz": "file:./local/t-1.0.0.tgz",
+        "@kitty-fixture/ws": "workspace:*",
+      },
+      "devDependencies": {
+        "@kitty-fixture/s": "1.0.0",
+      },
+    },
+    "packages/ws": {
+      "name": "@kitty-fixture/ws",
+      "version": "1.0.0",
+      "dependencies": {
+        "@kitty-fixture/a": "1.0.0",
+      },
+    },
+  },
+  "trustedDependencies": [
+    "@kitty-fixture/c",
+    "@kitty-fixture/dir",
+  ],
+  "patchedDependencies": {
+    "@kitty-fixture/peer@1.0.0": "patches/@kitty-fixture%2Fpeer@1.0.0.patch",
+  },
+  "packages": {
+    "@kitty-fixture/a": ["@kitty-fixture/a@1.1.0", "", {}, "sha512-ywiwu6kGR+dfjoCy/30YnPS0seoVVxHCCc+TRgva/imNdngb9inSUsm4fE76n1XTc1rurWUBBhd/BluP+9sjEw=="],
+
+    "@kitty-fixture/alias": ["@kitty-fixture/b@2.0.0", "", {}, "sha512-yDkUz7EugHhoHkmQjqxQ5lYqHCIluZHBfeBqajgV398hY79pUhsgD/Comkkz/qAREwWR3CwgSqyE/ETe0269/w=="],
+
+    "@kitty-fixture/c": ["@kitty-fixture/c@3.0.0", "", { "hasInstallScript": true }, "sha512-S3fTs/n6sygcmwPij2fqVxAI3mRcrULvhwcYak7bT8kKs9BoBQBaodomBtJomUY9pq6UqTXQqfCxSZajYaKPaA=="],
+
+    "@kitty-fixture/dir": ["@kitty-fixture/dir@file:local/dir", { "hasInstallScript": true }],
+
+    "@kitty-fixture/flat": ["@kitty-fixture/flat@1.0.0", "https://cdn.kitty-fixture.invalid/flat.tgz", {}, "sha512-IWAamo+t8GBab8gewVitrV5vAoyXoBKAm0+UVkaxh9C6Bj4oqGXtG8aIQjJc3CbOT7cqNEyCFXXyw8AwpdPQtg=="],
+
+    "@kitty-fixture/g": ["@kitty-fixture/g@git+file:///kitty-fixture/g.git#492dc0fea3d4fd2af73cde3b5378eb0c7a3fef21", { "hasInstallScript": true }, "492dc0fea3d4fd2af73cde3b5378eb0c7a3fef21"],
+
+    "@kitty-fixture/gh": ["@kitty-fixture/gh@github:kitty/gh#abc1234", { "hasInstallScript": true }, "kitty-gh-abc1234", "sha512-vRSdZp4BT1DAj7H3OZjfd9a929/zHyCuCqScdB8fqCw2GZ+D1+8OzvGe/a5/FLQIQN3X5cjvopwSfzk/EdJmYg=="],
+
+    "@kitty-fixture/http": ["@kitty-fixture/a@http://127.0.0.1:4873/@kitty-fixture/a/-/a-1.1.0.tgz", {}, "sha512-ywiwu6kGR+dfjoCy/30YnPS0seoVVxHCCc+TRgva/imNdngb9inSUsm4fE76n1XTc1rurWUBBhd/BluP+9sjEw=="],
+
+    "@kitty-fixture/linked": ["@kitty-fixture/linked@link:./local/linked", {}],
+
+    "@kitty-fixture/m": ["@kitty-fixture/m@1.0.0", "", { "dependencies": { "@kitty-fixture/dep": "^1.0.0" }, "optionalDependencies": { "@kitty-fixture/opt": "1.0.0" }, "peerDependencies": { "@kitty-fixture/peer": "^1.0.0", "@kitty-fixture/peer2": "^1.0.0" }, "optionalPeers": ["@kitty-fixture/peer2"], "os": "!win32", "cpu": "x64", "libc": "glibc", "hasInstallScript": true, "bin": { "kitty-m": "cli.js" } }, "sha512-b7gj4ntRkgNJ/qoM+ZsNV+uUj7QqUaRbfi79Z1/jzAtY13qz8pshtZuauYmUF2x/+x84vGCYvgr3kmyqrRfVYg=="],
+
+    "@kitty-fixture/mirror": ["@kitty-fixture/mirror@1.0.0", "https://mirror.kitty-fixture.invalid/@kitty-fixture/mirror/-/mirror-1.0.0.tgz", {}, "sha512-SjWtsrQDWicvKZrB6F3KfSLTfE93p5+H3HfR9VjnhXtlPLyo7wCUB2VhfN+9ZJUBhmMSAnsVHA8pT5BaX0PH4A=="],
+
+    "@kitty-fixture/noint": ["@kitty-fixture/noint@1.0.0", "", {}, ""],
+
+    "@kitty-fixture/opt": ["@kitty-fixture/opt@1.0.0", "", { "os": [ "linux", "darwin", ], "cpu": [ "x64", "arm64", ] }, "sha512-eAKb29txokcxPo/LkPbsnMzOfCgK+NC/Be6D22M+R7BuAFj0PIEu31EuAY/Ct3ij0AVsWIwUi0hhYnEQ0GFjKA=="],
+
+    "@kitty-fixture/peer": ["@kitty-fixture/peer@1.0.0", "", {}, "sha512-d/ra+iWQ0BvLIKpczjnfNgtlSZC35+6GyR2TJf2FcsVsdQB1c5f58ZzYBEg3VBUuQHWDDt+G9sjPAtvYUABx+w=="],
+
+    "@kitty-fixture/s": ["@kitty-fixture/s@1.0.0", "", { "hasInstallScript": true }, "sha512-VIcJbE3Tdic4+Rdhn9ygGMAK/mpxeNhxezHDXr0Jtfp66vHpDdAcyxuhxwRPn25yNGPQDeeUHjyo+3c3CSBPiw=="],
+
+    "@kitty-fixture/tgz": ["@kitty-fixture/tgz@./local/t-1.0.0.tgz", {}, "sha512-fZFI3V3OgsqxFk1tKE1NMlNlTeW4Wy9Q3qNxMQLaJBNLPxYBZ8U1xYlVmJOGeDVmzOCcpnqxOiIbUMOCjiyyLw=="],
+
+    "@kitty-fixture/ws": ["@kitty-fixture/ws@workspace:packages/ws"],
+
+    "@kitty-fixture/m/@kitty-fixture/dep": ["@kitty-fixture/dep@1.0.0", "", { "bundled": true }, "sha512-EJsh1y4bVvVESyjKejOiyIgooH3LVuVHl2POg523X1Jz8vzN6HfEb+dZG0vDSk74V5OSUjrvWvYJqOHCMPoE+Q=="],
+
+    "@kitty-fixture/ws/@kitty-fixture/a": ["@kitty-fixture/a@1.0.0", "", { "hasInstallScript": true }, "sha512-ksybybX5NkVzy+sNhDzyg9l9okIiGBiKMuAt76OrT+7j0Phj3ETrnlPt2Z7007SMsPQZyDAoHKerEy4Kc4sLSA=="],
+  }
+}

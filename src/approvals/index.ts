@@ -1,11 +1,12 @@
 import type { PmApproval, PmId } from '../core/model.js';
 import type { ReadFile } from '../util/fsread.js';
+import { bunApprovals } from './bun.js';
 import { npmApprovals } from './npm.js';
 import { pnpmApprovals } from './pnpm.js';
 import { yarnBerryApprovals, yarnClassicApprovals } from './yarn.js';
 import type { ApprovalReader } from './types.js';
 
-const readers: ApprovalReader[] = [npmApprovals, pnpmApprovals, yarnClassicApprovals, yarnBerryApprovals];
+const readers: ApprovalReader[] = [npmApprovals, pnpmApprovals, yarnClassicApprovals, yarnBerryApprovals, bunApprovals];
 
 /** Later tasks append readers here. Idempotent. */
 export function registerApprovalReader(r: ApprovalReader): void {

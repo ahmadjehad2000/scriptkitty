@@ -25,7 +25,11 @@ describe('detectLockfiles', () => {
   });
   it('bun.lockb beside another lockfile is still an error; with bun.lock it is fine', async () => {
     await expect(det({ 'package-lock.json': LOCK, 'bun.lockb': 'x' })).rejects.toThrow(/bun install --save-text-lockfile/);
-    await expect(det({ 'package-lock.json': LOCK, 'bun.lockb': 'x', 'bun.lock': '{}' })).rejects.toThrow(/unsupported lockfile format: "bun.lock"/);
+    const r = await det({ 'package-lock.json': LOCK, 'bun.lockb': 'x', 'bun.lock': '{}' });
+    expect(r.map((x) => [x.path, x.adapter.pm])).toEqual([
+      ['package-lock.json', 'npm'],
+      ['bun.lock', 'bun'],
+    ]);
   });
   it('a listed lockfile with no accepting adapter fails closed', async () => {
     await expect(det({ 'package-lock.json': LOCK, 'deno.lock': '{}' })).rejects.toThrow(/unsupported lockfile format: "deno.lock"/);

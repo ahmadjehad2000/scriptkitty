@@ -2,7 +2,8 @@
  * The check/init engine: lockfiles → packages → fingerprints → findings.
  *
  * - Head: every detected lockfile (or only `lockfile`), packages concatenated, each keeping its own
- *   `lockfile`. Pins come from the head `scriptkitty.lock.json`.
+ *   `lockfile`, each refined by its adapter with the tree beside it (Bun: package.json#patchedDependencies).
+ *   Pins come from the head `scriptkitty.lock.json`.
  * - Approvals (R36): with a base, only PM approvals present on both base and head (name + PM)
  *   count, so a PR cannot approve its own install script; without a base, the head's.
  * - Analysed on head (R37): every entry except link/workspace (the project itself); pinned and
@@ -85,10 +86,7 @@ async function loadHead(o: { head: ReadFile; headExists: Exists; lockfile?: stri
     }
   }
   const pkgs = await resolveEffectiveRegistries(
-    await resolveLocalShadows(
-      found.flatMap((l) => l.adapter.parse(l.content, l.path)),
-      o.head,
-    ),
+    await resolveLocalShadows(await parseAll(found, o.head), o.head),
     found,
     o.head,
     o.client,
@@ -98,6 +96,16 @@ async function loadHead(o: { head: ReadFile; headExists: Exists; lockfile?: stri
   const pinText = await o.head(PIN_FILENAME);
   const pins = pinText === undefined ? emptyPins() : parsePins(pinText);
   return { lockfiles: found.map(({ path, adapter }) => ({ path, adapter })), pkgs, approvals, pins };
+}
+
+/** Each lockfile parsed by its adapter, then refined with the tree the package manager reads beside it. */
+async function parseAll(found: { path: string; adapter: LockfileAdapter; content: string }[], read: ReadFile): Promise<ResolvedPackage[]> {
+  const out: ResolvedPackage[] = [];
+  for (const l of found) {
+    const pkgs = l.adapter.parse(l.content, l.path);
+    out.push(...(l.adapter.refine === undefined ? pkgs : await l.adapter.refine(pkgs, read, l.path)));
+  }
+  return out;
 }
 
 /**
@@ -308,7 +316,7 @@ async function loadBase(o: CheckOptions, base: ReadFile, h: HeadState): Promise<
   if (o.lockfile !== undefined && found.some((l) => l.path === o.lockfile)) found = found.filter((l) => l.path === o.lockfile);
   let pkgs: ResolvedPackage[];
   try {
-    pkgs = found.flatMap((l) => l.adapter.parse(l.content, l.path));
+    pkgs = await parseAll(found, base);
   } catch (e) {
     throw baseLockfileError(e);
   }

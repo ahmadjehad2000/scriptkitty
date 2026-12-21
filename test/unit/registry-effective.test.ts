@@ -86,8 +86,9 @@ describe('R57: the registry the package manager fetches a lockfile entry without
     }
     expect((await of('pnpm', { '.npmrc': '@kitty-fixture:registry=${NOPE}\n' }))(`${S}a`)).toBeUndefined();
     expect((await of('pnpm', { '.npmrc': '@other:registry=${NOPE}\n' }))(`${S}a`)).toBe(NPM);
-    // bun's own bunfig.toml can set the registry; yarn classic reads .yarnrc
-    expect((await of('bun', { 'bunfig.toml': '[install]\nregistry = "https://b.invalid"\n' }))(`${S}a`)).toBeUndefined();
+    // bun reads its own bunfig.toml (R63; lockfile-bun.test.ts), in a subset; yarn classic reads .yarnrc
+    expect((await of('bun', { 'bunfig.toml': '[install]\nregistry = "https://b.invalid"\n' }))(`${S}a`)).toBe('https://b.invalid/');
+    expect((await of('bun', { 'bunfig.toml': '[install]\nregistry = """https://b.invalid"""\n' }))(`${S}a`)).toBeUndefined();
     expect((await of('yarn-classic', {}))(`${S}a`)).toBe(YARN);
     expect((await of('yarn-classic', { '.yarnrc': 'registry "https://c.invalid"\n' }))(`${S}a`)).toBeUndefined();
   });

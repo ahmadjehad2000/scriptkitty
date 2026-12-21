@@ -15,11 +15,16 @@
  *   `.npmrc` and `NPM_CONFIG_REGISTRY` are never read. A trailing `/` is dropped.
  *   Not modelled, so unknown: `YARN_RC_FILENAME` (another rc file), `YARN_NPM_SCOPES` (for scoped names).
  *   Not read (lower precedence, so at worst a false finding): .yarnrc.yml files above the project, ~/.yarnrc.yml.
- * - npm, pnpm, Bun, Deno (npm config): `@scope:registry`, then `registry`, each from env (`npm_config_registry`),
+ * - npm, pnpm, Deno (npm config): `@scope:registry`, then `registry`, each from env (`npm_config_registry`),
  *   the project `.npmrc`, then the user `.npmrc`; default https://registry.npmjs.org. Keys are read as the `ini`
  *   package reads them (quotes, comments, a `[]` suffix); any but the canonical spelling of a registry key makes
- *   the file unknown (NC1). The engine consults this only for SRI-less entries without a URL (R59: Bun, Deno). Bun's `bunfig.toml` is not
- *   read: its presence makes every registry unknown.
+ *   the file unknown (NC1). The engine consults this only for SRI-less entries without a URL (R59: Bun, Deno).
+ * - Bun 1.4.4 (R63, observed with real installs, task-17 report): a scope's registry from bunfig.toml
+ *   `[install.scopes]`, then the project `.npmrc`, then the user `.npmrc` beats any default registry; the default
+ *   registry is env `BUN_CONFIG_REGISTRY`, then `NPM_CONFIG_REGISTRY`, then `npm_config_registry`, then bunfig.toml
+ *   `[install] registry`, then the project `.npmrc`, then the user `.npmrc`, then https://registry.npmjs.org.
+ *   bunfig.toml is read in a small TOML subset (bunfigLayer); anything else in it makes every registry unknown.
+ *   Not read (machine config, not the tree under review): ~/.bunfig.toml and $XDG_CONFIG_HOME/.bunfig.toml.
  * - Yarn classic: its `.yarnrc` is not read: its presence makes every registry unknown; else as npm, with the
  *   default https://registry.yarnpkg.com.
  */
@@ -229,6 +234,235 @@ async function npmStyleRegistry(read: ReadFile, machine: MachineRegistryConfig, 
   };
 }
 
+const BUN_ENV = ['BUN_CONFIG_REGISTRY', 'NPM_CONFIG_REGISTRY', 'npm_config_registry'] as const;
+
+async function bunRegistry(read: ReadFile, machine: MachineRegistryConfig): Promise<RegistryOf> {
+  const toml = await read('bunfig.toml');
+  const bunfig = toml === undefined ? { scopes: new Map<string, Value>() } : bunfigLayer(toml);
+  if (bunfig === undefined) return UNKNOWN;
+  const npmrcs: NpmrcLayer[] = [];
+  for (const text of [await read('.npmrc'), machine.userNpmrc]) {
+    if (text === undefined) continue;
+    const l = npmrcLayer(text, machine.env);
+    if (l === undefined) return UNKNOWN;
+    npmrcs.push(l);
+  }
+  const envKey = BUN_ENV.find((k) => machine.env[k] !== undefined);
+  const envReg: Value | undefined = envKey === undefined ? undefined : valueOf(machine.env[envKey]!);
+  const layers = [bunfig, ...npmrcs];
+  return (name) => {
+    const scope = scopeOf(name);
+    if (scope !== undefined) {
+      for (const l of layers) {
+        const s = l.scopes.get(scope);
+        if (s !== undefined) return pick(s);
+      }
+    }
+    if (envReg !== undefined) return pick(envReg);
+    for (const l of layers) if (l.registry !== undefined) return pick(l.registry);
+    return NPM_DEFAULT;
+  };
+}
+
+const TOML_BARE = /^[A-Za-z0-9_-]+$/;
+const BUN_SCOPE = /^@?([a-z0-9][a-z0-9._~-]*)$/;
+// Characters some TOML reader may take for a line break or whitespace where this one does not (Bun's TOML lexer
+// shares its JS lexer): refused anywhere in the file.
+const TOML_ODD = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u00a0\u1680\u2000-\u200b\u2028\u2029\u202f\u205f\u3000\ufeff]|\r(?!\n)/;
+
+interface TomlKey {
+  parts: string[];
+  /** Which parts were quoted. */
+  quoted: boolean[];
+}
+
+/**
+ * bunfig.toml in the subset Bun's TOML reader and this one read alike (R63): comments, `[a.b]` headers of bare
+ * keys, and one `key = value` per line (dotted bare keys, as Bun reads them) with a single-line value;
+ * `install.registry` and `install.scopes.<scope>` (the scope part may be quoted, with or without '@') as a plain
+ * string (no escapes; a `$` makes the value unknown) or a one-line inline table with a `url` string. Anything else
+ * that is, or could hide, an install registry or scope setting (other quoted keys or spellings, deeper keys,
+ * inline `install`/`scopes` tables, duplicates, multi-line strings or arrays anywhere, odd whitespace, an
+ * unparsable line) makes the whole file unknown (undefined). A file Bun itself refuses stops Bun's install.
+ */
+export function bunfigLayer(text: string): NpmrcLayer | undefined {
+  if (TOML_ODD.test(text)) return undefined;
+  const out: NpmrcLayer = { scopes: new Map() };
+  let section: string[] = [];
+  const seenTables = new Set<string>();
+  const seenKeys = new Set<string>();
+  for (const raw of text.split('\n')) {
+    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    let i = skipWs(line, 0);
+    if (i >= line.length || line[i] === '#') continue;
+    if (line[i] === '[') {
+      if (line[i + 1] === '[') return undefined;
+      const k = tomlKey(line, skipWs(line, i + 1));
+      if (k === undefined || k.key.quoted.some((q) => q)) return undefined;
+      i = skipWs(line, k.end);
+      if (line[i] !== ']' || !restIsComment(line, i + 1)) return undefined;
+      section = k.key.parts;
+      const id = section.join('.');
+      if (seenTables.has(id) || headerArea(section) === 'unknown') return undefined;
+      seenTables.add(id);
+      continue;
+    }
+    const k = tomlKey(line, i);
+    if (k === undefined) return undefined;
+    i = skipWs(line, k.end);
+    if (line[i] !== '=') return undefined;
+    const vStart = skipWs(line, i + 1);
+    const full = [...section, ...k.key.parts];
+    const quoted = [...section.map(() => false), ...k.key.quoted];
+    const id = full.join('\u0000');
+    if (seenKeys.has(id)) return undefined;
+    seenKeys.add(id);
+    const area = installArea(full);
+    if (area === 'unknown') return undefined;
+    if (area === 'other') {
+      if (quoted.some((q) => q)) return undefined;
+      const end = skipValue(line, vStart);
+      if (end === undefined || !restIsComment(line, end)) return undefined;
+      continue;
+    }
+    if (quoted.some((q, n) => q && !(area === 'scope' && n === 2))) return undefined;
+    const v = registryValue(line, vStart);
+    if (v === undefined) return undefined;
+    if (area === 'registry') out.registry = valueOf(v);
+    else {
+      const m = BUN_SCOPE.exec(full[2]!);
+      if (m === null || out.scopes.has(m[1]!)) return undefined;
+      out.scopes.set(m[1]!, valueOf(v));
+    }
+  }
+  return out;
+}
+
+/** Where a `key = value` path falls: the default registry, one scope, any other key, or a form not read here. */
+function installArea(p: string[]): 'registry' | 'scope' | 'other' | 'unknown' {
+  const [head, second] = p;
+  if (head !== 'install') return head?.toLowerCase() === 'install' ? 'unknown' : 'other';
+  if (second === undefined) return 'unknown';
+  if (second === 'registry') return p.length === 2 ? 'registry' : 'unknown';
+  if (second === 'scopes') return p.length === 3 ? 'scope' : 'unknown';
+  return second.toLowerCase() === 'registry' || second.toLowerCase() === 'scopes' ? 'unknown' : 'other';
+}
+
+/** Whether a `[table]` header is one read here: `[install]`, `[install.scopes]`, or no registry setting at all. */
+function headerArea(p: string[]): 'ok' | 'unknown' {
+  const [head, second] = p;
+  if (head !== 'install') return head?.toLowerCase() === 'install' ? 'unknown' : 'ok';
+  if (second === undefined) return 'ok';
+  if (second === 'scopes') return p.length === 2 ? 'ok' : 'unknown';
+  return second === 'registry' || second.toLowerCase() === 'registry' || second.toLowerCase() === 'scopes' ? 'unknown' : 'ok';
+}
+
+const skipWs = (s: string, i: number): number => {
+  while (i < s.length && (s[i] === ' ' || s[i] === '\t')) i++;
+  return i;
+};
+const restIsComment = (s: string, i: number): boolean => {
+  const j = skipWs(s, i);
+  return j >= s.length || s[j] === '#';
+};
+
+/** A dotted key of bare parts and quoted parts without escapes; undefined when it is anything else. */
+function tomlKey(s: string, i: number): { key: TomlKey; end: number } | undefined {
+  const key: TomlKey = { parts: [], quoted: [] };
+  for (;;) {
+    const q = s[i];
+    if (q === '"' || q === "'") {
+      const end = s.indexOf(q, i + 1);
+      if (end < 0) return undefined;
+      const part = s.slice(i + 1, end);
+      if (part.includes('\\') || part.includes('"') || part.includes("'")) return undefined;
+      key.parts.push(part);
+      key.quoted.push(true);
+      i = end + 1;
+    } else {
+      let j = i;
+      while (j < s.length && /[A-Za-z0-9_-]/.test(s[j]!)) j++;
+      const part = s.slice(i, j);
+      if (!TOML_BARE.test(part)) return undefined;
+      key.parts.push(part);
+      key.quoted.push(false);
+      i = j;
+    }
+    const k = skipWs(s, i);
+    if (s[k] !== '.') return { key, end: i };
+    i = skipWs(s, k + 1);
+  }
+}
+
+/** A plain one-line string (basic without escapes, or literal) at `i`: its text and end, or undefined. */
+function plainString(s: string, i: number): { text: string; end: number } | undefined {
+  const q = s[i];
+  if (q !== '"' && q !== "'") return undefined;
+  if (s.startsWith(q.repeat(3), i)) return undefined;
+  const end = s.indexOf(q, i + 1);
+  if (end < 0) return undefined;
+  const text = s.slice(i + 1, end);
+  if (q === '"' && text.includes('\\')) return undefined;
+  return { text, end: end + 1 };
+}
+
+/** `"url"` or `{ url = "url", token = "…", … }` (strings only, each key once), then only a comment. */
+function registryValue(s: string, i: number): string | undefined {
+  const str = plainString(s, i);
+  if (str !== undefined) return restIsComment(s, str.end) ? str.text : undefined;
+  if (s[i] !== '{') return undefined;
+  const fields = new Map<string, string>();
+  i = skipWs(s, i + 1);
+  if (s[i] === '}') return undefined;
+  for (;;) {
+    const k = tomlKey(s, i);
+    if (k === undefined || k.key.parts.length !== 1 || k.key.quoted[0] === true) return undefined;
+    const name = k.key.parts[0]!;
+    i = skipWs(s, k.end);
+    if (s[i] !== '=') return undefined;
+    const v = plainString(s, skipWs(s, i + 1));
+    if (v === undefined || fields.has(name)) return undefined;
+    fields.set(name, v.text);
+    i = skipWs(s, v.end);
+    if (s[i] === ',') {
+      i = skipWs(s, i + 1);
+      continue;
+    }
+    if (s[i] !== '}' || !restIsComment(s, i + 1)) return undefined;
+    return fields.get('url');
+  }
+}
+
+/** The end of a one-line TOML value at `i` (strings, numbers, booleans, dates, arrays and inline tables). */
+function skipValue(s: string, i: number): number | undefined {
+  let depth = 0;
+  let j = i;
+  if (j >= s.length) return undefined;
+  while (j < s.length) {
+    const c = s[j]!;
+    if (c === '"' || c === "'") {
+      if (s.startsWith(c.repeat(3), j)) return undefined;
+      let k = j + 1;
+      while (k < s.length && s[k] !== c) k += c === '"' && s[k] === '\\' ? 2 : 1;
+      if (k >= s.length) return undefined;
+      j = k + 1;
+    } else if (c === '[' || c === '{') {
+      depth++;
+      j++;
+    } else if (c === ']' || c === '}') {
+      if (--depth < 0) return undefined;
+      j++;
+    } else if (c === '#' && depth === 0) break;
+    else if (c === '#') return undefined;
+    else j++;
+  }
+  if (depth !== 0) return undefined;
+  // a bare value (not a string or a bracket) must be one token
+  const v = s.slice(i, j).trim();
+  if (v === '' || (!/^["'[{]/.test(v) && !/^[A-Za-z0-9_+:.-]+$/.test(v))) return undefined;
+  return j;
+}
+
 /**
  * R57: the registry `pm` fetches each package from when its lockfile entry has no URL, read from `read` (the
  * tree under review, at its root) plus `machine`. One lookup function per call; reusable for every adapter.
@@ -241,8 +475,7 @@ export async function pmRegistryFor(pm: PmId, read: ReadFile, machine: MachineRe
       if ((await read('.yarnrc')) !== undefined) return UNKNOWN;
       return npmStyleRegistry(read, machine, YARN_DEFAULT);
     case 'bun':
-      if ((await read('bunfig.toml')) !== undefined) return UNKNOWN;
-      return npmStyleRegistry(read, machine, NPM_DEFAULT);
+      return bunRegistry(read, machine);
     case 'npm':
     case 'pnpm':
     case 'deno':

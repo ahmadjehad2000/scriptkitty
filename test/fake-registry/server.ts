@@ -21,6 +21,10 @@ export interface FakePkg {
   extraEntries?: RawEntry[];
   /** Advertise `dist.tarball` without `dist.integrity`. */
   omitManifestIntegrity?: boolean;
+  /** Extra package.json fields (dependencies, bin, os, ...) in both the manifest and the tarball. */
+  fields?: Record<string, unknown>;
+  /** Advertise exactly this `dist.tarball` (another host; nothing is served there). */
+  tarballUrl?: string;
 }
 
 export interface FakeOpts {
@@ -31,6 +35,8 @@ export interface FakeOpts {
   requireToken?: string;
   /** Advertise `dist.tarball` under this base URL (with trailing slash) instead of our own. */
   tarballBase?: string;
+  /** Advertise `dist.tarball` in the npm registry layout `<base><name>/-/<basename>-<version>.tgz`. */
+  registryLayout?: boolean;
   /** Extra headers on failFirst responses, e.g. Retry-After. */
   failHeaders?: Record<string, string>;
   /** 'headers': accept and never respond. 'body': send headers, then 1 byte per 100ms. */
@@ -50,6 +56,8 @@ export interface FakeRegistry {
   /** Tarball URL and SRI of the (uncorrupted) tarball for a served package. */
   dist(name: string, version: string): { tarball: string; integrity: string };
   requests: FakeRequest[];
+  /** The bytes a GET of this tarball path is answered with (either layout), or undefined. */
+  served(path: string): Uint8Array | undefined;
   close(): Promise<void>;
 }
 
@@ -61,7 +69,7 @@ interface Built {
 }
 
 function build(pkg: FakePkg): Built {
-  const pj: Record<string, unknown> = { name: pkg.name, version: pkg.version };
+  const pj: Record<string, unknown> = { ...pkg.fields, name: pkg.name, version: pkg.version };
   if (pkg.scripts !== undefined) pj['scripts'] = pkg.scripts;
   if (pkg.gypfile !== undefined) pj['gypfile'] = pkg.gypfile;
   const good = writeTarGz(
@@ -79,10 +87,12 @@ export async function startFakeRegistry(pkgs: FakePkg[], opts: FakeOpts = {}): P
   const requests: FakeRequest[] = [];
   let failures = opts.failFirst ?? 0;
   let base = '';
-  const tarballUrl = (b: Built): string => `${opts.tarballBase ?? base}-/${b.file}`;
+  const tarballUrl = (b: Built): string =>
+    b.pkg.tarballUrl ??
+    (opts.registryLayout === true ? `${opts.tarballBase ?? base}${b.pkg.name}/-/${b.file}` : `${opts.tarballBase ?? base}-/${b.file}`);
 
   const manifestOf = (b: Built): Record<string, unknown> => {
-    const m: Record<string, unknown> = { name: b.pkg.name, version: b.pkg.version };
+    const m: Record<string, unknown> = { ...b.pkg.fields, name: b.pkg.name, version: b.pkg.version };
     const scripts = b.pkg.advertisedScripts ?? b.pkg.scripts;
     if (scripts !== undefined) m['scripts'] = scripts;
     if (b.pkg.gypfile !== undefined) m['gypfile'] = b.pkg.gypfile;
@@ -157,6 +167,13 @@ export async function startFakeRegistry(pkgs: FakePkg[], opts: FakeOpts = {}): P
       return { tarball: tarballUrl(b), integrity: b.integrity };
     },
     requests,
+    served(path) {
+      const segs = path.split('?')[0]!.split('/').filter((x) => x !== '');
+      const file = segs.at(-1);
+      if (segs.at(-2) !== '-') return undefined;
+      const name = segs.slice(0, -2).map((x) => decodeURIComponent(x)).join('/');
+      return built.find((b) => b.file === file && (name === '' || b.pkg.name === name))?.tgz;
+    },
     close: () =>
       new Promise<void>((resolve, reject) => {
         server.closeAllConnections();

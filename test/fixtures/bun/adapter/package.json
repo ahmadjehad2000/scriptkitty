@@ -1,0 +1,35 @@
+{
+  "name": "@kitty-fixture/root",
+  "version": "0.0.0",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "dependencies": {
+    "@kitty-fixture/a": "^1.0.0",
+    "@kitty-fixture/alias": "npm:@kitty-fixture/b@^2.0.0",
+    "@kitty-fixture/c": "^3.0.0",
+    "@kitty-fixture/m": "1.0.0",
+    "@kitty-fixture/peer": "1.0.0",
+    "@kitty-fixture/mirror": "1.0.0",
+    "@kitty-fixture/flat": "1.0.0",
+    "@kitty-fixture/noint": "1.0.0",
+    "@kitty-fixture/dir": "file:./local/dir",
+    "@kitty-fixture/linked": "link:./local/linked",
+    "@kitty-fixture/ws": "workspace:*",
+    "@kitty-fixture/http": "http://127.0.0.1:4873/@kitty-fixture/a/-/a-1.1.0.tgz",
+    "@kitty-fixture/tgz": "file:./local/t-1.0.0.tgz",
+    "@kitty-fixture/g": "git+file:///kitty-fixture/g.git",
+    "@kitty-fixture/gh": "github:kitty/gh#v1"
+  },
+  "devDependencies": {
+    "@kitty-fixture/s": "1.0.0"
+  },
+  "trustedDependencies": [
+    "@kitty-fixture/c",
+    "@kitty-fixture/dir"
+  ],
+  "patchedDependencies": {
+    "@kitty-fixture/peer@1.0.0": "patches/@kitty-fixture%2Fpeer@1.0.0.patch"
+  }
+}

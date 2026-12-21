@@ -15,9 +15,10 @@ export function quoteClip(s: string, max = 80): string {
 
 /**
  * One linear, regex-free pass: 1-based line of the first `"<key>": {` occurrence (key at line start,
- * after spaces/tabs) for every object-valued key. Keys are decoded with JSON.parse; first wins.
+ * after spaces/tabs) for every object-valued key (array-valued with `opener` '['). Keys are decoded with
+ * JSON.parse; first wins.
  */
-export function objectKeyLines(content: string): Map<string, number> {
+export function objectKeyLines(content: string, opener: '{' | '[' = '{'): Map<string, number> {
   const out = new Map<string, number>();
   const n = content.length;
   const blank = (i: number): number => {
@@ -39,7 +40,7 @@ export function objectKeyLines(content: string): Map<string, number> {
         j = blank(j + 1);
         if (content[j] === ':') {
           j = blank(j + 1);
-          if (content[j] === '{') {
+          if (content[j] === opener) {
             try {
               const k: unknown = JSON.parse(lit);
               if (typeof k === 'string' && !out.has(k)) out.set(k, line);

@@ -91,7 +91,7 @@ tarball the workflow built:
    running any script:
 
    ```sh
-   npm publish out/scriptkitty-<version>.tgz --access public --ignore-scripts
+   npm publish ./out/scriptkitty-<version>.tgz --access public --ignore-scripts
    ```
 
    This first version has no npm provenance, because provenance can only be produced in CI. Its GitHub release

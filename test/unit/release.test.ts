@@ -199,8 +199,15 @@ describe('release.yml', () => {
   it('npm-publish: trusted publishing behind the release environment, provenance, the built tarball, no scripts, no token', () => {
     expect(publish!.environment).toBe('release');
     const r = runs(publish!);
-    expect(r).toContain('npm publish "out/$TARBALL" --provenance --access public --ignore-scripts');
-    expect(r).toContain('echo "$TARBALL_SHA256  out/$TARBALL" | sha256sum -c -');
+    expect(r).toContain('npm publish "./out/$TARBALL" --provenance --access public --ignore-scripts');
+    expect(r).toContain('echo "$TARBALL_SHA256  ./out/$TARBALL" | sha256sum -c -');
+    // npm-package-arg reads a bare `out/x.tgz` as a GitHub `user/repo` shorthand (git ls-remote over ssh): a file spec
+    // must start with ./, /, ~/ or a drive letter.
+    const publishArgs = [...r.matchAll(/npm publish\s+("[^"]+"|\S+)/g)].map((m) => m[1]!.replace(/^"|"$/g, ''));
+    expect(publishArgs.length).toBeGreaterThan(0);
+    for (const a of publishArgs) expect(a, `npm publish ${a}`).toMatch(/^\.\//);
+    // the first-publish bootstrap in docs/release.md passes the same kind of argument
+    for (const m of read('docs/release.md').matchAll(/npm publish\s+(\S+)/g)) expect(m[1], `docs/release.md: npm publish ${m[1]}`).toMatch(/^\.\//);
     expect(build!.outputs).toEqual({ tarball: '${{ steps.pack.outputs.tarball }}', 'tarball-sha256': '${{ steps.pack.outputs.sha256 }}' });
     // trusted publishing: an OIDC token, never a stored npm token
     expect(text).not.toMatch(/NPM_TOKEN|NODE_AUTH_TOKEN|secrets\./);

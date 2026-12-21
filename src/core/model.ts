@@ -30,6 +30,11 @@ export interface Analyzed {
   scripted: boolean | 'unknown';
   fp?: ScriptFingerprint;
   incomplete?: string;
+  /** The (unverified) registry manifest was fetched and its install scripts differ from the tarball's. */
+  manifestMismatch?: boolean;
+  /** The tarball could not be analysed file by file; `fp` hashes the whole tarball (opaque). */
+  fallback?: 'tarball';
+  fallbackReason?: string;
 }
 
 export type FindingKind =

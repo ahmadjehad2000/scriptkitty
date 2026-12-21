@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { writeTarGz } from '../helpers/tar-write.js';
+import { writeTarGz, type RawEntry } from '../helpers/tar-write.js';
 
 export interface FakePkg {
   name: string;
@@ -13,6 +13,14 @@ export interface FakePkg {
   corruptTarball?: boolean;
   /** Respond to the tarball request with a 302 to this absolute URL. */
   tarballRedirect?: string;
+  /** Scripts the manifest advertises instead of `scripts` (the tarball keeps `scripts`). */
+  advertisedScripts?: Record<string, string>;
+  /** Raw tarball `package.json` text, replacing the generated one. */
+  packageJsonRaw?: string;
+  /** Extra raw entries appended to the tarball (e.g. a symlink). */
+  extraEntries?: RawEntry[];
+  /** Advertise `dist.tarball` without `dist.integrity`. */
+  omitManifestIntegrity?: boolean;
 }
 
 export interface FakeOpts {
@@ -39,6 +47,8 @@ export interface FakeRequest {
 export interface FakeRegistry {
   /** Base URL with trailing slash, 127.0.0.1 on an ephemeral port. */
   url: string;
+  /** Tarball URL and SRI of the (uncorrupted) tarball for a served package. */
+  dist(name: string, version: string): { tarball: string; integrity: string };
   requests: FakeRequest[];
   close(): Promise<void>;
 }
@@ -54,7 +64,10 @@ function build(pkg: FakePkg): Built {
   const pj: Record<string, unknown> = { name: pkg.name, version: pkg.version };
   if (pkg.scripts !== undefined) pj['scripts'] = pkg.scripts;
   if (pkg.gypfile !== undefined) pj['gypfile'] = pkg.gypfile;
-  const good = writeTarGz({ 'package.json': JSON.stringify(pj), ...pkg.files });
+  const good = writeTarGz(
+    { 'package.json': pkg.packageJsonRaw ?? JSON.stringify(pj), ...pkg.files },
+    pkg.extraEntries !== undefined ? { extraEntries: pkg.extraEntries } : {},
+  );
   const integrity = `sha512-${createHash('sha512').update(good).digest('base64')}`;
   const tgz = pkg.corruptTarball === true ? writeTarGz({ 'package.json': '{"tampered":true}' }) : good;
   const base = pkg.name.includes('/') ? pkg.name.slice(pkg.name.indexOf('/') + 1) : pkg.name;
@@ -66,12 +79,15 @@ export async function startFakeRegistry(pkgs: FakePkg[], opts: FakeOpts = {}): P
   const requests: FakeRequest[] = [];
   let failures = opts.failFirst ?? 0;
   let base = '';
+  const tarballUrl = (b: Built): string => `${opts.tarballBase ?? base}-/${b.file}`;
 
   const manifestOf = (b: Built): Record<string, unknown> => {
     const m: Record<string, unknown> = { name: b.pkg.name, version: b.pkg.version };
-    if (b.pkg.scripts !== undefined) m['scripts'] = b.pkg.scripts;
+    const scripts = b.pkg.advertisedScripts ?? b.pkg.scripts;
+    if (scripts !== undefined) m['scripts'] = scripts;
     if (b.pkg.gypfile !== undefined) m['gypfile'] = b.pkg.gypfile;
-    m['dist'] = { tarball: `${opts.tarballBase ?? base}-/${b.file}`, integrity: b.integrity };
+    m['dist'] = { tarball: tarballUrl(b) };
+    if (b.pkg.omitManifestIntegrity !== true) (m['dist'] as Record<string, string>)['integrity'] = b.integrity;
     return m;
   };
 
@@ -129,6 +145,11 @@ export async function startFakeRegistry(pkgs: FakePkg[], opts: FakeOpts = {}): P
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
   return {
     url: base,
+    dist(name, version) {
+      const b = built.find((x) => x.pkg.name === name && x.pkg.version === version);
+      if (b === undefined) throw new Error(`fake registry does not serve ${name}@${version}`);
+      return { tarball: tarballUrl(b), integrity: b.integrity };
+    },
     requests,
     close: () =>
       new Promise<void>((resolve, reject) => {

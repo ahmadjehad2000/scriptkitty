@@ -12,8 +12,7 @@
  */
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { constants as fsConstants } from 'node:fs';
-import { access, realpath, stat } from 'node:fs/promises';
+import { realpath, stat } from 'node:fs/promises';
 import * as path from 'node:path';
 import { UsageError } from '../core/model.js';
 import { checkRel, MAX_FILE_BYTES, type DigestFile, type DirEntry, type GitlinkOf, type LinkTarget, type ReadFile } from './fsread.js';
@@ -37,7 +36,7 @@ interface Run {
 
 /** File-system lookups locateGit makes (injectable so the Windows rules are testable anywhere). */
 export interface GitLookupFs {
-  /** A regular file the current user may execute (on Windows: a regular file). */
+  /** A regular file with an execute bit (on Windows: a regular file). */
   isExecutableFile(p: string): Promise<boolean>;
   realpath(p: string): Promise<string>;
   exists(p: string): Promise<boolean>;
@@ -46,10 +45,9 @@ export interface GitLookupFs {
 const realFs: GitLookupFs = {
   async isExecutableFile(p) {
     try {
-      if (!(await stat(p)).isFile()) return false;
-      if (process.platform === 'win32') return true;
-      await access(p, fsConstants.X_OK);
-      return true;
+      const st = await stat(p);
+      // mode bits, not access(X_OK): Deno's access() needs --allow-sys=uid, which least-privilege runs do not grant
+      return st.isFile() && (process.platform === 'win32' || (st.mode & 0o111) !== 0);
     } catch {
       return false;
     }

@@ -11259,17 +11259,13 @@ function fsReader(root, opts = {}) {
 // src/util/git.ts
 import { execFile } from "node:child_process";
 import { createHash as createHash5 } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
-import { access, realpath as realpath2, stat as stat2 } from "node:fs/promises";
+import { realpath as realpath2, stat as stat2 } from "node:fs/promises";
 import * as path7 from "node:path";
 var REF_RE = /^[A-Za-z0-9._/@^~{}-]+$/, OID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/, MAX_BUFFER = 67108864, realFs = {
   async isExecutableFile(p) {
     try {
-      if (!(await stat2(p)).isFile())
-        return !1;
-      if (process.platform === "win32")
-        return !0;
-      return await access(p, fsConstants.X_OK), !0;
+      let st = await stat2(p);
+      return st.isFile() && (process.platform === "win32" || (st.mode & 73) !== 0);
     } catch {
       return !1;
     }
@@ -11778,7 +11774,7 @@ function mrNoteBody(r, o) {
 }
 
 // src/registry/cache.ts
-import { constants as fsConstants2, mkdir, open as open2, rename, rm, writeFile } from "node:fs/promises";
+import { constants as fsConstants, mkdir, open as open2, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join as join2 } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -11791,7 +11787,7 @@ function createFsCache(dir, maxBytes = 209715200) {
     async get(key) {
       let file = join2(dir, sha256Hex(key)), fh;
       try {
-        let flags = fsConstants2.O_RDONLY | (fsConstants2.O_NOFOLLOW ?? 0) | (fsConstants2.O_NONBLOCK ?? 0);
+        let flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
         fh = await open2(file, flags);
         let st = await fh.stat();
         if (!st.isFile())

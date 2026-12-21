@@ -1,3 +1,4 @@
+import { isValidPackageName } from './names.js';
 import type { ResolvedPackage, Source } from '../core/model.js';
 import { isObj, parseStrictYaml, StrictYamlError } from '../util/yamlstrict.js';
 import { quoteClip, yamlSectionKeyLines } from '../util/lines.js';
@@ -30,7 +31,7 @@ function splitKey(key: string): { name: string; rest: string } | undefined {
   if (at < 0) return undefined;
   const name = key.slice(0, at);
   const rest = key.slice(at + 1);
-  if (name === '' || rest === '') return undefined;
+  if (name === '' || rest === '' || !isValidPackageName(name)) return undefined;
   if (name.startsWith('@')) {
     const slash = name.indexOf('/');
     if (slash < 2 || slash === name.length - 1) return undefined;
@@ -226,7 +227,7 @@ export const pnpmAdapter: LockfileAdapter = {
         if (g === undefined || g === null) continue;
         if (!isObj(g)) throw new LockfileError(`${lockfilePath}: importer ${quoteClip(ipath)} has invalid "${group}"`);
         for (const [dname, draw] of Object.entries(g)) {
-          if (!isObj(draw) || typeof draw['version'] !== 'string' || dname === '') {
+          if (!isObj(draw) || typeof draw['version'] !== 'string' || !isValidPackageName(dname)) {
             throw new LockfileError(`${lockfilePath}: dependency ${quoteClip(dname)} in importer ${quoteClip(ipath)} is malformed`);
           }
           const v = draw['version'];

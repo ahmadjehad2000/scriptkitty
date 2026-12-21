@@ -1,3 +1,4 @@
+import { isValidPackageName } from './names.js';
 import type { ResolvedPackage, Source } from '../core/model.js';
 import { objectKeyLines, quoteClip } from '../util/lines.js';
 import { LockfileError, type LockfileAdapter } from './types.js';
@@ -104,6 +105,7 @@ export const npmAdapter: LockfileAdapter = {
       if (!isLink && version === undefined) throw bad('has no version');
       const name = nameField ?? nameFromKey(key);
       if (name === '') throw bad('has an empty name');
+      if (!isValidPackageName(name)) throw bad('has an invalid package name');
 
       let source: Source;
       let commit: string | undefined;

@@ -551,20 +551,21 @@ describe('hostile package names', () => {
   it('check, explain and approve never print raw control characters or a `::` line', async () => {
     const { dir } = await project([], [{ name: evil, version: '1.0.0', gitCommit: 'd'.repeat(40) }]);
     const check = await run(['check', '--fail-on'], { cwd: dir, isTTY: false });
-    expect(check.code).toBe(1);
-    expect(check.out).toContain('UNVERIFIABLE');
+    expect(check.code).toBe(2); // R85: a lockfile naming an invalid package is rejected outright
+    expect(check.err).toContain('invalid package name');
     expectInert(check.out + check.err);
 
     const ex = await run(['explain', evil], { cwd: dir });
-    expect(ex.code).toBe(0);
+    expect(ex.code).toBe(2);
     expectInert(ex.out + ex.err);
 
-    const ap = await run(['approve', `${S}x\n::warning::y\u0007`], { cwd: dir });
+    const clean = (await project([], [])).dir; // the lockfile above is now rejected, so the rest runs on a clean project
+    const ap = await run(['approve', `${S}x\n::warning::y\u0007`], { cwd: clean });
     expect(ap.code).toBe(2);
     expect(ap.err).toContain('not an install-script package');
     expectInert(ap.out + ap.err);
 
-    const ok = await run(['approve', evil], { cwd: dir });
+    const ok = await run(['approve', evil], { cwd: clean });
     expect(ok.code).toBe(2); // a control character cannot go into the pin file
     expectInert(ok.out + ok.err);
 

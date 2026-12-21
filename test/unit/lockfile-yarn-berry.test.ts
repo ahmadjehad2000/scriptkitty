@@ -325,24 +325,35 @@ describe('yarn berry adapter', () => {
       expect(parse(v6)[0]!.source).toBe('registry');
     });
     it('linear time on adversarial input (Yarn\'s own isGitUrl and key-split regexes are quadratic)', () => {
-      const n = 200_000;
-      const cases = [
-        entry(`${S}x@npm:^1.0.0`, `${S}x@https:${'/'.repeat(n)}x`),
-        entry(`${S}x@npm:^1.0.0`, `${S}x@git@${'/'.repeat(n)}x`),
-        entry(`${S}x@npm:^1.0.0${' '.repeat(n)}x`, `${S}x@npm:1.0.0`),
-        entry(`${S}x@npm:${'1 '.repeat(n / 2)}!`, `${S}x@npm:1.0.0`),
-        `__metadata${' '.repeat(n)}x\n`,
-        `${'#\n'.repeat(n / 2)}${META}`,
+      // Scaling check, not an absolute budget: time size n and 4n; linear is ~4x, quadratic ~16x.
+      const cases: Array<(n: number) => string> = [
+        (n) => entry(`${S}x@npm:^1.0.0`, `${S}x@https:${'/'.repeat(n)}x`),
+        (n) => entry(`${S}x@npm:^1.0.0`, `${S}x@git@${'/'.repeat(n)}x`),
+        (n) => entry(`${S}x@npm:^1.0.0${' '.repeat(n)}x`, `${S}x@npm:1.0.0`),
+        (n) => entry(`${S}x@npm:${'1 '.repeat(n / 2)}!`, `${S}x@npm:1.0.0`),
+        (n) => `__metadata${' '.repeat(n)}x\n`,
+        (n) => `${'#\n'.repeat(n / 2)}${META}`,
       ];
-      for (const c of cases) {
-        const t = performance.now();
-        try {
-          yarnBerryAdapter.accepts!(c);
-          parse(c);
-        } catch (e) {
-          expect(e).toBeInstanceOf(LockfileError);
+      const time = (c: string): number => {
+        let best = Infinity;
+        for (let i = 0; i < 2; i++) {
+          const t = performance.now();
+          try {
+            yarnBerryAdapter.accepts!(c);
+            parse(c);
+          } catch (e) {
+            expect(e).toBeInstanceOf(LockfileError);
+          }
+          best = Math.min(best, performance.now() - t);
         }
-        expect(performance.now() - t, c.slice(0, 40)).toBeLessThan(1500);
+        return best;
+      };
+      const n = 50_000;
+      for (const make of cases) {
+        const small = make(n);
+        const tSmall = time(small);
+        const tBig = time(make(4 * n));
+        expect(tBig, small.slice(0, 40)).toBeLessThan(8 * Math.max(tSmall, 20));
       }
     });
     it('R29: attacker strings in errors are quoted and clipped; no line starts with "::"', () => {

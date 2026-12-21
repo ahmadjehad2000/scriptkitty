@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parse as parseYaml } from 'yaml';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { runAction } from '../../action/src/main.js';
@@ -409,7 +410,7 @@ describe('action: comment mode (stage 2)', () => {
 });
 
 describe('workflows, recipes and action.yml', () => {
-  const root = join(dirname(new URL(import.meta.url).pathname), '..', '..');
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
   const read = (rel: string): string => readFileSync(join(root, rel), 'utf8');
   const WORKFLOWS = [
     ...['ci', 'conformance', 'action-e2e', 'dist-check'].map((n) => `.github/workflows/${n}.yml`),

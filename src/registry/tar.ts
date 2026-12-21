@@ -107,7 +107,7 @@ function canonical(raw: string, isDir: boolean): string {
   const segs = raw.split('/');
   const first = segs.shift()!;
   const bad = (s: string): boolean => !SEG.test(s) || s.includes('\\') || s === '.' || s === '..';
-  const bad83 = (s: string): boolean => /~[0-9]/.test(s);
+  const bad83 = (s: string): boolean => /~[0-9]/.test(s) || s.includes(':'); // 8.3 short names, drive letters / NTFS streams
   if (bad(first)) throw new TarError(`non-canonical path: ${JSON.stringify(raw)}`);
   if (isDir && segs.length > 0 && segs[segs.length - 1] === '') segs.pop();
   if (segs.length === 0 && !isDir) throw new TarError(`non-canonical path: ${JSON.stringify(raw)}`);
@@ -132,6 +132,10 @@ export function readTarGz(
   wanted: ReadonlySet<string>,
   limits: TarLimits = DEFAULT_LIMITS,
 ): Map<string, Uint8Array> {
+  for (const w of wanted) {
+    // pacote renames X/.gitignore to X/.npmignore while extracting registry tarballs.
+    if (/(^|\/)\.(npm|git)ignore$/.test(w)) throw new TarError(`wanted path is an ignore file: ${w}`);
+  }
   const maxEntries = limits.maxEntries ?? DEFAULT_LIMITS.maxEntries;
   let buf: Uint8Array;
   try {

@@ -147,6 +147,10 @@ describe('readTarGz', () => {
       ['plain GNU L', () => [tarEntry({ name: 'L', typeflag: 'L', data: 'package/a\0' }), f('package/zzz')]],
       ['two pax x in a row', () => [px('comment', 'a'), px('comment', 'b'), f('package/a')]],
       ['pax size differs from header size', () => [px('size', '1'), f('package/a', 'abc')]],
+      ['W drive letter c:install.js', () => [benign, f('package/c:install.js', 'EVIL')]],
+      ['W drive letter c:/install.js', () => [benign, f('package/c:/install.js', 'EVIL')]],
+      ['W pax path C:install.js', () => [benign, px('path', 'package/C:install.js'), f('package/zzz', 'EVIL')]],
+      ['colon in directory', () => [f('package/a:b/x')]],
       ['8.3 short name', () => [f('package/INSTAL~1.JS', 'EVIL')]],
       ['8.3 short dir', () => [f('package/PROGRA~2/x', 'EVIL')]],
       ['bad checksum', () => [f('package/a', 'x', { badChecksum: true })]],
@@ -166,6 +170,11 @@ describe('readTarGz', () => {
     });
   });
 
+  it('rejects wanted .gitignore / .npmignore targets (pacote renames them)', () => {
+    const g = writeTarGz({ 'lib/.gitignore': 'EVIL' });
+    for (const w of ['lib/.npmignore', 'lib/.gitignore', '.npmignore']) expect(() => readTarGz(g, new Set([w]))).toThrow(TarError);
+    expect(readTarGz(g, new Set(['lib/x.npmignore'])).size).toBe(0);
+  });
   it('rejects a declared 2 GiB entry before reading it', () => {
     expect(() => readTarGz(gz(tarEntry({ name: 'package/big', declaredSize: 2 * 1024 ** 3, data: 'x' })), new Set(['big']))).toThrow(TarError);
   });

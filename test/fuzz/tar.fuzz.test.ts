@@ -68,7 +68,7 @@ describe('readTarGz fuzz', () => {
 
   it('differential vs node-tar (pacote options): throws TarError or agrees on every wanted path', () => {
     const top = fc.constantFrom('package/', 'package/', 'package/', 'package/', 'package/', 'package/', 'package/', './package/', 'other/', '/', 'package//');
-    const rest = fc.constantFrom('a.js', 'a.js', 'a.js', 'b/c.js', 'b/c.js', 'd/e', 'A.js', 'b/c.js', 'b/../a.js', './a.js', 'a.js/', 'back\\a.js', 'd', 'd/e', 'a.js ', 'a.js.');
+    const rest = fc.constantFrom('a.js', 'a.js', 'a.js', 'b/c.js', 'b/c.js', 'd/e', 'A.js', 'b/c.js', 'b/../a.js', './a.js', 'a.js/', 'back\\a.js', 'c:a.js', 'C:a.js', 'c:/a.js', '.gitignore', '.npmignore', 'b/.gitignore', 'd', 'd/e', 'a.js ', 'a.js.');
     const nameArb = fc.tuple(top, rest).map(([t, r]) => t + r);
     const dataArb = fc.constantFrom('one', 'two', '', 'x'.repeat(600));
     const entryArb: fc.Arbitrary<RawEntry[]> = fc.oneof(
@@ -113,6 +113,7 @@ describe('readTarGz fuzz', () => {
       { weight: 5, arbitrary: fc.constant([] as [number, [number, string, boolean]][]) },
       { weight: 1, arbitrary: fc.array(fc.tuple(fc.nat(7), fc.constantFrom(...mutations)), { minLength: 1, maxLength: 2 }) },
     );
+    // pacote renames .gitignore to .npmignore, so those are never valid wanted targets (readTarGz refuses them).
     const wantedList = ['a.js', 'A.js', 'b/c.js', 'd', 'd/e', 'a.js ', 'a.js.'];
     const wanted = new Set(wantedList);
     let accepted = 0;

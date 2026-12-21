@@ -1,0 +1,130 @@
+import { createHash } from 'node:crypto';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { writeTarGz } from '../helpers/tar-write.js';
+
+export interface FakePkg {
+  name: string;
+  version: string;
+  scripts?: Record<string, string>;
+  gypfile?: boolean;
+  files: Record<string, string>;
+  /** Serve tarball bytes that do not match the advertised integrity. */
+  corruptTarball?: boolean;
+  /** Respond to the tarball request with a 302 to this absolute URL. */
+  tarballRedirect?: string;
+}
+
+export interface FakeOpts {
+  /** The first N requests answered with `status` (default 503). */
+  failFirst?: number;
+  status?: number;
+  /** Require `Authorization: Bearer <token>`; otherwise 401. */
+  requireToken?: string;
+  /** Advertise `dist.tarball` under this base URL (with trailing slash) instead of our own. */
+  tarballBase?: string;
+  /** Extra headers on failFirst responses, e.g. Retry-After. */
+  failHeaders?: Record<string, string>;
+}
+
+export interface FakeRequest {
+  method: string;
+  path: string;
+  /** Whether an Authorization header was present; the value is never recorded. */
+  hasAuth: boolean;
+}
+
+export interface FakeRegistry {
+  /** Base URL with trailing slash, 127.0.0.1 on an ephemeral port. */
+  url: string;
+  requests: FakeRequest[];
+  close(): Promise<void>;
+}
+
+interface Built {
+  pkg: FakePkg;
+  tgz: Uint8Array;
+  integrity: string;
+  file: string;
+}
+
+function build(pkg: FakePkg): Built {
+  const pj: Record<string, unknown> = { name: pkg.name, version: pkg.version };
+  if (pkg.scripts !== undefined) pj['scripts'] = pkg.scripts;
+  if (pkg.gypfile !== undefined) pj['gypfile'] = pkg.gypfile;
+  const good = writeTarGz({ 'package.json': JSON.stringify(pj), ...pkg.files });
+  const integrity = `sha512-${createHash('sha512').update(good).digest('base64')}`;
+  const tgz = pkg.corruptTarball === true ? writeTarGz({ 'package.json': '{"tampered":true}' }) : good;
+  const base = pkg.name.includes('/') ? pkg.name.slice(pkg.name.indexOf('/') + 1) : pkg.name;
+  return { pkg, tgz, integrity, file: `${base}-${pkg.version}.tgz` };
+}
+
+export async function startFakeRegistry(pkgs: FakePkg[], opts: FakeOpts = {}): Promise<FakeRegistry> {
+  const built = pkgs.map(build);
+  const requests: FakeRequest[] = [];
+  let failures = opts.failFirst ?? 0;
+  let base = '';
+
+  const manifestOf = (b: Built): Record<string, unknown> => {
+    const m: Record<string, unknown> = { name: b.pkg.name, version: b.pkg.version };
+    if (b.pkg.scripts !== undefined) m['scripts'] = b.pkg.scripts;
+    if (b.pkg.gypfile !== undefined) m['gypfile'] = b.pkg.gypfile;
+    m['dist'] = { tarball: `${opts.tarballBase ?? base}-/${b.file}`, integrity: b.integrity };
+    return m;
+  };
+
+  const handler = (req: IncomingMessage, res: ServerResponse): void => {
+    const path = req.url ?? '/';
+    requests.push({ method: req.method ?? 'GET', path, hasAuth: req.headers.authorization !== undefined });
+    const send = (code: number, body: string | Uint8Array, type = 'application/json', headers: Record<string, string> = {}): void => {
+      res.writeHead(code, { 'content-type': type, ...headers });
+      res.end(body);
+    };
+    if (failures > 0) {
+      failures--;
+      send(opts.status ?? 503, '{"error":"unavailable"}', 'application/json', opts.failHeaders);
+      return;
+    }
+    if (opts.requireToken !== undefined && req.headers.authorization !== `Bearer ${opts.requireToken}`) {
+      send(401, '{"error":"unauthorized"}');
+      return;
+    }
+    const segs = path.split('?')[0]!.split('/').filter((s) => s !== '');
+    if (segs[0] === '-' && segs.length === 2) {
+      const b = built.find((x) => x.file === segs[1]);
+      if (b === undefined) return send(404, '{"error":"not found"}');
+      if (b.pkg.tarballRedirect !== undefined) return send(302, '', 'text/plain', { location: b.pkg.tarballRedirect });
+      return send(200, b.tgz, 'application/octet-stream');
+    }
+    // Scoped names arrive as `@scope%2fname`; tolerate `@scope/name` too.
+    let name = decodeURIComponent(segs[0] ?? '');
+    let rest = segs.slice(1);
+    if (name.startsWith('@') && !name.includes('/') && rest.length > 0) {
+      name = `${name}/${decodeURIComponent(rest[0]!)}`;
+      rest = rest.slice(1);
+    }
+    const versions = built.filter((x) => x.pkg.name === name);
+    if (versions.length === 0) return send(404, '{"error":"not found"}');
+    if (rest.length === 0) {
+      const map: Record<string, unknown> = {};
+      for (const b of versions) map[b.pkg.version] = manifestOf(b);
+      return send(200, JSON.stringify({ name, versions: map }));
+    }
+    const hit = versions.find((x) => x.pkg.version === decodeURIComponent(rest[0]!));
+    if (hit === undefined) return send(404, '{"error":"not found"}');
+    return send(200, JSON.stringify(manifestOf(hit)));
+  };
+
+  const server = createServer(handler);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+  return {
+    url: base,
+    requests,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.closeAllConnections();
+        server.close((e) => (e ? reject(e) : resolve()));
+      }),
+  };
+}

@@ -1,6 +1,6 @@
 import { readFile, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { UsageError } from '../core/model.js';
 import type { ReadFile } from '../util/fsread.js';
@@ -171,8 +171,13 @@ export function loadRegistryConfig(opts: RegistryConfigOptions): RegistryConfig 
 }
 
 export interface RegistryConfigFromDiskOptions {
-  /** Project directory; the user file is skipped when it is the home directory (same file). */
+  /** Project checkout; a user config file inside it is the pull request's, so it is skipped. */
   cwd: string;
+  /**
+   * Process environment. The home directory is `HOME`, then `USERPROFILE`, then os.homedir();
+   * `NPM_CONFIG_USERCONFIG` (or `npm_config_userconfig`) replaces `~/.npmrc`. Both are set by
+   * whoever runs the tool, never by the repository.
+   */
   env: Record<string, string | undefined>;
   /** `--registry` flag. */
   override?: string;
@@ -184,23 +189,45 @@ export interface RegistryConfigFromDiskOptions {
 }
 
 const realOr = (p: string): Promise<string> => realpath(p).catch(() => resolve(p));
+const nonEmpty = (s: string | undefined): string | undefined => (s === undefined || s === '' ? undefined : s);
 
-/** The user's own `~/.npmrc` (trusted, may be a symlink into a dotfiles repo); missing → undefined. */
-async function readUserNpmrc(cwd: string): Promise<string | undefined> {
-  const home = homedir();
-  if (home === '' || (await realOr(home)) === (await realOr(cwd))) return undefined;
+/** Whether `file` (after resolving symlinks) is `dir` or inside it. */
+async function isInside(file: string, dir: string): Promise<boolean> {
+  const [f, d] = await Promise.all([realOr(file), realOr(dir)]);
+  return f === d || f.startsWith(d.endsWith(sep) ? d : d + sep);
+}
+
+/**
+ * The user's own npm config (trusted; may be a symlink into a dotfiles repo). Missing → undefined.
+ * Skipped when it lies inside the checkout: then it is a repository file, e.g. HOME = checkout.
+ */
+async function readUserNpmrc(cwd: string, env: Record<string, string | undefined>): Promise<string | undefined> {
+  const home = nonEmpty(env['HOME']) ?? nonEmpty(env['USERPROFILE']) ?? homedir();
+  const custom = nonEmpty(env['NPM_CONFIG_USERCONFIG']) ?? nonEmpty(env['npm_config_userconfig']);
+  let file: string;
+  if (custom !== undefined) {
+    file = custom === '~' || custom.startsWith('~/') ? join(home, custom.slice(1)) : resolve(cwd, custom);
+  } else {
+    if (home === '') return undefined;
+    file = join(home, '.npmrc');
+  }
+  if (await isInside(file, cwd)) return undefined;
   try {
-    return await readFile(join(home, '.npmrc'), 'utf8');
+    return await readFile(file, 'utf8');
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
-    throw new UsageError(`cannot read ~/.npmrc: ${code ?? 'error'}`);
+    throw new UsageError(`cannot read the user npm config: ${code ?? 'error'}`);
   }
 }
 
-/** Project `.npmrc` / `.yarnrc.yml` via `projectRead`, then user `~/.npmrc`; see loadRegistryConfig. */
+/** Project `.npmrc` / `.yarnrc.yml` via `projectRead`, then the user npm config; see loadRegistryConfig. */
 export async function loadRegistryConfigFromDisk(o: RegistryConfigFromDiskOptions): Promise<RegistryConfig> {
-  const [project, yarnrc, user] = await Promise.all([o.projectRead('.npmrc'), o.projectRead('.yarnrc.yml'), readUserNpmrc(o.cwd)]);
+  const [project, yarnrc, user] = await Promise.all([
+    o.projectRead('.npmrc'),
+    o.projectRead('.yarnrc.yml'),
+    readUserNpmrc(o.cwd, o.env),
+  ]);
   // npmrc[0] is the project slot: keep it (empty) when absent so the user file stays below .yarnrc.yml.
   const npmrc = [project ?? '', ...(user !== undefined ? [user] : [])];
   return loadRegistryConfig({

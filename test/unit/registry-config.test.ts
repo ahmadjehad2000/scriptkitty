@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { inspect } from 'node:util';
-import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadRegistryConfig, loadRegistryConfigFromDisk } from '../../src/registry/config.js';
 import type { ReadFile } from '../../src/util/fsread.js';
 
@@ -251,14 +251,17 @@ describe('loadRegistryConfigFromDisk', () => {
     vi.unstubAllEnvs();
     rmSync(join(home, '.npmrc'), { force: true });
   });
+  // os.homedir() (the fallback when env has no HOME/USERPROFILE) must never be what these tests read.
+  beforeEach(() => {
+    vi.stubEnv('HOME', join(tmp, 'nowhere'));
+  });
   const mem = (files: Record<string, string>): ReadFile => async (rel) => files[rel];
 
   it('project .npmrc and .yarnrc.yml come from projectRead, user ~/.npmrc from the home directory', async () => {
-    vi.stubEnv('HOME', home);
     writeFileSync(join(home, '.npmrc'), '@kitty-fixture:registry=https://user.kitty-fixture.invalid/\n');
     const cfg = await loadRegistryConfigFromDisk({
       cwd: proj,
-      env: {},
+      env: { HOME: home },
       projectRead: mem({ '.yarnrc.yml': 'npmRegistryServer: "https://yarn.kitty-fixture.invalid"\n' }),
     });
     // No project .npmrc: the user file must not be promoted above the project .yarnrc.yml.
@@ -267,25 +270,23 @@ describe('loadRegistryConfigFromDisk', () => {
   });
 
   it('project .npmrc beats the user one; --registry beats both; a missing user file is ignored', async () => {
-    vi.stubEnv('HOME', home);
     writeFileSync(join(home, '.npmrc'), 'registry=https://user.kitty-fixture.invalid/\n');
     const projectRead = mem({ '.npmrc': 'registry=https://project.kitty-fixture.invalid/\n' });
-    expect((await loadRegistryConfigFromDisk({ cwd: proj, env: {}, projectRead })).registryFor('a')).toBe(
+    expect((await loadRegistryConfigFromDisk({ cwd: proj, env: { HOME: home }, projectRead })).registryFor('a')).toBe(
       'https://project.kitty-fixture.invalid/',
     );
-    const over = await loadRegistryConfigFromDisk({ cwd: proj, env: {}, projectRead, override: 'https://cli.kitty-fixture.invalid' });
+    const over = await loadRegistryConfigFromDisk({ cwd: proj, env: { HOME: home }, projectRead, override: 'https://cli.kitty-fixture.invalid' });
     expect(over.registryFor('a')).toBe('https://cli.kitty-fixture.invalid/');
     rmSync(join(home, '.npmrc'));
-    expect((await loadRegistryConfigFromDisk({ cwd: proj, env: {}, projectRead: mem({}) })).registryFor('a')).toBe(
+    expect((await loadRegistryConfigFromDisk({ cwd: proj, env: { HOME: home }, projectRead: mem({}) })).registryFor('a')).toBe(
       'https://registry.npmjs.org/',
     );
   });
 
   it('never reads the project working tree itself: only projectRead (the base ref under --base)', async () => {
-    vi.stubEnv('HOME', home);
     writeFileSync(join(proj, '.npmrc'), 'registry=https://head.kitty-fixture.invalid/\n//head.kitty-fixture.invalid/:_authToken=fake-token-head\n');
     try {
-      const cfg = await loadRegistryConfigFromDisk({ cwd: proj, env: {}, projectRead: mem({ '.npmrc': 'registry=https://base.kitty-fixture.invalid/\n' }) });
+      const cfg = await loadRegistryConfigFromDisk({ cwd: proj, env: { HOME: home }, projectRead: mem({ '.npmrc': 'registry=https://base.kitty-fixture.invalid/\n' }) });
       expect(cfg.registryFor('a')).toBe('https://base.kitty-fixture.invalid/');
       expect(cfg.authHeaderFor('https://head.kitty-fixture.invalid/a')).toBeUndefined();
     } finally {
@@ -294,10 +295,9 @@ describe('loadRegistryConfigFromDisk', () => {
   });
 
   it('skips the user file when the home directory is the project directory (it is the project file)', async () => {
-    vi.stubEnv('HOME', proj);
     writeFileSync(join(proj, '.npmrc'), '//head.kitty-fixture.invalid/:_authToken=fake-token-head\n');
     try {
-      const cfg = await loadRegistryConfigFromDisk({ cwd: proj, env: {}, projectRead: mem({}) });
+      const cfg = await loadRegistryConfigFromDisk({ cwd: proj, env: { HOME: proj }, projectRead: mem({}) });
       expect(cfg.authHeaderFor('https://head.kitty-fixture.invalid/a')).toBeUndefined();
     } finally {
       rmSync(join(proj, '.npmrc'));
@@ -305,13 +305,50 @@ describe('loadRegistryConfigFromDisk', () => {
   });
 
   it('reports missing and ignored env names from the files', async () => {
-    vi.stubEnv('HOME', home);
     const cfg = await loadRegistryConfigFromDisk({
       cwd: proj,
-      env: {},
+      env: { HOME: home },
       projectRead: mem({ '.npmrc': '//a.kitty-fixture.invalid/:_authToken=${NPM_TOKEN}\n//b.kitty-fixture.invalid/:_authToken=${OTHER_SECRET}\n' }),
     });
     expect(cfg.missingEnv).toEqual(['NPM_TOKEN']);
     expect(cfg.ignoredEnv).toEqual(['OTHER_SECRET']);
+  });
+
+  it('home comes from the given env (HOME, then USERPROFILE), not the process', async () => {
+    writeFileSync(join(home, '.npmrc'), 'registry=https://user.kitty-fixture.invalid/\n');
+    for (const env of [{ HOME: home }, { USERPROFILE: home }]) {
+      expect((await loadRegistryConfigFromDisk({ cwd: proj, env, projectRead: mem({}) })).registryFor('a')).toBe(
+        'https://user.kitty-fixture.invalid/',
+      );
+    }
+  });
+
+  it('NPM_CONFIG_USERCONFIG replaces ~/.npmrc (missing → ignored; inside the checkout → skipped)', async () => {
+    writeFileSync(join(home, '.npmrc'), 'registry=https://home.kitty-fixture.invalid/\n');
+    const alt = join(tmp, 'alt-npmrc');
+    writeFileSync(alt, 'registry=https://userconfig.kitty-fixture.invalid/\n');
+    const load = (env: Record<string, string>) => loadRegistryConfigFromDisk({ cwd: proj, env: { HOME: home, ...env }, projectRead: mem({}) });
+    expect((await load({ NPM_CONFIG_USERCONFIG: alt })).registryFor('a')).toBe('https://userconfig.kitty-fixture.invalid/');
+    expect((await load({ npm_config_userconfig: alt })).registryFor('a')).toBe('https://userconfig.kitty-fixture.invalid/');
+    expect((await load({ NPM_CONFIG_USERCONFIG: join(tmp, 'absent') })).registryFor('a')).toBe('https://registry.npmjs.org/');
+    mkdirSync(join(proj, 'sub'), { recursive: true });
+    writeFileSync(join(proj, 'sub', 'npmrc'), '//head.kitty-fixture.invalid/:_authToken=fake-token-head\n');
+    try {
+      for (const p of [join(proj, 'sub', 'npmrc'), 'sub/npmrc']) {
+        const cfg = await load({ NPM_CONFIG_USERCONFIG: p });
+        expect(cfg.authHeaderFor('https://head.kitty-fixture.invalid/a')).toBeUndefined();
+      }
+    } finally {
+      rmSync(join(proj, 'sub'), { recursive: true });
+    }
+  });
+
+  it('a home directory that contains the checkout still supplies ~/.npmrc', async () => {
+    const inner = join(home, 'repo');
+    mkdirSync(inner, { recursive: true });
+    writeFileSync(join(home, '.npmrc'), 'registry=https://home.kitty-fixture.invalid/\n');
+    expect((await loadRegistryConfigFromDisk({ cwd: inner, env: { HOME: home }, projectRead: mem({}) })).registryFor('a')).toBe(
+      'https://home.kitty-fixture.invalid/',
+    );
   });
 });

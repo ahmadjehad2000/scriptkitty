@@ -30,8 +30,8 @@ import { exitCode, parseFailOn } from './core/policy.js';
 import { detectLockfiles } from './lockfiles/detect.js';
 import { LockfileError } from './lockfiles/types.js';
 import { defaultCacheDir, createFsCache } from './registry/cache.js';
-import { createRegistryClient, type RegistryClient } from './registry/client.js';
-import { loadRegistryConfigFromDisk } from './registry/config.js';
+import { createRegistryClient, type ClientOptions, type RegistryClient } from './registry/client.js';
+import { loadRegistryConfigFromDisk, type RegistryConfig } from './registry/config.js';
 import { renderJson } from './report/json.js';
 import { sanitizeText } from './report/sanitize.js';
 import { guardLine, renderText } from './report/text.js';
@@ -47,6 +47,12 @@ export interface Io {
   env: Record<string, string | undefined>;
   /** Whether stdout is a terminal (colour only then, and only without NO_COLOR). */
   isTTY?: boolean;
+}
+
+/** Injectable collaborators (tests). */
+export interface Deps {
+  /** Registry client factory; defaults to createRegistryClient. */
+  createClient?: (cfg: RegistryConfig, opts: ClientOptions) => RegistryClient;
 }
 
 export function defaultIo(): Io {
@@ -75,8 +81,11 @@ Commands:
   explain <pkg>         show scripts, launched files, digests and pin status
 
 check options:
-  --base <ref>              compare against a git ref (its .npmrc/.yarnrc.yml configure the registry)
-  --base-lockfile <path>    compare against a lockfile on disk
+  --base <ref>              compare against a git ref; in CI pass --base <base sha>. Its .npmrc and
+                            .yarnrc.yml configure the registry. Without a base, unapproved install
+                            scripts only warn (PENDING, not in the default --fail-on set)
+  --base-lockfile <path>    compare against a lockfile on disk; it has no base approvals, so
+                            package-manager approvals are ignored
   --format text|json        output format (default text)
   --fail-on[=list]          exit 1 on these findings: changed,new,unverifiable,pending,incomplete,
                             any, none (bare: changed,new,unverifiable); incomplete analysis exits 3
@@ -140,6 +149,10 @@ function parseArgs(cmd: Command, argv: string[]): Args {
   const positionals: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
+    if (a === '--') {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
     if (!a.startsWith('-') || a === '-') {
       positionals.push(a);
       continue;
@@ -181,7 +194,7 @@ function emit(write: (s: string) => void, lines: string[]): void {
   if (lines.length > 0) write(lines.map(guardLine).join('\n') + '\n');
 }
 
-async function makeClient(io: Io, a: Args, projectRead: ReadFile): Promise<RegistryClient> {
+async function makeClient(io: Io, a: Args, projectRead: ReadFile, deps: Deps): Promise<RegistryClient> {
   const override = str(a, 'registry');
   const cfg = await loadRegistryConfigFromDisk({ cwd: io.cwd, env: io.env, projectRead, ...(override !== undefined ? { override } : {}) });
   const warn: string[] = [];
@@ -192,7 +205,29 @@ async function makeClient(io: Io, a: Args, projectRead: ReadFile): Promise<Regis
     warn.push(`warning: auth env var references ignored: ${t(cfg.ignoredEnv.join(', '))} (not allowlisted; list them in SCRIPTKITTY_AUTH_ENV)`);
   }
   emit(io.stderr, warn);
-  return createRegistryClient(cfg, { cache: createFsCache(defaultCacheDir(io.env)), offline: bool(a, 'offline') });
+  const create = deps.createClient ?? createRegistryClient;
+  return create(cfg, { cache: createFsCache(defaultCacheDir(io.env)), offline: bool(a, 'offline') });
+}
+
+/** Error for a package name that matched nothing, with a hint when it carries a version. */
+function noMatch(what: string, name: string): UsageError {
+  const hint = name.lastIndexOf('@') > 0 ? '; pass the package name without a version' : '';
+  return new UsageError(`${what}: ${q(name)}${hint}`);
+}
+
+/**
+ * Write `text` to `dir/name` atomically: a fresh temp file (`wx`) in the same directory, then a
+ * rename over the target. A planted symlink at the target is replaced, never written through.
+ */
+async function atomicWrite(dir: string, name: string, text: string, label: string): Promise<void> {
+  const tmp = path.join(dir, `.${name}.${randomBytes(6).toString('hex')}.tmp`);
+  try {
+    await writeFile(tmp, text, { mode: 0o644, flag: 'wx' });
+    await rename(tmp, path.join(dir, name));
+  } catch (e) {
+    await rm(tmp, { force: true });
+    throw new UsageError(`cannot write ${label}: ${errCode(e)}`);
+  }
 }
 
 const errCode = (e: unknown): string => (e as NodeJS.ErrnoException).code ?? 'error';
@@ -229,7 +264,7 @@ async function baseLockfileReader(
   };
 }
 
-async function check(io: Io, a: Args): Promise<number> {
+async function check(io: Io, a: Args, deps: Deps): Promise<number> {
   const format = str(a, 'format') ?? 'text';
   if (format === 'sarif' || format === 'gitlab') throw new UsageError(`format not yet supported: ${format}`);
   if (format !== 'text' && format !== 'json') throw new UsageError(`unknown format ${q(format)}; expected text or json`);
@@ -239,6 +274,15 @@ async function check(io: Io, a: Args): Promise<number> {
   if (baseRef !== undefined && baseFile !== undefined) throw new UsageError('--base and --base-lockfile cannot be used together');
   const lockfile = str(a, 'lockfile');
   const output = str(a, 'output');
+  const outAbs = output === undefined ? undefined : path.resolve(io.cwd, output);
+  if (output !== undefined && outAbs !== undefined) {
+    // Fail before any analysis or network use.
+    const dirOk = await stat(path.dirname(outAbs)).then(
+      (st) => st.isDirectory(),
+      () => false,
+    );
+    if (!dirOk) throw new UsageError(`cannot write --output ${q(output)}: parent directory does not exist`);
+  }
 
   const head = fsReader(io.cwd);
   const headExists = fsExists(io.cwd);
@@ -251,7 +295,12 @@ async function check(io: Io, a: Args): Promise<number> {
   } else if (baseFile !== undefined) {
     base = await baseLockfileReader(io, baseFile, head, headExists, lockfile);
   }
-  const client = await makeClient(io, a, projectRead);
+  if (base === undefined && failOn.size > 0 && !failOn.has('PENDING')) {
+    emit(io.stderr, [
+      'note: no --base given, so unapproved install scripts are reported as PENDING, which this --fail-on does not fail on; in CI pass --base <base sha>',
+    ]);
+  }
+  const client = await makeClient(io, a, projectRead, deps);
   const report = await runCheck({
     head,
     headExists,
@@ -262,36 +311,19 @@ async function check(io: Io, a: Args): Promise<number> {
   });
   const color = output === undefined && io.isTTY === true && !io.env['NO_COLOR'];
   const text = format === 'json' ? renderJson(report) : renderText(report, { color });
-  if (output === undefined) io.stdout(text);
-  else {
-    try {
-      await writeFile(path.resolve(io.cwd, output), text, { mode: 0o644 });
-    } catch (e) {
-      throw new UsageError(`cannot write --output ${q(output)}: ${errCode(e)}`);
-    }
-  }
+  if (output === undefined || outAbs === undefined) io.stdout(text);
+  else await atomicWrite(path.dirname(outAbs), path.basename(outAbs), text, `--output ${q(output)}`);
   return exitCode(report.findings, failOn);
 }
 
-/** Atomic: temp file in the same directory, then rename over the pin file. */
-async function writePins(io: Io, pins: PinFile): Promise<void> {
-  const target = path.join(io.cwd, PIN_FILENAME);
-  const tmp = path.join(io.cwd, `.${PIN_FILENAME}.${randomBytes(6).toString('hex')}.tmp`);
-  try {
-    await writeFile(tmp, serializePins(pins), { mode: 0o644, flag: 'wx' });
-    await rename(tmp, target);
-  } catch (e) {
-    await rm(tmp, { force: true });
-    throw new UsageError(`cannot write ${PIN_FILENAME}: ${errCode(e)}`);
-  }
-}
+const writePins = (io: Io, pins: PinFile): Promise<void> => atomicWrite(io.cwd, PIN_FILENAME, serializePins(pins), PIN_FILENAME);
 
 const id = (a: Analyzed): string => `${t(a.pkg.name)}@${t(a.pkg.version)}`;
 const where = (a: Analyzed): string => `${t(a.pkg.lockfile)}${a.pkg.line !== undefined ? `:${a.pkg.line}` : ''}`;
 
-async function init(io: Io, a: Args): Promise<number> {
+async function init(io: Io, a: Args, deps: Deps): Promise<number> {
   const head = fsReader(io.cwd);
-  const client = await makeClient(io, a, head);
+  const client = await makeClient(io, a, head, deps);
   const { pins, pending } = await runInit({ head, headExists: fsExists(io.cwd), client, now: new Date(), deep: bool(a, 'deep') });
   await writePins(io, pins);
   const nReg = Object.values(pins.registry).reduce((n, l) => n + l.length, 0);
@@ -310,11 +342,11 @@ async function init(io: Io, a: Args): Promise<number> {
   return 0;
 }
 
-async function approve(io: Io, a: Args): Promise<number> {
+async function approve(io: Io, a: Args, deps: Deps): Promise<number> {
   const names = [...new Set(a.positionals)];
   const note = str(a, 'note');
   const head = fsReader(io.cwd);
-  const client = await makeClient(io, a, head);
+  const client = await makeClient(io, a, head, deps);
   const { analyzed, pins } = await analyzeNames({ head, headExists: fsExists(io.cwd), client, names });
   const now = new Date();
   let next = pins;
@@ -326,7 +358,7 @@ async function approve(io: Io, a: Args): Promise<number> {
     if (broken !== undefined) throw new UsageError(`cannot analyse ${q(`${name}@${broken.pkg.version}`)}: ${broken.incomplete}`);
     // Registry entries need a fingerprint; git/tarball/file entries are pinned by commit or integrity.
     const scripted = entries.filter((x) => x.pkg.source !== 'registry' || x.fp !== undefined);
-    if (scripted.length === 0) throw new UsageError(`not an install-script package: ${q(name)}`);
+    if (scripted.length === 0) throw noMatch('not an install-script package', name);
     for (const x of scripted) {
       next = addPin(next, x, now, note);
       done.push(x);
@@ -353,12 +385,25 @@ async function revoke(io: Io, a: Args): Promise<number> {
   const names = [...new Set(a.positionals)];
   let pins = await readPins(io);
   for (const name of names) {
-    if (!hasPin(pins, name)) throw new UsageError(`no pin for ${q(name)}`);
+    if (!hasPin(pins, name)) throw noMatch('no pin for', name);
     pins = revokePins(pins, name);
   }
   await writePins(io, pins);
   emit(io.stdout, names.map((n) => `revoked ${t(n)}`));
   return 0;
+}
+
+const MAX_SCRIPT = 65536;
+
+/**
+ * A script body for review: never clipped at the usual 300 characters (padding must not push a
+ * `curl … | sh` out of view), runs of 8+ spaces shown as `[N spaces]`, and an over-long body
+ * marked with its length.
+ */
+function scriptBody(v: string): string {
+  const shown = v.replace(/ {8,}/g, (m) => `[${m.length} spaces]`);
+  const body = sanitizeText(shown, MAX_SCRIPT);
+  return sanitizeText(shown, Number.MAX_SAFE_INTEGER).length > MAX_SCRIPT ? `${body} (truncated, ${v.length} chars)` : body;
 }
 
 function explainEntry(x: Analyzed, pins: PinFile): string[] {
@@ -369,7 +414,7 @@ function explainEntry(x: Analyzed, pins: PinFile): string[] {
   if (x.fp !== undefined) {
     const scripts = Object.entries(x.fp.scripts);
     out.push(scripts.length === 0 ? '  scripts: none' : '  scripts:');
-    for (const [k, v] of scripts) out.push(`    ${t(k)}: ${t(v ?? '')}`);
+    for (const [k, v] of scripts) out.push(`    ${t(k)}: ${scriptBody(v ?? '')}`);
     const launched = Object.entries(x.fp.launched);
     out.push(launched.length === 0 ? '  launched: none' : '  launched:');
     for (const [p, h] of launched) out.push(`    ${t(p)} ${h === 'missing' ? 'missing' : `sha256 ${t(h)}`}`);
@@ -396,36 +441,38 @@ function explainEntry(x: Analyzed, pins: PinFile): string[] {
   return out;
 }
 
-async function explain(io: Io, a: Args): Promise<number> {
+async function explain(io: Io, a: Args, deps: Deps): Promise<number> {
   const name = a.positionals[0]!;
   const head = fsReader(io.cwd);
-  const client = await makeClient(io, a, head);
+  const client = await makeClient(io, a, head, deps);
   const { analyzed, pins } = await analyzeNames({ head, headExists: fsExists(io.cwd), client, names: [name] });
-  if (analyzed.length === 0) throw new UsageError(`not in the lockfile: ${q(name)}`);
+  if (analyzed.length === 0) throw noMatch('not in the lockfile', name);
   emit(io.stdout, analyzed.flatMap((x) => explainEntry(x, pins)));
   return 0;
 }
 
-const RUN: Record<Command, (io: Io, a: Args) => Promise<number>> = { check, init, approve, revoke, explain };
+const RUN: Record<Command, (io: Io, a: Args, deps: Deps) => Promise<number>> = { check, init, approve, revoke, explain };
 
-async function dispatch(argv: string[], io: Io): Promise<number> {
+async function dispatch(argv: string[], io: Io, deps: Deps): Promise<number> {
   const first = argv[0];
   if (first === '--version') {
     io.stdout(`${VERSION}\n`);
     return 0;
   }
-  if (first === undefined || argv.includes('--help') || argv.includes('-h')) {
+  const end = argv.indexOf('--');
+  const opts = end < 0 ? argv : argv.slice(0, end);
+  if (first === undefined || opts.includes('--help') || opts.includes('-h')) {
     io.stdout(HELP);
     return 0;
   }
   if (!has(COMMANDS, first)) throw new UsageError(`unknown command ${q(first)}; see --help`);
   const cmd = first as Command;
-  return RUN[cmd](io, parseArgs(cmd, argv.slice(1)));
+  return RUN[cmd](io, parseArgs(cmd, argv.slice(1)), deps);
 }
 
-export async function main(argv: string[], io: Io = defaultIo()): Promise<number> {
+export async function main(argv: string[], io: Io = defaultIo(), deps: Deps = {}): Promise<number> {
   try {
-    return await dispatch(argv, io);
+    return await dispatch(argv, io, deps);
   } catch (e) {
     if (e instanceof UsageError || e instanceof LockfileError || e instanceof PinFileError) {
       emit(io.stderr, [`error: ${sanitizeText(e.message, 1000)}`]);

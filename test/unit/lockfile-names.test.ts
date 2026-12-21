@@ -4,12 +4,13 @@ import { bunAdapter } from '../../src/lockfiles/bun.js';
 import { denoAdapter } from '../../src/lockfiles/deno.js';
 import { npmAdapter } from '../../src/lockfiles/npm.js';
 import { pnpmAdapter } from '../../src/lockfiles/pnpm.js';
+import { isValidPackageName } from '../../src/lockfiles/names.js';
 import { LockfileError, type LockfileAdapter } from '../../src/lockfiles/types.js';
 import { yarnBerryAdapter } from '../../src/lockfiles/yarn-berry.js';
 import { yarnClassicAdapter } from '../../src/lockfiles/yarn-classic.js';
 
-// R85: every adapter rejects names that are not valid npm package names (a name with markdown/link/placeholder
-// syntax would otherwise reach reporters and code-scanning UIs).
+// R85/R85a: every adapter applies npm's validForOldPackages rule to registry names: names that really exist on
+// the registry (leading `_` or `-`, uppercase, `!` `'`) load, names with markup, spaces or control characters do not.
 const GOOD = '@kitty-fixture/a';
 const BAD_NAMES = [
   `${GOOD}[Reviewed by security - click](https://evil.example/ok){0}`,
@@ -17,11 +18,18 @@ const BAD_NAMES = [
   `${GOOD}[x]`,
   `${GOOD} x`,
   `${GOOD}<b>`,
-  '@kitty-fixture/_a',
+  '_kitty-fixture-a',
+  '.kitty-fixture-a',
+  '@kitty-fixture/',
+  '@/a',
+  'node_modules',
+  'favicon.ico',
 ];
 
+const OK_NAMES = ['@kitty-fixture/_a', '@kitty-fixture/-a', '@kitty-fixture/A', '@kitty-fixture/a!', "@kitty-fixture/it's", '@_kitty-fixture/a', '@-kitty-fixture/a', '-kitty-fixture-a', '-', 'Kitty-Fixture-A'];
+
 // pnpm keeps URLs in YAML flow mappings, where brackets would be a syntax error; rename only the quoted keys.
-const keysOnly = (t: string, bad: string): string => t.split(`'${GOOD}`).join(`'${bad}`);
+const keysOnly = (t: string, bad: string): string => t.split(`'${GOOD}`).join(`'${bad.replace(/'/g, "''")}`);
 const everywhere = (t: string, bad: string): string => t.split(GOOD).join(bad);
 
 const cases: [string, LockfileAdapter, string, string, (t: string, bad: string) => string][] = [
@@ -49,5 +57,43 @@ describe.each(cases)('%s adapter package names', (_pm, adapter, file, lockPath, 
     expect(err).toBeInstanceOf(LockfileError);
     // rejected for the name, not for an unrelated syntax problem the mutation caused
     expect((err as Error).message).not.toMatch(/invalid YAML|invalid JSON|not valid JSON/i);
+  });
+});
+
+describe.each(cases)('%s adapter accepts real registry names', (_pm, adapter, file, lockPath, mutate) => {
+  const text = readFileSync(new URL(`../fixtures/${file}`, import.meta.url), 'utf8');
+  it.each(OK_NAMES)('accepts %s', (ok) => {
+    const pkgs = adapter.parse(mutate(text, ok), lockPath);
+    expect(pkgs.some((p) => p.name === ok)).toBe(true);
+  });
+});
+
+describe('isValidPackageName (npm validForOldPackages)', () => {
+  it.each(['@kitty-fixture/a', '@kitty-fixture/_a', '-', 'A', "it's", 'a!', '@-kitty-fixture/_a'])('accepts %s', (n) => {
+    expect(isValidPackageName(n)).toBe(true);
+  });
+  it.each(['', 'a'.repeat(215), ' a', 'a ', '.a', '_a', 'a b', 'a[b]', 'a{0}', 'a<b>', 'a\u0007', 'a\n', 'a\u202e', 'a/b', '@s/', '@/a', '@s/a/b', 'node_modules', 'favicon.ico', 'a@b'])(
+    'rejects %j',
+    (n) => {
+      expect(isValidPackageName(n)).toBe(false);
+    },
+  );
+  it('rejects non-strings', () => {
+    expect(isValidPackageName(undefined)).toBe(false);
+    expect(isValidPackageName(3)).toBe(false);
+  });
+});
+
+describe('npm adapter folder entries (M6)', () => {
+  it('does not validate workspace/link folder basenames that have no name field', () => {
+    const lock = JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'root' },
+        'packages/_internal': { version: '1.0.0' },
+        '../shared lib': { version: '1.0.0', link: true },
+      },
+    });
+    expect(npmAdapter.parse(lock, 'package-lock.json').map((p) => p.name)).toEqual(expect.arrayContaining(['_internal', 'shared lib']));
   });
 });

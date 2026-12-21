@@ -269,11 +269,11 @@ importers:
     expect(lines[a2.line! - 1]).toContain('a@http://');
   });
 
-  it('line scanner handles double-quoted and single-quoted keys, and ignores snapshots-only keys', () => {
-    const l = `lockfileVersion: '9.0'\npackages:\n\n  "@kitty-fixture/x@1.0.0":\n    resolution: {integrity: sha512-x}\n  '@kitty-fixture/quoted@1.0.0':\n    resolution: {integrity: sha512-y}\nsnapshots:\n  "@kitty-fixture/x@1.0.0": {}\n  '@kitty-fixture/quoted@1.0.0': {}\n`;
+  it('line scanner handles double-quoted, single-quote escapes, and ignores snapshots-only keys', () => {
+    const l = `lockfileVersion: '9.0'\npackages:\n\n  "@kitty-fixture/x@1.0.0":\n    resolution: {integrity: sha512-x}\n  '@kitty-fixture/it''s-quoted@1.0.0':\n    resolution: {integrity: sha512-y}\nsnapshots:\n  "@kitty-fixture/x@1.0.0": {}\n  '@kitty-fixture/it''s-quoted@1.0.0': {}\n`;
     const p = parse(l);
     expect(p.find((x) => x.name === '@kitty-fixture/x')!.line).toBe(4);
-    expect(p.find((x) => x.name === "@kitty-fixture/quoted")!.line).toBe(6);
+    expect(p.find((x) => x.name === "@kitty-fixture/it's-quoted")!.line).toBe(6);
   });
 
   it('parses a 20k-entry lockfile quickly with correct lines', () => {

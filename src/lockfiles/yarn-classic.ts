@@ -1,3 +1,4 @@
+import { isValidPackageName } from './names.js';
 import * as path from 'node:path';
 import type { ResolvedPackage, Source } from '../core/model.js';
 import { quoteClip } from '../util/lines.js';
@@ -22,7 +23,6 @@ const GIT_MATCHERS = [/^git:/, /^git\+.+:/, /^ssh:/, /^https?:.+\.git$/, /^https
 const GIT_HOSTS = ['github.com', 'gitlab.com', 'bitbucket.com', 'bitbucket.org'];
 const GITHUB_SHORTHAND = /^[^:@%/\s.-][^:@%/\s]*[/][^:@\s/%]+(?:#.*)?$/;
 const SCHEME = /^[a-z][a-z0-9+.-]*:/i;
-const NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/i;
 // R49: a field name is only accepted when it is one yarn writes; yarn reads `name`, `registry` etc. into its
 // own package record, so an unlisted key could change what yarn installs relative to what we report.
 const SCALAR_FIELDS = new Set(['version', 'resolved', 'integrity', 'uid', 'name', 'registry']);
@@ -226,7 +226,7 @@ export function parseYarnV1(content: string, path = 'yarn.lock'): Record<string,
   return out;
 }
 
-const validName = (n: string): boolean => n.length <= 214 && NAME.test(n);
+const validName = (n: string): boolean => isValidPackageName(n);
 
 /** `name@range`, with an `npm:` / `yarn:` alias resolved to the real package name. */
 function specifierName(spec: string): { name: string; range: string; raw: string } | undefined {

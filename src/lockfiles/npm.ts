@@ -105,7 +105,8 @@ export const npmAdapter: LockfileAdapter = {
       if (!isLink && version === undefined) throw bad('has no version');
       const name = nameField ?? nameFromKey(key);
       if (name === '') throw bad('has an empty name');
-      if (!isValidPackageName(name)) throw bad('has an invalid package name');
+      // R85a: registry names only (node_modules/ keys and explicit name fields), not folder basenames.
+      if ((nameField !== undefined || key.includes(NM)) && !isValidPackageName(name)) throw bad('has an invalid package name');
 
       let source: Source;
       let commit: string | undefined;

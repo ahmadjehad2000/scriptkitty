@@ -1,3 +1,4 @@
+import { isValidPackageName } from './names.js';
 import * as path from 'node:path';
 import type { ResolvedPackage } from '../core/model.js';
 import type { ReadFile } from '../util/fsread.js';
@@ -38,7 +39,6 @@ import { LockfileError, type LockfileAdapter } from './types.js';
 // - refine: the root deno.json (else deno.jsonc), which Deno reads to find the lockfile: a `lock` of false (no
 //   lockfile: Deno resolves afresh) or a path other than this deno.lock is refused.
 
-const NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/i;
 const NUM = '(?:0|[1-9][0-9]{0,14})';
 const PRE_ID = `(?:${NUM}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)`;
 const SEMVER = `${NUM}\\.${NUM}\\.${NUM}(?:-${PRE_ID}(?:\\.${PRE_ID})*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?`;
@@ -155,7 +155,7 @@ export const denoAdapter: LockfileAdapter = {
     for (const [key, raw] of Object.entries(npm)) {
       const bad = (what: string): LockfileError => fail(`npm entry ${quoteClip(key)} ${what}`);
       const m = KEY.exec(key);
-      if (m === null || !NAME.test(m[1]!) || m[1]!.length > 214) throw fail(`has an invalid npm package key ${quoteClip(key)}`);
+      if (m === null || !isValidPackageName(m[1])) throw fail(`has an invalid npm package key ${quoteClip(key)}`);
       const name = m[1]!;
       const ver = m[2]!;
       if (!isObj(raw)) throw bad('is not an object');

@@ -109,7 +109,7 @@ describe('sarif', () => {
     const s = JSON.parse(text);
     const res = s.runs[0].results[0];
     expect(res.message.text).toBe(
-      // sanitizeText escapes (`\\u202e`) get their backslash doubled, the SARIF escape, so viewers show `\u202e`
+      // sanitizeText escapes (`\\u202e`) get their backslash doubled (the SARIF escape character); escapes outside link text are not defined by SARIF, so this only keeps the text unambiguous
       'NEW_SCRIPTED @kitty-fixture/evil\\\\u202egnp.js\\\\u200b@1.0.0\\\\u000a::error::boom — ##\\[group\\]pwn\\\\u000a::set-output name=x::y\\\\u2028done',
     );
     expect(res.message.markdown).toBeUndefined();

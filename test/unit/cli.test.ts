@@ -548,6 +548,22 @@ describe('explain', () => {
 describe('hostile package names', () => {
   const evil = `${S}evil\n::error::pwned\u001b[31m\u202e`;
 
+  it('a hostile version (valid name) still renders inert through check and explain', async () => {
+    const hostile = `1.0.0\n::error::pwned\u001b[31m\u202e`;
+    const { dir } = await project([], [{ name: `${S}evil!`, version: hostile, gitCommit: 'd'.repeat(40) }]);
+    const check = await run(['check', '--fail-on'], { cwd: dir, isTTY: false });
+    expect(check.code).toBe(1);
+    expect(check.out).toContain('UNVERIFIABLE');
+    expectInert(check.out + check.err);
+    for (const format of ['sarif', 'gitlab']) {
+      const r = await run(['check', '--format', format], { cwd: dir, isTTY: false });
+      expect(r.code).toBe(0);
+      expectInert(r.out + r.err);
+    }
+    const ex = await run(['explain', `${S}evil!`], { cwd: dir });
+    expectInert(ex.out + ex.err);
+  });
+
   it('check, explain and approve never print raw control characters or a `::` line', async () => {
     const { dir } = await project([], [{ name: evil, version: '1.0.0', gitCommit: 'd'.repeat(40) }]);
     const check = await run(['check', '--fail-on'], { cwd: dir, isTTY: false });

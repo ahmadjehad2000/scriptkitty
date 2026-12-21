@@ -1,3 +1,4 @@
+import { isValidPackageName } from './names.js';
 import { createHash } from 'node:crypto';
 import type { ResolvedPackage, Source } from '../core/model.js';
 import { quoteClip, yamlTopKeyLines } from '../util/lines.js';
@@ -42,7 +43,6 @@ const ENTRY_FIELDS = new Set([
   'linkType',
   'conditions',
 ]);
-const NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/i;
 // structUtils: descriptors (parseDescriptor) and strict locators (parseLocator(_, true)).
 const DESCRIPTOR = /^(?:@([^/]+?)\/)?([^@/]+?)(?:@(.+))?$/;
 const STRICT_LOCATOR = /^(?:@([^/]+?)\/)?([^@/]+?)(?:@(.+))$/;
@@ -220,7 +220,7 @@ function normalizeRange(range: string): string {
 
 function identOf(m: RegExpExecArray): string | undefined {
   const name = m[1] !== undefined ? `@${m[1]}/${m[2]!}` : m[2]!;
-  return name.length <= 214 && NAME.test(name) ? name : undefined;
+  return isValidPackageName(name) ? name : undefined;
 }
 
 /** True when the URL path ends with the registry layout `/<name>/-/<basename>-<version>.tgz`. */

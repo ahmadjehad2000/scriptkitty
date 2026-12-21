@@ -1,3 +1,4 @@
+import { isValidPackageName } from './names.js';
 import * as path from 'node:path';
 import { sha256Hex } from '../core/canonical.js';
 import { UsageError, type ResolvedPackage, type Source } from '../core/model.js';
@@ -53,7 +54,6 @@ import { LockfileError, type LockfileAdapter } from './types.js';
 //   applied at install from the repository even when bun.lock does not list it: `refine` turns every entry of a
 //   patched name into a 'file' source whose content id is the patch content.
 
-const NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/i;
 // A strict subset of semver: no `v`/`=` prefix, no whitespace, no build metadata, numeric parts of at most 15 digits.
 const NUM = '(?:0|[1-9][0-9]{0,14})';
 const PRE_ID = `(?:${NUM}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)`;
@@ -84,7 +84,7 @@ function keyNames(key: string): string[] | undefined {
   const names: string[] = [];
   for (let k = 0; k < parts.length; k++) {
     const name = parts[k]!.startsWith('@') ? `${parts[k]!}/${parts[++k] ?? ''}` : parts[k]!;
-    if (name.length > 214 || !NAME.test(name)) return undefined;
+    if (!isValidPackageName(name)) return undefined;
     names.push(name);
   }
   return names.length > 0 ? names : undefined;
@@ -95,7 +95,7 @@ function splitIdent(ident: string): { name: string; res: string } | undefined {
   const at = ident.indexOf('@', 1);
   if (at < 0) return undefined;
   const name = ident.slice(0, at);
-  return name.length <= 214 && NAME.test(name) ? { name, res: ident.slice(at + 1) } : undefined;
+  return isValidPackageName(name) ? { name, res: ident.slice(at + 1) } : undefined;
 }
 
 /** True when the URL is plain and its path ends with the registry layout `/<name>/-/<basename>-<version>.tgz`. */
@@ -355,7 +355,7 @@ async function refinePatches(pkgs: ResolvedPackage[], read: ReadFile, lockfilePa
   for (const [key, file] of Object.entries(pd)) {
     const at1 = key.indexOf('@', 1);
     const name = at1 < 0 ? key : key.slice(0, at1);
-    if (typeof file !== 'string' || file === '' || name.length > 214 || !NAME.test(name)) {
+    if (typeof file !== 'string' || file === '' || !isValidPackageName(name)) {
       throw new LockfileError(`${where}: invalid "patchedDependencies" entry ${quoteClip(key)}`);
     }
     let patch: string | undefined;

@@ -75,7 +75,9 @@ describe('.pre-commit-hooks.yaml', () => {
       id: 'scriptkitty-warm-cache',
       name: 'scriptkitty (warm the cache)',
       description: expect.any(String),
-      entry: 'hook/scriptkitty.mjs check',
+      // I3: with a base, every entry the commit adds or changes is read from its tarball, so the warm run uses the
+      // offline hook's --base HEAD and caches exactly what that hook reads
+      entry: 'hook/scriptkitty.mjs check --base HEAD',
       language: 'script',
       stages: ['manual'],
       always_run: true,

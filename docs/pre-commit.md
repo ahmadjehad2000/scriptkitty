@@ -116,8 +116,9 @@ are in the working tree, including changes you have not staged.
 
 A package whose install-time code is not in the cache cannot be analysed offline. Its result is `INCOMPLETE`, and
 with `--fail-on` active, an incomplete analysis exits **3**. Every package in the lockfile that runs install
-scripts is analysed, changed or not. So when the cache is cold, any commit that touches a lockfile with scripted
-packages fails with exit 3, even if nothing is wrong.
+scripts is analysed, changed or not, and so is every entry the commit adds or changes, whatever its lockfile hint
+says. So when the cache is cold, any commit that touches a lockfile with scripted or new packages fails with exit
+3, even if nothing is wrong.
 
 Warm the cache by running a check online once, after `npm install` or after pulling a lockfile change. Use the
 same pinned copy of scriptkitty that the hook uses, never a floating `npx scriptkitty`:
@@ -132,14 +133,15 @@ same pinned copy of scriptkitty that the hook uses, never a floating `npx script
 - husky and lefthook: the exact-pinned dev dependency:
 
   ```sh
-  npx --no -- scriptkitty check
+  npx --no -- scriptkitty check --base HEAD
   ```
 
-Both report without `--fail-on` and exit 0. The next offline run then reports the real result: exit 0, or exit 1
+Both run with the hook's `--base HEAD`, so they cache what the hook reads. They report without `--fail-on` and
+exit 0. The next offline run then reports the real result: exit 0, or exit 1
 with the findings.
 
-A lockfile with no scripted packages needs no cache. Lockfile hints, such as npm's `hasInstallScript`, show
-which packages need their tarball.
+A lockfile with no scripted packages and no added or changed entries needs no cache. For entries `HEAD` already
+had, lockfile hints such as npm's `hasInstallScript` show which packages need their tarball.
 
 | Exit | Meaning | What to do |
 |---|---|---|

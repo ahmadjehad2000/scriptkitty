@@ -118,7 +118,7 @@ Run it **before** any install step.
 
 - A pinned package whose scripts or launched files changed, on every run.
 - With `--base`: a new scripted dependency (even one your package manager's allowlist already names), or a package that your package manager approves whose install code differs from the base's.
-- Tarballs that don't match the lockfile integrity. Those come out `INCOMPLETE`, never trusted.
+- Tarballs that don't match the lockfile integrity. Those come out `INCOMPLETE` with a loud `error:` line, never trusted. Every digest in the integrity must match, and one with two digests for one algorithm (which package managers accept either of) is `UNVERIFIABLE`.
 - git, tarball, file and patched sources. They are `UNVERIFIABLE` until you pin the exact commit or integrity.
 - Scripts too complex to map to the files they launch (`opaque`). These are flagged as "launched files unknown" and pinned to the whole tarball. They are never passed silently.
 - With `--base`: committed caches, `node_modules` and Yarn unplugged files that the PR adds, changes or removes. These checks are drift-only: what the base already had is trusted. npm is exempt, because `npm ci` deletes `node_modules`.

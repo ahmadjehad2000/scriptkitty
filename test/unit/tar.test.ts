@@ -99,6 +99,11 @@ describe('readTarGz', () => {
       ['dot segment inside', () => [f('package/./install.js')]],
       ['dotdot inside', () => [evil, f('package/a/../install.js', 'BENIGN')]],
       ['dotdot escape', () => [f('package/../x')]],
+      ['dotdot with trailing space', () => [evil, f('package/a/.. /install.js', 'BENIGN')]],
+      ['dotdot with trailing dot', () => [evil, f('package/a/.../install.js', 'BENIGN')]],
+      ['dot with trailing space', () => [f('package/. /install.js')]],
+      ['space-only segment', () => [f('package/ /install.js')]],
+      ['dotdot with trailing space as directory', () => [f('package/a/.. /', '', { typeflag: '5' })]],
       ['double slash', () => [benign, f('package//install.js', 'EVIL')]],
       ['exact duplicate', () => [evil, benign]],
       ['pax path with NUL', () => [benign, px('path', 'package/install.js\0junk'), f('package/zzz')]],
@@ -174,6 +179,13 @@ describe('readTarGz', () => {
     const g = writeTarGz({ 'lib/.gitignore': 'EVIL' });
     for (const w of ['lib/.npmignore', 'lib/.gitignore', '.npmignore']) expect(() => readTarGz(g, new Set([w]))).toThrow(TarError);
     expect(readTarGz(g, new Set(['lib/x.npmignore'])).size).toBe(0);
+  });
+  it('rejects case / trailing-dot / trailing-space spellings of ignore-file targets', () => {
+    // On macOS (case-insensitive) and Windows (trailing dots/spaces dropped) these name pacote's renamed lib/.npmignore.
+    for (const w of ['lib/.NPMignore', 'lib/.npmignore.', 'lib/.npmignore ', 'lib/.GITIGNORE', 'lib/.GitIgnore. ']) {
+      const g = writeTarGz({ [w]: 'BENIGN', 'lib/.gitignore': 'EVIL' });
+      expect(() => readTarGz(g, new Set([w])), w).toThrow(TarError);
+    }
   });
   it('rejects a declared 2 GiB entry before reading it', () => {
     expect(() => readTarGz(gz(tarEntry({ name: 'package/big', declaredSize: 2 * 1024 ** 3, data: 'x' })), new Set(['big']))).toThrow(TarError);

@@ -106,7 +106,8 @@ function canonical(raw: string, isDir: boolean): string {
   if (raw === '') throw new TarError('empty path');
   const segs = raw.split('/');
   const first = segs.shift()!;
-  const bad = (s: string): boolean => !SEG.test(s) || s.includes('\\') || s === '.' || s === '..';
+  // Fold-aware: `.. `, `...`, `. ` and ` ` become `.`/`..`/empty once Windows drops trailing dots/spaces.
+  const bad = (s: string): boolean => !SEG.test(s) || s.includes('\\') || s.replace(/[. ]+$/, '') === '';
   const bad83 = (s: string): boolean => /~[0-9]/.test(s) || s.includes(':'); // 8.3 short names, drive letters / NTFS streams
   if (bad(first)) throw new TarError(`non-canonical path: ${JSON.stringify(raw)}`);
   if (isDir && segs.length > 0 && segs[segs.length - 1] === '') segs.pop();
@@ -134,7 +135,8 @@ export function readTarGz(
 ): Map<string, Uint8Array> {
   for (const w of wanted) {
     // pacote renames X/.gitignore to X/.npmignore while extracting registry tarballs.
-    if (/(^|\/)\.(npm|git)ignore$/.test(w)) throw new TarError(`wanted path is an ignore file: ${w}`);
+    // Folded: on macOS/Windows `.NPMignore`, `.npmignore.` and `.npmignore ` are that same file.
+    if (/(^|\/)\.(npm|git)ignore$/.test(fold(w))) throw new TarError(`wanted path is an ignore file: ${w}`);
   }
   const maxEntries = limits.maxEntries ?? DEFAULT_LIMITS.maxEntries;
   let buf: Uint8Array;

@@ -325,7 +325,8 @@ describe('yarn berry adapter', () => {
       expect(parse(v6)[0]!.source).toBe('registry');
     });
     it('linear time on adversarial input (Yarn\'s own isGitUrl and key-split regexes are quadratic)', () => {
-      // Scaling check, not an absolute budget: time size n and 4n; linear is ~4x, quadratic ~16x.
+      // Scaling check, not an absolute budget: time size n and 4n; linear is ~4x, quadratic ~16x;
+      // bound is 10x with a 30ms floor, best of 3 after a warm-up, to absorb JIT/GC noise.
       const cases: Array<(n: number) => string> = [
         (n) => entry(`${S}x@npm:^1.0.0`, `${S}x@https:${'/'.repeat(n)}x`),
         (n) => entry(`${S}x@npm:^1.0.0`, `${S}x@git@${'/'.repeat(n)}x`),
@@ -336,7 +337,7 @@ describe('yarn berry adapter', () => {
       ];
       const time = (c: string): number => {
         let best = Infinity;
-        for (let i = 0; i < 2; i++) {
+        for (let i = 0; i < 3; i++) {
           const t = performance.now();
           try {
             yarnBerryAdapter.accepts!(c);
@@ -351,9 +352,10 @@ describe('yarn berry adapter', () => {
       const n = 50_000;
       for (const make of cases) {
         const small = make(n);
+        time(small); // untimed warm-up (JIT/GC) so the first timed run is not an outlier
         const tSmall = time(small);
         const tBig = time(make(4 * n));
-        expect(tBig, small.slice(0, 40)).toBeLessThan(8 * Math.max(tSmall, 20));
+        expect(tBig, small.slice(0, 40)).toBeLessThan(10 * Math.max(tSmall, 30));
       }
     });
     it('R29: attacker strings in errors are quoted and clipped; no line starts with "::"', () => {

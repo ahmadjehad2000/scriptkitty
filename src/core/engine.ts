@@ -6,7 +6,7 @@
  * - Approvals (R36): with a base, only PM approvals present on both base and head (name + PM)
  *   count, so a PR cannot approve its own install script; without a base, the head's.
  * - Analysed on head (R37): every entry except link/workspace (the project itself); pinned and
- *   approved names always with deep semantics.
+ *   approved names always with deep semantics, on the base too.
  * - Base (R39, when given): lockfiles detected on the base itself and pooled; none at all means an
  *   empty base (everything is new), never "no base". The base is always read, so an unreachable
  *   base ref always fails. Base packages are analysed only for names whose head entry was
@@ -14,7 +14,7 @@
  *   PENDING / R31 decisions need base digests, pinned names never do.
  */
 import { readApprovals } from '../approvals/index.js';
-import { detectLockfiles } from '../lockfiles/detect.js';
+import { BinaryLockfileError, detectLockfiles } from '../lockfiles/detect.js';
 import { LockfileError, NoLockfileError, type LockfileAdapter } from '../lockfiles/types.js';
 import type { RegistryClient } from '../registry/client.js';
 import type { ReadFile } from '../util/fsread.js';
@@ -89,7 +89,7 @@ const baseLockfileError = (e: unknown): unknown => (e instanceof LockfileError ?
 /**
  * R39: base lockfiles are detected on the base itself (each parsed by its own adapter, all packages
  * pooled; diff matches by name), so a lockfile or PM switch does not empty the base. No lockfile at
- * all → empty base. With `lockfile`, the base's lockfile at that path is used when it has one.
+ * all → empty base; a binary-only bun.lockb is skipped (its PM contributes nothing). With `lockfile`, the base's lockfile at that path is used when it has one.
  */
 async function loadBase(o: CheckOptions, base: ReadFile, h: HeadState): Promise<{ pkgs: ResolvedPackage[]; approvals: PmApproval[] }> {
   const exists = o.baseExists ?? (async (rel: string) => (await base(rel)) !== undefined);
@@ -97,8 +97,17 @@ async function loadBase(o: CheckOptions, base: ReadFile, h: HeadState): Promise<
   try {
     found = await detectLockfiles(base, exists);
   } catch (e) {
-    if (!(e instanceof NoLockfileError)) throw baseLockfileError(e);
+    if (!(e instanceof NoLockfileError || e instanceof BinaryLockfileError)) throw baseLockfileError(e);
     found = [];
+    if (e instanceof BinaryLockfileError) {
+      // A base with only bun.lockb (e.g. the PR migrating to bun.lock) has no readable Bun
+      // lockfile: use its other lockfiles, if any.
+      try {
+        found = await detectLockfiles(base, async (rel) => rel !== 'bun.lockb' && (await exists(rel)));
+      } catch (e2) {
+        if (!(e2 instanceof NoLockfileError)) throw baseLockfileError(e2);
+      }
+    }
   }
   if (o.lockfile !== undefined && found.some((l) => l.path === o.lockfile)) found = found.filter((l) => l.path === o.lockfile);
   let pkgs: ResolvedPackage[];
@@ -115,37 +124,54 @@ async function loadBase(o: CheckOptions, base: ReadFile, h: HeadState): Promise<
 }
 
 /**
- * R37: every head entry except link/workspace is analysed (script-free lockfile hints cost no
- * network). Entries whose name has a registry pin or an effective PM approval are analysed with
- * deep semantics: an approved name must never escape fingerprinting because the lockfile or the
- * manifest says it has no install script. One Analyzed per kept entry, in input order.
+ * R37: names with a registry pin or an effective PM approval are always analysed with deep
+ * semantics, on head and base alike: an approved name must never escape fingerprinting (or look
+ * script-free in the base) because a lockfile or manifest says it has no install script.
  */
-async function analyzeHead(
+function approvedDeep(deep: boolean, pins: PinFile, approvals: PmApproval[]): (p: ResolvedPackage) => boolean {
+  const approved = new Set(approvals.map((a) => a.name));
+  return (p) => deep || has(pins.registry, p.name) || approved.has(p.name);
+}
+
+/** analyzeAll over `pkgs`, deep where `deepFor` says so: one Analyzed per entry, in input order. */
+async function analyzeSplit(
   pkgs: ResolvedPackage[],
   client: RegistryClient,
-  deep: boolean,
-  pins: PinFile,
-  approvals: PmApproval[],
+  deepFor: (p: ResolvedPackage) => boolean,
 ): Promise<Analyzed[]> {
-  const approved = new Set(approvals.map((a) => a.name));
-  const deepFor = (p: ResolvedPackage): boolean => deep || has(pins.registry, p.name) || approved.has(p.name);
-  const kept = pkgs.filter((p) => p.source !== 'link' && p.source !== 'workspace');
   const [deepRun, plainRun] = await Promise.all([
-    analyzeAll(kept, client, deepFor, { deep: true }),
-    analyzeAll(kept, client, (p) => !deepFor(p), { deep: false }),
+    analyzeAll(pkgs, client, deepFor, { deep: true }),
+    analyzeAll(pkgs, client, (p) => !deepFor(p), { deep: false }),
   ]);
   let d = 0;
   let n = 0;
-  return kept.map((p) => (deepFor(p) ? deepRun[d++]! : plainRun[n++]!));
+  return pkgs.map((p) => (deepFor(p) ? deepRun[d++]! : plainRun[n++]!));
 }
 
-/** Base digests are needed only for names fingerprinted on head without a registry pin. */
-function analyzeBase(o: CheckOptions, pkgs: ResolvedPackage[], head: Analyzed[], pins: PinFile): Promise<Analyzed[]> {
+/** Every head entry except link/workspace (script-free hints cost no network). */
+const analyzeHead = (pkgs: ResolvedPackage[], client: RegistryClient, deepFor: (p: ResolvedPackage) => boolean): Promise<Analyzed[]> =>
+  analyzeSplit(
+    pkgs.filter((p) => p.source !== 'link' && p.source !== 'workspace'),
+    client,
+    deepFor,
+  );
+
+/** Base digests are needed only for registry names fingerprinted on head without a registry pin. */
+function analyzeBase(
+  pkgs: ResolvedPackage[],
+  head: Analyzed[],
+  pins: PinFile,
+  client: RegistryClient,
+  deepFor: (p: ResolvedPackage) => boolean,
+): Promise<Analyzed[]> {
   const need = new Set(
     head.filter((a) => a.pkg.source === 'registry' && a.fp !== undefined && !has(pins.registry, a.pkg.name)).map((a) => a.pkg.name),
   );
-  if (need.size === 0) return Promise.resolve([]);
-  return analyzeAll(pkgs, o.client, (p) => p.source === 'registry' && need.has(p.name), { deep: o.deep === true });
+  return analyzeSplit(
+    pkgs.filter((p) => p.source === 'registry' && need.has(p.name)),
+    client,
+    deepFor,
+  );
 }
 
 const uniqueIds = (pkgs: ResolvedPackage[]): number => new Set(pkgs.map((p) => `${p.name}@${p.version}`)).size;
@@ -160,8 +186,9 @@ export async function runCheck(o: CheckOptions): Promise<Report> {
     // R36: a PR cannot approve its own install scripts; only approvals the base already had count.
     approvals = h.approvals.filter((a) => b.approvals.some((x) => x.name === a.name && x.pm === a.pm));
   }
-  const analyzed = await analyzeHead(h.pkgs, o.client, o.deep === true, h.pins, approvals);
-  const base = basePkgs === undefined ? undefined : await analyzeBase(o, basePkgs, analyzed, h.pins);
+  const deepFor = approvedDeep(o.deep === true, h.pins, approvals);
+  const analyzed = await analyzeHead(h.pkgs, o.client, deepFor);
+  const base = basePkgs === undefined ? undefined : await analyzeBase(basePkgs, analyzed, h.pins, o.client, deepFor);
   const findings = diff({ head: analyzed, ...(base !== undefined ? { base } : {}), pins: h.pins, pmApprovals: approvals });
   const count = (k: FindingKind): number => findings.filter((f) => f.kind === k).length;
   return {
@@ -192,7 +219,7 @@ export async function runCheck(o: CheckOptions): Promise<Report> {
  */
 export async function runInit(o: InitOptions): Promise<{ pins: PinFile; pending: Analyzed[] }> {
   const h = await loadHead(o);
-  const analyzed = await analyzeHead(h.pkgs, o.client, o.deep === true, h.pins, h.approvals);
+  const analyzed = await analyzeHead(h.pkgs, o.client, approvedDeep(o.deep === true, h.pins, h.approvals));
   const approved = new Set(h.approvals.map((a) => a.name));
   let pins = h.pins;
   const pending: Analyzed[] = [];

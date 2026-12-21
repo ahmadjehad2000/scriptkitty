@@ -2,6 +2,11 @@ import type { ReadFile } from '../util/fsread.js';
 import { LockfileError, NoLockfileError, type LockfileAdapter } from './types.js';
 import { npmAdapter } from './npm.js';
 
+/** Only a binary lockfile (bun.lockb without bun.lock) is present for a package manager. */
+export class BinaryLockfileError extends LockfileError {
+  override name = 'BinaryLockfileError';
+}
+
 const adapters: LockfileAdapter[] = [];
 
 /** Later tasks append adapters here. Idempotent. */
@@ -37,7 +42,7 @@ export async function detectLockfiles(
   const out: { path: string; adapter: LockfileAdapter; content: string }[] = [];
   // Bun reads bun.lockb when bun.lock is absent, so it is authoritative regardless of other lockfiles.
   if ((await exists('bun.lockb')) && !(await exists('bun.lock'))) {
-    throw new LockfileError(
+    throw new BinaryLockfileError(
       'bun.lockb is a binary lockfile and cannot be read; run `bun install --save-text-lockfile` to produce bun.lock',
     );
   }

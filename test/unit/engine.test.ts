@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { runCheck, runInit, type CheckOptions } from '../../src/core/engine.js';
 import { UsageError, type ResolvedPackage } from '../../src/core/model.js';
 import { addPin, emptyPins, parsePins, serializePins } from '../../src/core/pins.js';
-import { registerAdapter, registeredAdapters, unregisterAdapter } from '../../src/lockfiles/detect.js';
+import { BinaryLockfileError, registerAdapter, registeredAdapters, unregisterAdapter } from '../../src/lockfiles/detect.js';
 import { npmAdapter } from '../../src/lockfiles/npm.js';
 import type { LockfileAdapter } from '../../src/lockfiles/types.js';
 import { createRegistryClient, type RegistryClient } from '../../src/registry/client.js';
@@ -178,11 +178,23 @@ describe('runCheck: approved only by the package manager', () => {
     expect(report.summary.changed).toBe(1);
   });
 
-  it('base had no install scripts → CHANGED_APPROVED without downloading the base tarball', async () => {
+  it('base had no install scripts → CHANGED_APPROVED; the approved base entry is checked deep', async () => {
     const { report, r } = await pmApproved('bump-adds-postinstall', `${S}adds-script`);
     expect(report.findings).toMatchObject([{ kind: 'CHANGED_APPROVED', name: `${S}adds-script`, version: '1.1.0' }]);
     expect(report.findings[0]!.detail).toMatch(/base had no install scripts/);
-    expect(tarballs(r)).toEqual(['/-/adds-script-1.1.0.tgz']);
+    expect(tarballs(r).sort()).toEqual(['/-/adds-script-1.0.0.tgz', '/-/adds-script-1.1.0.tgz']);
+  });
+
+  it('same package on both sides, base lockfile says script-free → PM_APPROVED_UNPINNED, not CHANGED', async () => {
+    const reg: FakePkg[] = [{ name: `${S}same`, version: '1.0.0', scripts: { postinstall: 'node a.js' }, files: { 'a.js': 'a' } }];
+    const r = await start(reg);
+    const mk = (): Files => npmProject({ registry: reg, deps: [{ name: `${S}same`, version: '1.0.0' }], allowScripts: [`${S}same`], dist: (n, v) => r.dist(n, v) });
+    const b = mk();
+    b['package-lock.json'] = b['package-lock.json']!.replace('"hasInstallScript": true', '"hasInstallScript": false');
+    const base = project(b);
+    const head = project(mk());
+    const report = await runCheck({ head: head.read, headExists: head.exists, base: base.read, baseExists: base.exists, client: client(r) });
+    expect(brief(report.findings)).toEqual([{ kind: 'PM_APPROVED_UNPINNED', name: `${S}same`, version: '1.0.0' }]);
   });
 });
 
@@ -255,6 +267,26 @@ describe('runCheck: several lockfiles', () => {
     const quiet = await runCheck({ ...opts, head: same.read, headExists: same.exists });
     expect(brief(quiet.findings)).toEqual([{ kind: 'PENDING', name: `${S}drifted`, version: '1.0.0' }]);
   }));
+
+  it('base with only bun.lockb (the migration our error asks for) → checked against an empty base', async () => {
+    const { opts } = await drift();
+    const binary = project({ 'package.json': (await opts.base!('package.json'))!, 'bun.lockb': 'binary' });
+    const report = await runCheck({ ...opts, base: binary.read, baseExists: binary.exists });
+    expect(report.findings).toMatchObject([{ kind: 'NEW_SCRIPTED', name: `${S}drifted`, detail: 'new install scripts, not approved' }]);
+  });
+
+  it('base with bun.lockb beside another lockfile → the readable one is still used', async () => {
+    const { opts } = await drift();
+    const both = project({ 'package.json': (await opts.base!('package.json'))!, 'package-lock.json': (await opts.base!('package-lock.json'))!, 'bun.lockb': 'binary' });
+    const report = await runCheck({ ...opts, base: both.read, baseExists: both.exists });
+    expect(report.findings).toMatchObject([{ kind: 'NEW_SCRIPTED', name: `${S}drifted`, detail: 'install code changed since base (not approved)' }]);
+  });
+
+  it('head with only bun.lockb is still a loud error', async () => {
+    const { opts } = await drift();
+    const binary = project({ 'package.json': '{}', 'bun.lockb': 'binary' });
+    await expect(runCheck({ ...opts, head: binary.read, headExists: binary.exists })).rejects.toThrow(BinaryLockfileError);
+  });
 
   it('a base lockfile that fails to parse is a loud error naming the base', async () => {
     const { opts } = await drift();

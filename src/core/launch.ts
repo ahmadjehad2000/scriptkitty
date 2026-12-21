@@ -129,7 +129,7 @@ function analyzeSegment(text: string): Segment {
 function analyzeScript(text: string): Segment {
   const paths: string[] = [];
   let opaque = false;
-  for (const seg of text.split(/&&|\|\||;|&|\r?\n|\r/)) {
+  for (const seg of text.split(/&&|\|\||;|&|\r?\n/)) {
     if (/[|`><]|\$\(/.test(seg)) {
       opaque = true;
       continue;

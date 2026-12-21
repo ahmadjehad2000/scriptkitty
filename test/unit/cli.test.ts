@@ -319,6 +319,21 @@ describe('check', () => {
     expect(r0.requests.every((q) => !q.hasAuth)).toBe(true);
   });
 
+  it('R77 (probe18 a): a deno entry without SRI under an NPM_CONFIG_USERCONFIG scope Deno never reads is unverifiable', async () => {
+    const trusted = await start([{ name: `${S}sh`, version: '1.0.0', scripts: { postinstall: 'node sh.js' }, files: { 'sh.js': '1' } }]);
+    const dir = newDir('r77');
+    const uc = join(newDir('r77-uc'), 'npmrc');
+    writeFileSync(uc, `@kitty-fixture:registry=${trusted.url}\n`);
+    write(dir, {
+      'package.json': `{"name":"${S}root","private":true,"dependencies":{"${S}sh":"1.0.0"}}`,
+      'deno.lock': `{"version":"5","specifiers":{"npm:${S}sh@1.0.0":"1.0.0"},"npm":{"${S}sh@1.0.0":{"scripts":true}},"workspace":{"packageJson":{"dependencies":["npm:${S}sh@1.0.0"]}}}\n`,
+      // the PR's project registry: what Deno fetches from, as $HOME/.npmrc has no scope
+      '.npmrc': 'registry=http://127.0.0.1:9/\n',
+    });
+    const res = await run(['check', '--format', 'json'], { cwd: dir, env: { NPM_CONFIG_USERCONFIG: uc } });
+    expect(validateReport(JSON.parse(res.out)).findings.map((f) => [f.kind, f.name])).toEqual([['UNVERIFIABLE', `${S}sh`]]);
+  });
+
   it('R71: with --base in a git repository, a node_modules left by an install is not taken as committed', async () => {
     const r = await start([{ name: `${S}sh`, version: '1.0.0', files: { 'index.js': '1' } }]);
     const dir = newDir('r71');

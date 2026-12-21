@@ -198,19 +198,25 @@ async function isInside(file: string, dir: string): Promise<boolean> {
 }
 
 /**
+ * Where the user npm config is: NPM_CONFIG_USERCONFIG (either case) when set, else `<home>/.npmrc`; and
+ * whether that is a file other than `<home>/.npmrc` (R77: Deno reads only the latter).
+ */
+export function userNpmrcFile(cwd: string, env: Record<string, string | undefined>): { file: string | undefined; notHome: boolean } {
+  const home = nonEmpty(env['HOME']) ?? nonEmpty(env['USERPROFILE']) ?? homedir();
+  const homeFile = home === '' ? undefined : join(home, '.npmrc');
+  const custom = nonEmpty(env['NPM_CONFIG_USERCONFIG']) ?? nonEmpty(env['npm_config_userconfig']);
+  if (custom === undefined) return { file: homeFile, notHome: false };
+  const file = custom === '~' || custom.startsWith('~/') ? join(home, custom.slice(1)) : resolve(cwd, custom);
+  return { file, notHome: homeFile === undefined || resolve(file) !== resolve(homeFile) };
+}
+
+/**
  * The user's own npm config (trusted; may be a symlink into a dotfiles repo). Missing → undefined.
  * Skipped when it lies inside the checkout: then it is a repository file, e.g. HOME = checkout.
  */
 export async function readUserNpmrc(cwd: string, env: Record<string, string | undefined>): Promise<string | undefined> {
-  const home = nonEmpty(env['HOME']) ?? nonEmpty(env['USERPROFILE']) ?? homedir();
-  const custom = nonEmpty(env['NPM_CONFIG_USERCONFIG']) ?? nonEmpty(env['npm_config_userconfig']);
-  let file: string;
-  if (custom !== undefined) {
-    file = custom === '~' || custom.startsWith('~/') ? join(home, custom.slice(1)) : resolve(cwd, custom);
-  } else {
-    if (home === '') return undefined;
-    file = join(home, '.npmrc');
-  }
+  const { file } = userNpmrcFile(cwd, env);
+  if (file === undefined) return undefined;
   if (await isInside(file, cwd)) return undefined;
   try {
     return await readFile(file, 'utf8');

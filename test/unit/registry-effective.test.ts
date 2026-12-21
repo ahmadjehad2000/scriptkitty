@@ -86,6 +86,10 @@ describe('R57: the registry the package manager fetches a lockfile entry without
       expect((await of('pnpm', { '.npmrc': npmrc }))(`${S}a`), npmrc).toBeUndefined();
     }
     expect((await of('pnpm', { '.npmrc': '@kitty-fixture:registry=${NOPE}\n' }))(`${S}a`)).toBeUndefined();
+    // R78 (I1): a key expanded from the environment can name a registry
+    for (const pm of ['pnpm', 'npm', 'bun'] as const) {
+      expect((await of(pm, { '.npmrc': '${KITTY_K}=https://evil.invalid/\n' }, { KITTY_K: 'registry' }))(`${S}a`), pm).toBeUndefined();
+    }
     expect((await of('pnpm', { '.npmrc': '@other:registry=${NOPE}\n' }))(`${S}a`)).toBe(NPM);
     // bun reads its own bunfig.toml (R63; lockfile-bun.test.ts), in a subset; yarn classic reads .yarnrc
     expect((await of('bun', { 'bunfig.toml': '[install]\nregistry = "https://b.invalid"\n' }))(`${S}a`)).toBe('https://b.invalid/');

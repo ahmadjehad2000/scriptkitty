@@ -489,6 +489,13 @@ describe('pnpm: what the registry config can and cannot change (R57, R59)', () =
       // pnpm-workspace.yaml packages: a workspace's own node_modules
       const ws = { ...nm, 'pnpm-workspace.yaml': 'packages:\n  - "tools/**"\n', 'tools/x/y/package.json': '{}' };
       expect(brief(await run({ ...ws, [`tools/x/y/node_modules/${S}sh/index.js`]: 'pwn()' }, ws))).toEqual(flagged);
+      // R78 (m5): a .gitattributes changed while a committed node_modules exists (git may check out other bytes)
+      const attr = [['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/\.gitattributes/)]];
+      expect(brief(await run({ ...nm, '.gitattributes': '* text eol=crlf\n' }, nm))).toEqual(attr);
+      expect(brief(await run({ ...ws, 'tools/x/.gitattributes': '*.js filter=kitty\n', [`tools/x/y/node_modules/${S}sh/index.js`]: 'x' }, { ...ws, [`tools/x/y/node_modules/${S}sh/index.js`]: 'x' }))).toEqual(attr);
+      expect((await run({ ...nm, '.gitattributes': '* text\n' }, { ...nm, '.gitattributes': '* text\n' })).findings).toEqual([]);
+      // no committed node_modules: nothing is checked out from it
+      expect((await run({ ...base, '.gitattributes': '*.js filter=kitty\n' }, base)).findings).toEqual([]);
     } finally {
       await good.close();
     }
@@ -536,6 +543,10 @@ describe('pnpm: what the registry config can and cannot change (R57, R59)', () =
       }
       for (const ws of ['modulesDir: deps\n', '"modules\\u0044ir": deps\n', 'MODULES-DIR: deps\n', 'modules_dir: deps\n']) {
         expect(await redirect({ 'pnpm-workspace.yaml': ws }), ws).toMatch(/pnpm-workspace\.yaml sets a pnpm modules directory/);
+      }
+      // R78 (I1): pnpm 10.28 expands ${VAR} in .npmrc keys (probe18: ${KITTY_K}=deps with KITTY_K=modules-dir)
+      for (const npmrc of ['${KITTY_K}=deps\n', 'modules-${KITTY_K}=deps\n']) {
+        expect(await redirect({ '.npmrc': npmrc }), npmrc).toMatch(/\.npmrc key is read from the environment/);
       }
       // R69: YAML that fails strict parsing could hide one
       expect(await redirect({ 'pnpm-workspace.yaml': 'a: &x 1\nmodulesDir: *x\n' })).toMatch(/cannot read pnpm-workspace\.yaml/);

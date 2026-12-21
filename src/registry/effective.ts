@@ -38,6 +38,11 @@ export interface MachineRegistryConfig {
   env: Record<string, string | undefined>;
   /** The user's npm config text (~/.npmrc), as scriptkitty reads it. */
   userNpmrc?: string;
+  /**
+   * R77: the user npm config scriptkitty read is not `$HOME/.npmrc` (NPM_CONFIG_USERCONFIG names another file).
+   * npm, pnpm and Bun read that file; Deno reads only `$HOME/.npmrc`, so its registry is unknown.
+   */
+  userConfigNotHome?: boolean;
 }
 
 /** Registry base URL (with a trailing slash) for a package name, or undefined when it cannot be told. */
@@ -187,6 +192,8 @@ function npmrcLayer(text: string, env: Record<string, string | undefined>): Npmr
     if (eq < 0 && /registry$/i.test(iniKey(t))) return undefined; // ini reads a bare key as `true`
     if (eq <= 0) continue;
     const key = t.slice(0, eq).trim();
+    // R78 (I1): npm, pnpm and Bun expand ${VAR} in keys too, so such a key can be a registry key
+    if (key.includes('${')) return undefined;
     // NC1: the key npm/pnpm see (ini strips quotes, comments and a trailing []); any form of a registry key but
     // the canonical `registry` / `@scope:registry` makes the layer unknown
     if (!/registry$/i.test(iniKey(key))) continue;
@@ -279,7 +286,8 @@ function denoNpmrcLayer(text: string): NpmrcLayer | undefined {
 
 /**
  * R75 (Deno 2.9.9, libs/resolver/npmrc.rs + libs/npmrc; precedence observed with real installs): a scope's registry
- * from the project .npmrc (beside the root package.json or deno.json), then the user's ~/.npmrc; the `jsr` scope
+ * from the project .npmrc (beside the root package.json or deno.json), then $HOME/.npmrc (never NPM_CONFIG_USERCONFIG:
+ * R77, unknown when that names another file); the `jsr` scope
  * otherwise env JSR_NPM_URL, then https://npm.jsr.io/; the default registry env NPM_CONFIG_REGISTRY (that exact
  * name: npm_config_registry is not read) before the project .npmrc `registry`, then the user's, then
  * https://registry.npmjs.org/. `replace-registry-host` (env or either file) moves even rebuilt tarball URLs (`never`
@@ -288,6 +296,8 @@ function denoNpmrcLayer(text: string): NpmrcLayer | undefined {
 async function denoRegistry(read: ReadFile, machine: MachineRegistryConfig): Promise<RegistryOf> {
   const env = machine.env;
   if (env['NPM_CONFIG_REPLACE_REGISTRY_HOST'] !== undefined || env['npm_config_replace_registry_host'] !== undefined) return UNKNOWN;
+  // R77: the user layer below is a file Deno does not read; $HOME/.npmrc (which it reads) is not known here
+  if (machine.userConfigNotHome === true) return UNKNOWN;
   const layers: NpmrcLayer[] = [];
   for (const text of [await read('.npmrc'), machine.userNpmrc]) {
     if (text === undefined) continue;
@@ -441,8 +451,8 @@ export async function pmInstallRedirect(pm: PmId, read: ReadFile, machine: Machi
       return `${CACHE_REDIRECT_NOTE} (bunfig.toml sets a cache or global directory)`;
     }
     const npmrc = await read('.npmrc');
-    if (npmrc !== undefined && npmrcKeys(npmrc).some((k) => k.includes('cache') || k.includes('\\'))) {
-      return `${CACHE_REDIRECT_NOTE} (.npmrc sets a cache directory)`;
+    if (npmrc !== undefined && npmrcKeys(npmrc).some((k) => k.includes('cache') || k.includes('\\') || k.includes('${'))) {
+      return `${CACHE_REDIRECT_NOTE} (.npmrc sets a cache directory, or a key read from the environment)`;
     }
     for (const { file, token } of await bunDotenvKeys(read, machine.env)) {
       if (token === UNREADABLE) return `${CACHE_REDIRECT_NOTE} (cannot read ${file}, which bun loads)`;
@@ -459,6 +469,8 @@ export async function pmInstallRedirect(pm: PmId, read: ReadFile, machine: Machi
     }
     // R72: a modules dir in the tree is a node_modules pnpm reuses under another name
     if (keys.some((k) => k.includes('modulesdir'))) return `${CACHE_REDIRECT_NOTE} (.npmrc sets a pnpm modules directory)`;
+    // R78 (I1): pnpm expands ${VAR} in keys (`${KITTY_K}=deps`, and ${GITHUB_HEAD_REF} is the PR's): any key
+    if (keys.some((k) => k.includes('${'))) return `${CACHE_REDIRECT_NOTE} (an .npmrc key is read from the environment)`;
     const ws = await read('pnpm-workspace.yaml');
     if (ws !== undefined) {
       // R69 (N1): the keys as pnpm decodes them ("store\u0044ir" is storeDir); YAML that fails strict parsing

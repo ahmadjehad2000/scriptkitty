@@ -1,3 +1,4 @@
+import * as path from 'node:path';
 import type { PmApproval } from '../core/model.js';
 import { readDenoConfig } from '../lockfiles/deno.js';
 import { LockfileError } from '../lockfiles/types.js';
@@ -63,8 +64,15 @@ function approvalsOf(doc: Record<string, unknown>, file: string): PmApproval[] {
 
 export const denoApprovals: ApprovalReader = {
   pm: 'deno',
-  async read(read) {
-    const cfg = await readDenoConfig(read, '');
-    return cfg === undefined ? [] : approvalsOf(cfg.doc, cfg.file);
+  // Deno reads allowScripts from the deno.json beside the deno.lock it uses (the root one when none is given)
+  async read(read, lockfiles) {
+    const locks = (lockfiles ?? []).filter((p) => path.posix.basename(p) === 'deno.lock');
+    const dirs = [...new Set(locks.length === 0 ? [''] : locks.map((p) => path.posix.dirname(p)))];
+    const out: PmApproval[] = [];
+    for (const dir of dirs) {
+      const cfg = await readDenoConfig(read, dir);
+      if (cfg !== undefined) out.push(...approvalsOf(cfg.doc, cfg.file));
+    }
+    return out;
   },
 };

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { denoAdapter } from '../../src/lockfiles/deno.js';
-import { detectLockfiles, registerAdapter, unregisterAdapter } from '../../src/lockfiles/detect.js';
+import { detectLockfiles, registerAdapter, registeredAdapters, restoreAdapters, unregisterAdapter } from '../../src/lockfiles/detect.js';
 import { LockfileError } from '../../src/lockfiles/types.js';
 import { fsExists, fsReader } from '../../src/util/fsread.js';
 import { UsageError } from '../../src/core/model.js';
@@ -33,12 +33,15 @@ describe('detectLockfiles', () => {
     ]);
   });
   it('a listed lockfile with no accepting adapter fails closed', async () => {
+    const before = registeredAdapters();
     unregisterAdapter(denoAdapter);
     try {
       await expect(det({ 'package-lock.json': LOCK, 'deno.lock': '{}' })).rejects.toThrow(/unsupported lockfile format: "deno.lock"/);
     } finally {
-      registerAdapter(denoAdapter);
+      restoreAdapters(before);
     }
+    // m4: the registry's order is what it was
+    expect(registeredAdapters()).toEqual(before);
   });
   it('no lockfile', async () => {
     await expect(det({})).rejects.toThrow(/no supported lockfile found/);

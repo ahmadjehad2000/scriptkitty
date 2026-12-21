@@ -1,4 +1,7 @@
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { denoApprovals, parseDenoApprovals } from '../../src/approvals/deno.js';
 import { readApprovals } from '../../src/approvals/index.js';
@@ -16,6 +19,8 @@ import { renderText } from '../../src/report/text.js';
 import { startFakeRegistry, type FakePkg } from '../fake-registry/server.js';
 import { DENO_FIXTURE_DIR, regenerateDenoFixture } from '../fixtures/deno/regen.js';
 import { memReader } from '../helpers/npm-project.js';
+import { fsExists, fsReader } from '../../src/util/fsread.js';
+import { gitHeadReader, gitReader } from '../../src/util/git.js';
 
 const fixture = (f: string): string => readFileSync(`${DENO_FIXTURE_DIR}/${f}`, 'utf8');
 const S = '@kitty-fixture/';
@@ -259,6 +264,10 @@ describe('deno adapter: the root deno.json Deno reads with the lockfile', () => 
     await refineErr({ 'deno.json': '{ "lock": false }' }, /deno\.json "lock" turns the lockfile off/);
     await refineErr({ 'deno.json': '{ "lock": "other/deno.lock" }' }, /deno\.json "lock" points Deno at "other\/deno\.lock"/);
     await refineErr({ 'deno.json': '{ "lock": { "path": "x.lock" } }' }, /points Deno at "x\.lock"/);
+    // m1: an absolute path is that file, not this deno.lock
+    for (const abs of ['"/deno.lock"', '{ "path": "/deno.lock" }', '"C:/deno.lock"', '"\\\\deno.lock"']) {
+      await refineErr({ 'deno.json': `{ "lock": ${abs} }` }, /points Deno at/);
+    }
     for (const bad of ['null', '1', '{ "path": 1 }', '{ "frozen": "yes" }', '{ "other": 1 }']) {
       await refineErr({ 'deno.json': `{ "lock": ${bad} }` }, /deno\.json "lock" is not one Deno reads/);
     }
@@ -285,7 +294,7 @@ describe('deno approvals (deno.json allowScripts)', () => {
   const approvals = (cfg: string, file = 'deno.json') => parseDenoApprovals(cfg, file).map((a) => a.name);
 
   it('approves the npm names deno.json allowScripts lists (any version), minus its deny list', () => {
-    expect(approvals(`{ "allowScripts": ["npm:${S}a", "npm:${S}b@1.0.0", "npm:${S}c@^3", "jsr:@std/x", "npm:not a name"] }`)).toEqual([`${S}a`, `${S}b`, `${S}c`]);
+    expect(approvals(`{ "allowScripts": ["npm:${S}a", "npm:${S}b@1.0.0", "npm:${S}c@^3", "jsr:@kitty-fixture/x", "npm:not a name"] }`)).toEqual([`${S}a`, `${S}b`, `${S}c`]);
     expect(approvals(`{ "allowScripts": { "allow": ["npm:${S}a", "npm:${S}b"], "deny": ["npm:${S}b@2"] } }`)).toEqual([`${S}a`]);
     expect(parseDenoApprovals(`{ "allowScripts": ["npm:${S}a"] }`, 'deno.json')).toEqual([{ name: `${S}a`, pm: 'deno', via: 'deno.json#allowScripts' }]);
   });
@@ -308,6 +317,10 @@ describe('deno approvals (deno.json allowScripts)', () => {
     expect(await read({ 'deno.jsonc': `{ // c\n "allowScripts": ["npm:${S}b"], }` })).toEqual([{ name: `${S}b`, pm: 'deno', via: 'deno.jsonc#allowScripts' }]);
     expect(await read({ 'sub/deno.json': `{ "allowScripts": ["npm:${S}a"] }`, 'package.json': `{ "allowScripts": { "${S}a": true } }` })).toEqual([]);
     expect((await readApprovals(['deno'], memReader({ 'deno.json': `{ "allowScripts": ["npm:${S}a"] }` }).read)).map((a) => a.pm)).toEqual(['deno']);
+    // m2: the config beside the lockfile Deno reads, as refine reads it
+    const sub = memReader({ 'deno.json': `{ "allowScripts": ["npm:${S}a"] }`, 'sub/deno.json': `{ "allowScripts": ["npm:${S}b"] }` });
+    expect((await denoApprovals.read(sub.read, ['sub/deno.lock'])).map((a) => [a.name, a.via])).toEqual([[`${S}b`, 'sub/deno.json#allowScripts']]);
+    expect((await readApprovals(['deno'], sub.read, ['sub/deno.lock'])).map((a) => a.name)).toEqual([`${S}b`]);
   });
 
   it('the text and markdown reports note how Deno allows scripts', () => {
@@ -324,26 +337,37 @@ describe('deno: the registry Deno fetches from (R75, Deno 2.9.9)', () => {
   const reg = async (files: Record<string, string>, env: Record<string, string> = {}, userNpmrc?: string) =>
     pmRegistryFor('deno', memReader(files).read, { env, ...(userNpmrc !== undefined ? { userNpmrc } : {}) });
 
+  const J = '@jsr/kitty-fixture__j'; // the npm name of jsr:@kitty-fixture/j
   it('NPM_CONFIG_REGISTRY (exactly that name) beats .npmrc registry; a scope in .npmrc beats both', async () => {
     expect((await reg({}))(`${S}a`)).toBe('https://registry.npmjs.org/');
     expect((await reg({ '.npmrc': `registry=${A}\n` }))(`${S}a`)).toBe(A);
-    expect((await reg({ '.npmrc': `registry = "${A}"\n@kitty-fixture:registry='${B}'\n` }))('x')).toBe(A);
-    expect((await reg({ '.npmrc': `registry = "${A}"\n@kitty-fixture:registry='${B}'\n` }))(`${S}a`)).toBe(B);
+    expect((await reg({ '.npmrc': `registry = "${A}"\n@jsr:registry='${B}'\n` }))(`${S}a`)).toBe(A);
+    expect((await reg({ '.npmrc': `registry = "${A}"\n@jsr:registry='${B}'\n` }))(J)).toBe(B);
     expect((await reg({ '.npmrc': `registry=${A}\n` }, { NPM_CONFIG_REGISTRY: B }))(`${S}a`)).toBe(B);
     // Deno reads only the upper-case name
     expect((await reg({ '.npmrc': `registry=${A}\n` }, { npm_config_registry: B }))(`${S}a`)).toBe(A);
-    const scoped = await reg({ '.npmrc': `registry=${A}\n@kitty-fixture:registry=${C}\n` }, { NPM_CONFIG_REGISTRY: B });
-    expect(scoped(`${S}a`)).toBe(C);
-    expect(scoped('plain')).toBe(B);
+    const scoped = await reg({ '.npmrc': `registry=${A}\n@jsr:registry=${C}\n` }, { NPM_CONFIG_REGISTRY: B });
+    expect(scoped(J)).toBe(C);
+    expect(scoped(`${S}a`)).toBe(B);
     // the project file before the user's, key by key
-    const both = await reg({ '.npmrc': `@kitty-fixture:registry=${C}\n` }, {}, `registry=${A}\n@kitty-fixture:registry=${B}\n@other:registry=${B}\n`);
-    expect([both(`${S}a`), both('@other/x'), both('plain')]).toEqual([C, B, A]);
+    const both = await reg({ '.npmrc': `@jsr:registry=${C}\n` }, {}, `registry=${A}\n@jsr:registry=${B}\n@kitty-fixture:registry=${B}\n`);
+    expect([both(J), both(`${S}a`)]).toEqual([C, B]);
+    expect((await reg({ '.npmrc': `@jsr:registry=${C}\n` }, {}, `registry=${A}\n`))(`${S}a`)).toBe(A);
     // the built-in jsr scope (JSR_NPM_URL), unless .npmrc names one
-    expect((await reg({}))('@jsr/std__path')).toBe('https://npm.jsr.io/');
-    expect((await reg({}, { JSR_NPM_URL: A }))('@jsr/std__path')).toBe(A);
-    expect((await reg({ '.npmrc': `@jsr:registry=${C}\n` }, { JSR_NPM_URL: A, NPM_CONFIG_REGISTRY: B }))('@jsr/std__path')).toBe(C);
+    expect((await reg({}))(J)).toBe('https://npm.jsr.io/');
+    expect((await reg({}, { JSR_NPM_URL: A }))(J)).toBe(A);
+    expect((await reg({ '.npmrc': `@jsr:registry=${C}\n` }, { JSR_NPM_URL: A, NPM_CONFIG_REGISTRY: B }))(J)).toBe(C);
     // auth and other per-host lines are not registry settings
     expect((await reg({ '.npmrc': `registry=${A}\n//a.kitty-fixture.invalid/:_authToken=fake-token-x\n//registry.npmjs.org/:_authToken=fake-token-y\nmin-release-age=1\n` }))(`${S}a`)).toBe(A);
+  });
+
+  it('R77: Deno reads $HOME/.npmrc only: a user config moved by NPM_CONFIG_USERCONFIG makes its registry unknown', async () => {
+    const files = { '.npmrc': `registry=${A}\n` };
+    // probe18 a: the user config scriptkitty read names the scope; Deno never reads that file
+    const moved = await pmRegistryFor('deno', memReader(files).read, { env: {}, userNpmrc: `@kitty-fixture:registry=${B}\n`, userConfigNotHome: true });
+    expect(moved(`${S}a`)).toBeUndefined();
+    const home = await pmRegistryFor('deno', memReader(files).read, { env: {}, userNpmrc: `@kitty-fixture:registry=${B}\n` });
+    expect(home(`${S}a`)).toBe(B);
   });
 
   it('anything Deno may read differently is unknown', async () => {
@@ -434,6 +458,71 @@ describe('deno: runCheck end to end', () => {
       const report = await runCheck({ head: sri.read, headExists: sri.exists, client: await clientFor(sri.read), machine: { env: { NPM_CONFIG_REGISTRY: 'https://evil.kitty-fixture.invalid/' } } });
       expect(kinds(report)).toEqual([['PENDING', `${S}sh`]]);
     } finally {
+      await r.close();
+    }
+  });
+
+  it('R78 (probe18 d): a committed gitlink compares by its commit; other special files cannot be compared', async () => {
+    const r = await startFakeRegistry(GOOD, { registryLayout: true });
+    const dir = mkdtempSync(join(tmpdir(), 'kitty-r78-'));
+    try {
+      const put = (root: string, files: Record<string, string>): void => {
+        for (const [rel, text] of Object.entries(files)) {
+          mkdirSync(dirname(join(root, rel)), { recursive: true });
+          writeFileSync(join(root, rel), text);
+        }
+      };
+      const git = (...a: string[]): string => execFileSync('git', ['-c', 'commit.gpgsign=false', ...a], { cwd: dir, encoding: 'utf8' });
+      git('init', '-q');
+      git('config', 'user.name', 'kitty-fixture');
+      git('config', 'user.email', 'kitty-fixture@example.invalid');
+      put(dir, { 'deno.lock': denoLock(r), 'package.json': PJ, '.npmrc': `registry=${r.url}\n`, 'node_modules/.deno/.initialized': '' });
+      const SUB = `node_modules/.deno/${S.slice(0, -1)}+plain@1.0.0`;
+      const commitWith = (oid: string): string => {
+        git('add', '.');
+        git('update-index', '--add', '--cacheinfo', `160000,${oid},${SUB}`);
+        git('commit', '-q', '--allow-empty', '-m', oid.slice(0, 4));
+        return git('rev-parse', 'HEAD').trim();
+      };
+      const A = '1'.repeat(40);
+      const base = commitWith(A);
+      const check = async (baseSha: string) => {
+        const b = gitReader(dir, baseSha);
+        const head = await gitHeadReader(dir);
+        return runCheck({ head: fsReader(dir), headExists: fsExists(dir), headCommitted: head!.read, base: b.read, baseExists: b.exists, client: await clientFor(fsReader(dir)) });
+      };
+      commitWith(A);
+      expect(kinds(await check(base))).toEqual([['PENDING', `${S}sh`]]);
+      // the submodule bumped to another commit (probe18 d: its m.js edited there): Deno installs that checkout
+      commitWith('2'.repeat(40));
+      const bumped = (await check(base)).findings.filter((f) => f.kind === 'UNVERIFIABLE');
+      expect(bumped.map((f) => [f.name, f.detail])).toEqual([[`${S}plain`, expect.stringMatching(/node_modules\/\.deno\/@kitty-fixture\+plain@1\.0\.0/)]]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      await r.close();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('R78: two special files (FIFOs) at the same path cannot be compared, so they count as a change', async () => {
+    const r = await startFakeRegistry(GOOD, { registryLayout: true });
+    const tmp = mkdtempSync(join(tmpdir(), 'kitty-r78f-'));
+    try {
+      const mk = (name: string): string => {
+        const root = join(tmp, name);
+        for (const [rel, text] of Object.entries({ 'deno.lock': denoLock(r), 'package.json': PJ, '.npmrc': `registry=${r.url}\n` })) {
+          mkdirSync(dirname(join(root, rel)), { recursive: true });
+          writeFileSync(join(root, rel), text);
+        }
+        mkdirSync(join(root, `node_modules/${S}plain`), { recursive: true });
+        execFileSync('mkfifo', [join(root, `node_modules/${S}plain/p`)]);
+        return root;
+      };
+      const h = mk('h');
+      const b = mk('b');
+      const rep = await runCheck({ head: fsReader(h), headExists: fsExists(h), base: fsReader(b), baseExists: fsExists(b), client: await clientFor(fsReader(h)) });
+      expect(rep.findings.filter((f) => f.kind === 'UNVERIFIABLE').map((f) => [f.name, f.detail])).toEqual([[`${S}plain`, expect.stringMatching(/cannot compare/)]]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
       await r.close();
     }
   });

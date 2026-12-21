@@ -590,6 +590,10 @@ describe('yarn berry: the registry Yarn fetches from (R57) and what it verifies 
       expect((await check(z, z)).findings).toEqual([]);
       // a checksum change alone: Yarn installs the same committed bytes the base had
       expect((await check({ ...z, 'yarn.lock': shLock(undefined, '10c0/bbbb') }, z)).findings).toEqual([]);
+      // R78 (m5): a .gitattributes changed (root or above a Yarn folder) while committed Yarn folders exist
+      for (const f of ['.gitattributes', '.yarn/.gitattributes']) {
+        expect(brief(await check({ ...z, [f]: '*.zip text\n' }, z)), f).toEqual([['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/\.gitattributes/)]]);
+      }
     } finally {
       await good.close();
     }

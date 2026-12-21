@@ -240,8 +240,11 @@ async function refineConfig(pkgs: ResolvedPackage[], read: ReadFile, lockfilePat
       where = lock['path'];
     } else if (lock !== undefined && lock !== true) throw fail('is not one Deno reads');
     if (where !== undefined) {
-      const rel = path.posix.normalize(path.posix.join(dir, where as string));
-      if (rel !== path.posix.normalize(lockfilePath) || (where as string).includes('\\')) throw fail(`points Deno at ${quoteClip(where as string)}, not ${quoteClip(lockfilePath)}`);
+      const w = where as string;
+      // an absolute path (posix, a drive letter or a backslash) is resolved by Deno outside the project: refused
+      const absolute = w.startsWith('/') || /^[A-Za-z]:/.test(w) || w.includes('\\');
+      const rel = path.posix.normalize(path.posix.join(dir, w));
+      if (absolute || rel !== path.posix.normalize(lockfilePath)) throw fail(`points Deno at ${quoteClip(where as string)}, not ${quoteClip(lockfilePath)}`);
     }
   }
   const linked = pkgs.filter((p) => p.source === 'link');

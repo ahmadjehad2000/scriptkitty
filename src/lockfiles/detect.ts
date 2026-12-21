@@ -26,6 +26,11 @@ export function unregisterAdapter(adapter: LockfileAdapter): void {
   if (i >= 0) adapters.splice(i, 1);
 }
 
+/** Put the registry back to `list`, in its order (tests restore what they changed). */
+export function restoreAdapters(list: readonly LockfileAdapter[]): void {
+  adapters.splice(0, adapters.length, ...list);
+}
+
 export function registeredAdapters(): readonly LockfileAdapter[] {
   return [...adapters];
 }

@@ -9,6 +9,10 @@ import { quoteClip } from './lines.js';
 export interface DirEntry {
   name: string;
   kind: 'dir' | 'file' | 'other';
+  /** R78: an 'other' entry that is a symbolic link (compared by target). */
+  symlink?: true;
+  /** R78: an 'other' entry that is a git submodule (gitlink, mode 160000): the commit it records. */
+  gitlink?: string;
 }
 
 /**
@@ -110,7 +114,11 @@ export function fsReader(root: string, opts: { maxBytes?: number } = {}): ReadFi
       if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
       throw new UsageError(`cannot list ${quoteClip(relDir)}: ${code ?? 'error'}`);
     }
-    return ents.map((d) => ({ name: d.name, kind: d.isDirectory() ? 'dir' : d.isFile() ? 'file' : 'other' }));
+    return ents.map((d): DirEntry => {
+      if (d.isDirectory()) return { name: d.name, kind: 'dir' };
+      if (d.isFile()) return { name: d.name, kind: 'file' };
+      return d.isSymbolicLink() ? { name: d.name, kind: 'other', symlink: true } : { name: d.name, kind: 'other' };
+    });
   };
   const readBytes = async (relPath: string): Promise<Buffer | undefined> => {
     const real = await resolveInside(rootAbs, rootReal, relPath);

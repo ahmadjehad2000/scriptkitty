@@ -103,7 +103,7 @@ async function loadHead(o: { head: ReadFile; headExists: Exists; lockfile?: stri
     o.head,
     o.machine,
   );
-  const approvals = await readApprovals(pmsOf(found), o.head);
+  const approvals = await readApprovals(pmsOf(found), o.head, found.map((l) => l.path));
   const pinText = await o.head(PIN_FILENAME);
   const pins = pinText === undefined ? emptyPins() : parsePins(pinText);
   return { lockfiles: found.map(({ path, adapter }) => ({ path, adapter })), pkgs, approvals, pins };
@@ -462,12 +462,14 @@ async function applyBerryCache(
     for (const p of owners) if (!notes.has(p)) notes.set(p, why);
   };
   /** Every top-level entry of one install folder, head against base; removals from the base too. */
+  const committed: string[] = [];
   const scan = async (folder: string, kind: 'cache' | 'unplugged', baseUsed: boolean): Promise<void> => {
     const head = await listNames(read, folder);
     if (head === 'unknown') {
       all ??= `cannot tell what Yarn installs from ${quoteClip(folder)} (it cannot be listed)`;
       return;
     }
+    if (head.length > 0) committed.push(folder);
     const at = (name: string): string => (folder === '' ? name : `${folder}/${name}`);
     const slugOf = (name: string, kindOf: DirEntry['kind']): string | undefined =>
       kind === 'unplugged' ? (kindOf === 'dir' ? name : undefined) : kindOf === 'file' ? ZIP_NAME.exec(name)?.[1] : undefined;
@@ -496,6 +498,7 @@ async function applyBerryCache(
     const baseOk = typeof baseCfg === 'string' ? undefined : baseCfg;
     for (const f of cfg.caches) await scan(f, 'cache', baseOk?.caches.includes(f) === true);
     await scan(cfg.unplugged, 'unplugged', baseOk?.unplugged === cfg.unplugged);
+    if (committed.length > 0) all ??= await attributesChange(cmp, committed);
     const cbChanged = cfg.checksumBehavior !== undefined && baseOk?.checksumBehavior !== cfg.checksumBehavior;
     if (cbChanged) {
       for (const p of zipped) {
@@ -514,6 +517,29 @@ async function applyBerryCache(
     }
     return out;
   });
+}
+
+/**
+ * R78: git applies a .gitattributes in a folder or any folder above it when it checks out committed files (eol,
+ * filters, working-tree-encoding), so one that differs from the base can change the bytes of an unchanged
+ * committed install folder. The first such file at the root or above any of `roots` (head against base), as a
+ * note, or undefined.
+ */
+async function attributesChange(cmp: ReturnType<typeof berryComparer>, roots: string[]): Promise<string | undefined> {
+  const dirs = new Set<string>(['']);
+  for (const r of roots) {
+    const parts = r.split('/');
+    for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join('/'));
+  }
+  for (const d of [...dirs].sort()) {
+    const f = d === '' ? '.gitattributes' : `${d}/.gitattributes`;
+    const c = await cmp.file(f);
+    if (c === 'same') continue;
+    return c === 'differs'
+      ? `${quoteClip(f)} differs from the base: git may check out the committed install files with other bytes`
+      : `cannot compare ${quoteClip(f)} with the base (${c.cannot})`;
+  }
+  return undefined;
 }
 
 /** The entries of a tree directory; [] when it does not exist; 'unknown' when it cannot be listed. */
@@ -700,6 +726,17 @@ async function packageDirs(read: ReadFile, lockfiles: { path: string }[], pkgs: 
 type Change = { path: string; why: Compared };
 
 /**
+ * R78: two 'other' entries at one path. Submodules (gitlinks) compare by the commit they record (drift-only, like
+ * any file); two symbolic links by target (undefined: the caller reads them); anything else (a FIFO, a socket, a
+ * gitlink against a symlink) cannot be compared, so it counts as a change.
+ */
+function special(h: DirEntry, b: DirEntry): Compared | undefined {
+  if (h.gitlink !== undefined || b.gitlink !== undefined) return h.gitlink !== undefined && h.gitlink === b.gitlink ? 'same' : 'differs';
+  if (h.symlink === true && b.symlink === true) return undefined;
+  return { cannot: 'not a regular file, directory, symbolic link or submodule' };
+}
+
+/**
  * R70: every path under `root` whose file, symlink target or presence differs between head and base (a folder
  * only on one side counts by each file in it), within BERRY_COMPARE_LIMITS; a string when the walk is over them
  * or a folder cannot be listed.
@@ -712,18 +749,20 @@ async function treeChanges(cmp: ReturnType<typeof berryComparer>, head: ReadFile
     const h = await listNames(head, d);
     const b = await listNames(base, d);
     if (h === 'unknown' || b === 'unknown') return `cannot list ${quoteClip(d)}`;
-    const kinds = new Map<string, [DirEntry['kind'] | undefined, DirEntry['kind'] | undefined]>();
-    for (const e of h) kinds.set(e.name, [e.kind, undefined]);
-    for (const e of b) kinds.set(e.name, [kinds.get(e.name)?.[0], e.kind]);
-    for (const [name, [hk, bk]] of kinds) {
+    const pairs = new Map<string, [DirEntry | undefined, DirEntry | undefined]>();
+    for (const e of h) pairs.set(e.name, [e, undefined]);
+    for (const e of b) pairs.set(e.name, [pairs.get(e.name)?.[0], e]);
+    for (const [name, [he, be]] of pairs) {
       if (!cmp.tick()) return 'too many files to compare';
       const p = `${d}/${name}`;
+      const hk = he?.kind;
+      const bk = be?.kind;
       if (hk === 'dir' || bk === 'dir') {
         stack.push(p);
         if ((hk ?? 'dir') !== 'dir' || (bk ?? 'dir') !== 'dir') out.push({ path: p, why: 'differs' });
         continue;
       }
-      const why: Compared = hk !== bk ? 'differs' : hk === 'file' ? await cmp.file(p) : await cmp.link(p);
+      const why: Compared = hk !== bk ? 'differs' : hk === 'file' ? await cmp.file(p) : special(he!, be!) ?? (await cmp.link(p));
       if (why !== 'same') out.push({ path: p, why });
     }
   }
@@ -804,6 +843,8 @@ async function applyCommittedNodeModules(
     const here = await listNames(read, t.root);
     if (here === 'unknown') all = `cannot tell what is committed in ${quoteClip(t.root)} (it cannot be listed)`;
     if (here === 'unknown' || here.length === 0) continue; // none in the head: the package manager installs afresh
+    all ??= await attributesChange(cmp, [t.root]);
+    if (all !== undefined) break;
     const changes = await treeChanges(cmp, read, baseRead, t.root);
     if (typeof changes === 'string') {
       all = `cannot compare the committed ${quoteClip(t.root)} with the base (${changes})`;
@@ -864,7 +905,7 @@ async function loadBase(o: CheckOptions, base: ReadFile, h: HeadState): Promise<
   }
   pkgs = await resolveLocalShadows(pkgs, base);
   try {
-    return { pkgs, approvals: await readApprovals(pmsOf(h.lockfiles), base) };
+    return { pkgs, approvals: await readApprovals(pmsOf(h.lockfiles), base, h.lockfiles.map((l) => l.path)) };
   } catch (e) {
     throw e instanceof UsageError ? new UsageError(`base ref: ${e.message}`) : e;
   }

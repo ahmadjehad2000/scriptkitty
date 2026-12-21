@@ -14,8 +14,8 @@ export function registerApprovalReader(r: ApprovalReader): void {
   if (!readers.includes(r)) readers.push(r);
 }
 
-export async function readApprovals(pms: PmId[], read: ReadFile): Promise<PmApproval[]> {
+export async function readApprovals(pms: PmId[], read: ReadFile, lockfiles?: readonly string[]): Promise<PmApproval[]> {
   const out: PmApproval[] = [];
-  for (const r of readers) if (pms.includes(r.pm)) out.push(...(await r.read(read)));
+  for (const r of readers) if (pms.includes(r.pm)) out.push(...(await r.read(read, lockfiles)));
   return out;
 }

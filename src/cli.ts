@@ -31,7 +31,7 @@ import { detectLockfiles } from './lockfiles/detect.js';
 import { LockfileError } from './lockfiles/types.js';
 import { defaultCacheDir, createFsCache } from './registry/cache.js';
 import { createRegistryClient, type ClientOptions, type RegistryClient } from './registry/client.js';
-import { loadRegistryConfigFromDisk, readUserNpmrc, type RegistryConfig } from './registry/config.js';
+import { loadRegistryConfigFromDisk, readUserNpmrc, userNpmrcFile, type RegistryConfig } from './registry/config.js';
 import type { MachineRegistryConfig } from './registry/effective.js';
 import { renderJson } from './report/json.js';
 import { sanitizeText } from './report/sanitize.js';
@@ -198,7 +198,8 @@ function emit(write: (s: string) => void, lines: string[]): void {
 /** R57: the env and user npm config the package managers read as well (never the tree under review). */
 async function machineConfig(io: Io): Promise<MachineRegistryConfig> {
   const userNpmrc = await readUserNpmrc(io.cwd, io.env);
-  return { env: io.env, ...(userNpmrc !== undefined ? { userNpmrc } : {}) };
+  const { notHome } = userNpmrcFile(io.cwd, io.env);
+  return { env: io.env, ...(userNpmrc !== undefined ? { userNpmrc } : {}), ...(notHome ? { userConfigNotHome: true } : {}) };
 }
 
 async function makeClient(io: Io, a: Args, projectRead: ReadFile, deps: Deps): Promise<RegistryClient> {

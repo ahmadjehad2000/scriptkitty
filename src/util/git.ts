@@ -106,8 +106,14 @@ export function gitReader(cwd: string, ref: string, what = 'base ref'): GitReade
       if (tab < 0) continue;
       const p = rec.slice(tab + 1);
       if (!p.startsWith(dir) || p.length === dir.length || p.slice(dir.length).includes('/')) continue;
-      const [mode = '', type = ''] = rec.slice(0, tab).split(/ +/);
-      out.push({ name: p.slice(dir.length), kind: type === 'tree' ? 'dir' : type === 'blob' && mode !== '120000' ? 'file' : 'other' });
+      const [mode = '', type = '', oid = ''] = rec.slice(0, tab).split(/ +/);
+      const name = p.slice(dir.length);
+      if (type === 'tree') out.push({ name, kind: 'dir' });
+      else if (type === 'blob' && mode !== '120000') out.push({ name, kind: 'file' });
+      else if (type === 'blob') out.push({ name, kind: 'other', symlink: true });
+      // R78: a submodule (gitlink) is the commit it records
+      else if (type === 'commit' && mode === '160000' && OID_RE.test(oid)) out.push({ name, kind: 'other', gitlink: oid });
+      else out.push({ name, kind: 'other' });
     }
     return out.length === 0 ? undefined : out;
   }

@@ -516,6 +516,9 @@ describe('bun: repository .env files (R68) and redirected caches (R67), as Bun 1
       { 'bunfig.toml': '[install]\nglobalDir = "kg"\n' },
       { 'bunfig.toml': '[install]\n"c\\u0061che" = "kc"\n' },
       { '.npmrc': 'cache=./kc\n' },
+      // R78 (I1): a key the package manager expands from the environment (${GITHUB_HEAD_REF} is the PR's) can be any key
+      { '.npmrc': '${KITTY_K}=./kc\n' },
+      { '.npmrc': 'x${KITTY_K}=./kc\n' },
       { '.env': 'BUN_INSTALL_CACHE_DIR=.kcache\n' },
       { '.env.local': 'export BUN_INSTALL=./kb\n' },
       { '.env.production': 'BUN_INSTALL_GLOBAL_DIR=./kg\n' },

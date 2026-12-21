@@ -284,16 +284,16 @@ export async function gitHeadSha(cwd: string): Promise<string | undefined> {
 
 /**
  * M2: the tracked files under `cwd` (paths relative to it, `/`-separated) whose base name is one of `names`, outside
- * any `node_modules` directory, or undefined when git cannot list them (no git, not a work tree). Read-only: the
+ * any `node_modules` directory, or undefined when git cannot list them. R105/N1: best-effort, so every failure (no
+ * git, not a work tree, a runtime that does not permit spawning it) is undefined, never a throw. Read-only: the
  * index is listed with core.fsmonitor off, so no hook or helper runs.
  */
 export async function trackedLockfiles(cwd: string, names: readonly string[]): Promise<string[] | undefined> {
   let r: Run;
   try {
     r = await git(cwd, ['-c', 'core.fsmonitor=false', 'ls-files', '-z', '--', ...names.map((n) => `*${n}`)]);
-  } catch (e) {
-    if (e instanceof UsageError) return undefined;
-    throw e;
+  } catch {
+    return undefined;
   }
   if (r.code !== 0) return undefined;
   const want = new Set(names);

@@ -58,9 +58,17 @@ function clonePins(p: PinFile): PinFile {
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
 
-function checkNote(note: string): string | undefined {
+/**
+ * R105/N2: text the strict reader refuses (util/jsonc: U+FFFD anywhere, a lone surrogate, which JSON.stringify writes
+ * as an escape). Refused when pinning as when parsing, so a written pin file always reads back.
+ */
+const ILL_FORMED_RE = /\uFFFD|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+/** Why `note` cannot go into the pin file, or undefined (the parser and `approve --note` share it). */
+export function checkNote(note: string): string | undefined {
   if (note.length > MAX_NOTE) return `longer than ${MAX_NOTE} characters`;
   if (CONTROL_RE.test(note)) return 'contains control characters';
+  if (ILL_FORMED_RE.test(note)) return 'contains U+FFFD or a lone surrogate';
   return undefined;
 }
 
@@ -69,6 +77,7 @@ function checkText(s: string, max: number, allowEmpty = false): string | undefin
   if (s === '' && !allowEmpty) return 'must not be empty';
   if (s.length > max) return `longer than ${max} characters`;
   if (CONTROL_RE.test(s)) return 'contains control characters';
+  if (ILL_FORMED_RE.test(s)) return 'contains U+FFFD or a lone surrogate';
   return undefined;
 }
 

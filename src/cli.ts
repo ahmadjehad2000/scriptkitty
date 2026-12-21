@@ -15,6 +15,7 @@ import { analyzeNames, runCheck, runInit, type Exists } from './core/engine.js';
 import { UsageError, type Analyzed, type Report } from './core/model.js';
 import {
   addPin,
+  checkNote,
   emptyPins,
   hasPin,
   isDigestPinned,
@@ -352,10 +353,13 @@ async function check(io: Io, a: Args, deps: Deps): Promise<number> {
           `error: ${t(f.name)}@${t(f.version ?? '')} (${t(f.lockfile ?? '')}${f.line !== undefined ? `:${f.line}` : ''}): tarball integrity mismatch: the bytes served do not match the lockfile integrity (possible tampering)`,
       ),
   );
-  // M2: a nested project's lockfile (installed by a later CI step) is not analysed: say so rather than pass silently
+  // M2: a nested project's lockfile (installed by a later CI step) is not analysed: say so rather than pass silently.
+  // R105/N1: best-effort, and only with --base, which runs git anyway: a plain check never needs git (Deno without
+  // --allow-run), and a failure to list never changes the result.
   const analysed = new Set(report.lockfiles.map((l) => l.path));
   const names = [...new Set([...registeredAdapters().flatMap((x) => x.filenames), 'bun.lockb'])];
-  const missed = ((await trackedLockfiles(io.cwd, names)) ?? []).filter((p) => !analysed.has(p)).sort();
+  const tracked = baseRef === undefined ? undefined : await trackedLockfiles(io.cwd, names).catch(() => undefined);
+  const missed = (tracked ?? []).filter((p) => !analysed.has(p)).sort();
   if (missed.length > 0) {
     const shown = missed.slice(0, 10).map((p) => sanitizeText(p, 200));
     const more = missed.length > shown.length ? ` and ${missed.length - shown.length} more` : '';
@@ -375,7 +379,16 @@ async function check(io: Io, a: Args, deps: Deps): Promise<number> {
   return exitCode(report.findings, failOn);
 }
 
-const writePins = (io: Io, pins: PinFile): Promise<void> => atomicWrite(io.cwd, PIN_FILENAME, serializePins(pins), PIN_FILENAME);
+async function writePins(io: Io, pins: PinFile): Promise<void> {
+  const text = serializePins(pins);
+  // R105/N2: never write a pin file the strict reader would refuse on the next run
+  try {
+    parsePins(text);
+  } catch (e) {
+    throw new UsageError(`refusing to write ${PIN_FILENAME}: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  await atomicWrite(io.cwd, PIN_FILENAME, text, PIN_FILENAME);
+}
 
 const id = (a: Analyzed): string => `${t(a.pkg.name)}@${t(a.pkg.version)}`;
 
@@ -415,6 +428,9 @@ async function init(io: Io, a: Args, deps: Deps): Promise<number> {
 async function approve(io: Io, a: Args, deps: Deps): Promise<number> {
   const names = [...new Set(a.positionals)];
   const note = str(a, 'note');
+  // R105/N2: the strict pin-file rules, before any analysis or write
+  const noteWhy = note === undefined ? undefined : checkNote(note);
+  if (noteWhy !== undefined) throw new UsageError(`invalid note: ${noteWhy}`);
   const head = fsReader(io.cwd);
   const client = await makeClient(io, a, head, deps);
   const { analyzed, pins } = await analyzeNames({ head, headExists: fsExists(io.cwd), client, names, machine: await machineConfig(io) });

@@ -6849,52 +6849,66 @@ function canonicalJson(v) {
 
 // src/registry/integrity.ts
 import { createHash as createHash2, timingSafeEqual } from "node:crypto";
-var ALGOS = ["sha512", "sha384", "sha256", "sha1"], B64 = /^[A-Za-z0-9+/]+={0,2}$/, WELL_FORMED = /(?:^|\s)(?:sha512|sha384|sha256|sha1)-[A-Za-z0-9+/]+={0,2}(?:\?\S*)?(?=\s|$)/;
-function digestsByAlgo(sri) {
-  let out = /* @__PURE__ */ new Map;
-  for (let t of sri.split(/\s+/)) {
-    if (t === "")
-      continue;
-    let algo = ALGOS.find((a) => t.startsWith(`${a}-`));
-    if (algo === void 0)
-      continue;
-    let digest = t.slice(algo.length + 1).split("?")[0], l = out.get(algo);
+var TOKEN = /^(sha512|sha384|sha256|sha1)-([A-Za-z0-9+/]+={0,2})$/, tokensOf = (sri) => sri.split(/[ \t\n\r\f\v]+/).filter((t) => t !== "");
+function strictDigests(sri) {
+  let out = /* @__PURE__ */ new Map, tokens = tokensOf(sri);
+  if (tokens.length === 0)
+    return;
+  for (let t of tokens) {
+    let m = TOKEN.exec(t);
+    if (m === null)
+      return;
+    let algo = m[1], l = out.get(algo);
     if (l === void 0)
-      out.set(algo, [digest]);
-    else if (!l.includes(digest))
-      l.push(digest);
+      out.set(algo, [m[2]]);
+    else if (!l.includes(m[2]))
+      l.push(m[2]);
   }
   return out;
-}
-function sriConflict(sri) {
-  return conflictingAlgo(sri) !== void 0;
 }
 function conflictingAlgo(sri) {
   if (sri === void 0)
     return;
-  for (let [algo, l] of digestsByAlgo(sri))
-    if (l.length > 1)
-      return algo;
+  let seen = /* @__PURE__ */ new Map;
+  for (let t of tokensOf(sri)) {
+    let m = /^(sha512|sha384|sha256|sha1)-([^?]+)/.exec(t);
+    if (m === null)
+      continue;
+    let s = seen.get(m[1]) ?? /* @__PURE__ */ new Set;
+    if (s.add(m[2]), seen.set(m[1], s), s.size > 1)
+      return m[1];
+  }
   return;
+}
+function sriConflict(sri) {
+  return conflictingAlgo(sri) !== void 0;
+}
+function hasSri(sri) {
+  if (sri === void 0)
+    return !1;
+  let d = strictDigests(sri);
+  return d !== void 0 && [...d.values()].every((l) => l.length === 1);
 }
 function verifySri(bytes, sri) {
   if (!hasSri(sri))
     return !1;
-  let byAlgo = digestsByAlgo(sri);
-  for (let [algo, digests] of byAlgo) {
-    let actual = createHash2(algo).update(bytes).digest();
-    for (let b64 of digests) {
-      if (!B64.test(b64))
-        return !1;
-      let expected = Buffer.from(b64, "base64");
-      if (expected.length !== actual.length || !timingSafeEqual(expected, actual))
-        return !1;
-    }
+  for (let [algo, [b64]] of strictDigests(sri)) {
+    let actual = createHash2(algo).update(bytes).digest(), expected = Buffer.from(b64, "base64");
+    if (expected.length !== actual.length || !timingSafeEqual(expected, actual))
+      return !1;
   }
-  return byAlgo.size > 0;
+  return !0;
 }
-function hasSri(sri) {
-  return sri !== void 0 && WELL_FORMED.test(sri) && !sriConflict(sri);
+function sriProblem(sri) {
+  if (sri === void 0 || tokensOf(sri).length === 0)
+    return "no integrity";
+  let algo = conflictingAlgo(sri);
+  if (algo !== void 0)
+    return `more than one ${algo} digest`;
+  let bad = tokensOf(sri).find((t) => !TOKEN.test(t));
+  if (bad !== void 0)
+    return `a token that is not a plain sha512, sha384, sha256 or sha1 SRI (${bad.length > 40 ? `${bad.slice(0, 40)}...` : bad})`;
+  return;
 }
 
 // src/lockfiles/bun.ts
@@ -9071,12 +9085,14 @@ function clonePins(p) {
     out.sources[k] = { ...p.sources[k] };
   return out;
 }
-var isPlainObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+var isPlainObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v), ILL_FORMED_RE = /\uFFFD|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 function checkNote(note) {
   if (note.length > MAX_NOTE)
     return `longer than ${MAX_NOTE} characters`;
   if (CONTROL_RE.test(note))
     return "contains control characters";
+  if (ILL_FORMED_RE.test(note))
+    return "contains U+FFFD or a lone surrogate";
   return;
 }
 function checkText(s, max, allowEmpty = !1) {
@@ -9086,6 +9102,8 @@ function checkText(s, max, allowEmpty = !1) {
     return `longer than ${max} characters`;
   if (CONTROL_RE.test(s))
     return "contains control characters";
+  if (ILL_FORMED_RE.test(s))
+    return "contains U+FFFD or a lone surrogate";
   return;
 }
 var MAX_NAME = 214, MAX_VERSION = 200, MAX_REF = 2000;
@@ -9824,7 +9842,7 @@ function createRegistryClient(cfg, opts = {}) {
       if (sriConflict(integrity))
         throw new RegistryError("integrity", "integrity carries more than one digest for one algorithm");
       if (!hasSri(integrity))
-        throw new RegistryError("integrity", "integrity has no supported algorithm");
+        throw new RegistryError("integrity", `integrity is not a plain SRI: ${sriProblem(integrity) ?? "unsupported"}`);
       let cached = await cacheGet(integrity);
       if (cached !== void 0 && verifySri(cached, integrity))
         return cached;
@@ -10325,6 +10343,12 @@ async function resolveEffectiveRegistries(pkgs, lockfiles, read, client, machine
         ...pkg,
         source: "tarball",
         registryNote: `its integrity carries more than one ${conflict} digest: the package manager accepts any of them, so it pins no bytes`
+      };
+    if (pkg.integrity !== void 0 && pkg.integrity.trim() !== "" && !hasSri(pkg.integrity))
+      return {
+        ...pkg,
+        source: "tarball",
+        registryNote: `its integrity has ${sriProblem(pkg.integrity) ?? "no SRI"}: the package manager may check a digest scriptkitty does not, so it pins no bytes`
       };
     if (pm === "npm" && hasSri(pkg.integrity))
       return noteForeignNpmHost(pkg, await lookup(pm), client.registryFor(pkg.name));
@@ -11467,10 +11491,8 @@ async function trackedLockfiles(cwd, names) {
   let r;
   try {
     r = await git(cwd, ["-c", "core.fsmonitor=false", "ls-files", "-z", "--", ...names.map((n) => `*${n}`)]);
-  } catch (e) {
-    if (e instanceof UsageError)
-      return;
-    throw e;
+  } catch {
+    return;
   }
   if (r.code !== 0)
     return;
@@ -12518,7 +12540,9 @@ async function check(io, a, deps) {
     deep: bool(a, "deep")
   });
   deps.onReport?.(report), emit(io.stderr, report.findings.filter((f) => f.kind === "INCOMPLETE" && f.detail.startsWith("integrity: integrity mismatch")).map((f) => `error: ${t(f.name)}@${t(f.version ?? "")} (${t(f.lockfile ?? "")}${f.line !== void 0 ? `:${f.line}` : ""}): tarball integrity mismatch: the bytes served do not match the lockfile integrity (possible tampering)`));
-  let analysed = new Set(report.lockfiles.map((l) => l.path)), names = [.../* @__PURE__ */ new Set([...registeredAdapters().flatMap((x) => x.filenames), "bun.lockb"])], missed = (await trackedLockfiles(io.cwd, names) ?? []).filter((p) => !analysed.has(p)).sort();
+  let analysed = new Set(report.lockfiles.map((l) => l.path)), names = [.../* @__PURE__ */ new Set([...registeredAdapters().flatMap((x) => x.filenames), "bun.lockb"])], missed = ((baseRef === void 0 ? void 0 : await trackedLockfiles(io.cwd, names).catch(() => {
+    return;
+  })) ?? []).filter((p) => !analysed.has(p)).sort();
   if (missed.length > 0) {
     let shown = missed.slice(0, 10).map((p) => sanitizeText(p, 200)), more = missed.length > shown.length ? ` and ${missed.length - shown.length} more` : "";
     emit(io.stderr, [`note: lockfiles in this repository that this run did not analyse (scriptkitty reads the lockfiles at the root only): ${shown.join(", ")}${more}`]);
@@ -12530,7 +12554,16 @@ async function check(io, a, deps) {
     await atomicWrite(path8.dirname(outAbs), path8.basename(outAbs), text, `--output ${q3(output)}`);
   return exitCode(report.findings, failOn);
 }
-var writePins = (io, pins) => atomicWrite(io.cwd, PIN_FILENAME, serializePins(pins), PIN_FILENAME), id = (a) => `${t(a.pkg.name)}@${t(a.pkg.version)}`;
+async function writePins(io, pins) {
+  let text = serializePins(pins);
+  try {
+    parsePins(text);
+  } catch (e) {
+    throw new UsageError(`refusing to write ${PIN_FILENAME}: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  await atomicWrite(io.cwd, PIN_FILENAME, text, PIN_FILENAME);
+}
+var id = (a) => `${t(a.pkg.name)}@${t(a.pkg.version)}`;
 function mutableSourceWarning(a) {
   let p = a.pkg;
   if (p.source !== "tarball" || p.integrity !== void 0 && p.integrity !== "" || p.contentId !== void 0)
@@ -12551,7 +12584,10 @@ async function init(io, a, deps) {
   ]), 0;
 }
 async function approve(io, a, deps) {
-  let names = [...new Set(a.positionals)], note = str3(a, "note"), head = fsReader(io.cwd), client = await makeClient(io, a, head, deps), { analyzed, pins } = await analyzeNames({ head, headExists: fsExists(io.cwd), client, names, machine: await machineConfig(io) }), now = /* @__PURE__ */ new Date, next = pins, done = [];
+  let names = [...new Set(a.positionals)], note = str3(a, "note"), noteWhy = note === void 0 ? void 0 : checkNote(note);
+  if (noteWhy !== void 0)
+    throw new UsageError(`invalid note: ${noteWhy}`);
+  let head = fsReader(io.cwd), client = await makeClient(io, a, head, deps), { analyzed, pins } = await analyzeNames({ head, headExists: fsExists(io.cwd), client, names, machine: await machineConfig(io) }), now = /* @__PURE__ */ new Date, next = pins, done = [];
   for (let name of names) {
     let entries = analyzed.filter((x) => x.pkg.name === name), broken = entries.find((x) => x.pkg.source === "registry" && x.incomplete !== void 0);
     if (broken !== void 0)

@@ -375,6 +375,18 @@ describe('input validation', () => {
     expect(r.requests).toEqual([]);
   });
 
+  it('R105: rejects an integrity with a token of another algorithm, options or upper case before downloading', async () => {
+    const r = await start([pkgA]);
+    const c = client(r);
+    const m = await c.manifest('@kitty-fixture/a', '1.0.0');
+    const good = m.dist!.integrity!;
+    const before = r.requests.length;
+    for (const i of [`${good} sha224-${'A'.repeat(38)}==`, `${good}?opt`, good.replace('sha512-', 'SHA512-'), `${good} md5-AAAAAAAAAAAAAAAAAAAAAA==`]) {
+      expect(await errCode(c.tarball('@kitty-fixture/a', m.dist!.tarball, i)), i).toBe('integrity');
+    }
+    expect(r.requests.length).toBe(before);
+  });
+
   it('C1: rejects an integrity with two distinct digests for one algorithm before downloading', async () => {
     const r = await start([pkgA]);
     const c = client(r);

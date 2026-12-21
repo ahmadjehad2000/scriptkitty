@@ -227,7 +227,7 @@ If you still want the merge request note:
 - **Use frozen installs everywhere else in CI**: `npm ci`, `pnpm install --frozen-lockfile`,
   `yarn install --immutable`, `bun install --frozen-lockfile`, `deno install --frozen`.
 - **Only the root's lockfiles are read.** A nested project (for example `docs/site/package-lock.json`) that a later
-  job installs is not checked. The job log notes tracked lockfiles the run did not analyse.
+  job installs is not checked. In merge request pipelines the job log notes tracked lockfiles the run did not analyse.
 - **Use the template's verified binary, never the merge request's own copy** of scriptkitty (a dev dependency
   comes from the merge request's lockfile, so the merge request would pick its checker).
 - **Runners for fork merge requests.** A merge request chooses the tarball URLs scriptkitty fetches. On a runner

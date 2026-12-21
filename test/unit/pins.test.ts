@@ -143,6 +143,19 @@ describe('pins', () => {
     expect(() => addPin(emptyPins(), a, NOW, 'x'.repeat(500))).not.toThrow();
   });
 
+  it('R105/N2: a note (or any pinned text) the strict parser would refuse is refused when pinning; what is written reads back', () => {
+    const a = analyzed(pkg(), fp(D1));
+    for (const bad of ['x\uFFFDy', 'lone \uD800 high', 'lone \uDC00 low']) {
+      expect(() => addPin(emptyPins(), a, NOW, bad), JSON.stringify(bad)).toThrow(UsageError);
+      expect(() => addPin(emptyPins(), analyzed(pkg({ version: `1.0.0-${bad}` }), fp(D1)), NOW), JSON.stringify(bad)).toThrow(UsageError);
+    }
+    // a written note with U+FFFD, raw or escaped, is refused by the parser too
+    const ok = serializePins(addPin(emptyPins(), a, NOW, 'fine 🐱 note'));
+    expect(parsePins(ok).registry[pkg().name]![0]!.note).toBe('fine 🐱 note');
+    expect(() => parsePins(ok.replace('fine', '\uFFFD'))).toThrow(PinFileError);
+    expect(() => parsePins(ok.replace('fine', '\\ufffd'))).toThrow(PinFileError);
+  });
+
   it('addPin rejects control chars and oversize in name, version and ref', () => {
     expect(() => addPin(emptyPins(), analyzed(pkg({ name: 'a\nb' }), fp(D1)), NOW)).toThrow(UsageError);
     expect(() => addPin(emptyPins(), analyzed(pkg({ name: 'n'.repeat(215) }), fp(D1)), NOW)).toThrow(UsageError);

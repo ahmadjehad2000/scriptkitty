@@ -886,6 +886,17 @@ describe('R59: a registry entry without an SRI integrity', () => {
     expect(same!.source).toBe('registry');
   });
 
+  it('R105: an integrity with a token that is not a plain sha512/384/256/1 SRI is no SRI, for every package manager', async () => {
+    const one = `sha512-${'A'.repeat(86)}==`;
+    for (const integrity of [`sha1-${'A'.repeat(27)}= sha224-${'B'.repeat(38)}==`, `${one} sha512-${'B'.repeat(86)}==?opt`, `${one} SHA512-${'B'.repeat(86)}==`, `${one}?opt`]) {
+      for (const [pm, lockfile] of [['npm', 'package-lock.json'], ['pnpm', 'pnpm-lock.yaml'], ['yarn-classic', 'yarn.lock'], ['yarn-berry', 'yarn.lock'], ['bun', 'bun.lock'], ['deno', 'deno.lock']] as const) {
+        const [out] = await run(reg({ lockfile, integrity, resolved: `${NPMJS}${S}x/-/x-1.0.0.tgz` }), pm);
+        expect(out!.source, `${pm} ${integrity}`).toBe('tarball');
+        expect(out!.registryNote, pm).toMatch(/not a plain sha512, sha384, sha256 or sha1 SRI|more than one/);
+      }
+    }
+  });
+
   it('C1 defence in depth: an npm registry entry on a host other than the effective registry carries a registryNote', async () => {
     const integrity = `sha512-${'A'.repeat(86)}==`;
     const [off] = await run(reg({ lockfile: 'package-lock.json', integrity, resolved: `http://127.0.0.1:14999/${S}x/-/x-1.0.0.tgz` }), 'npm');

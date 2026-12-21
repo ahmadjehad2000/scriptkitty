@@ -86,7 +86,7 @@ required code-owner review of that file (step 4 above).
   it, and a path inside the checkout is refused.
 - **One run per project.** Only the lockfiles in `working-directory` are read. A nested project (for example
   `docs/site/package-lock.json`) that a later step installs is not checked: add one more stage 1 and stage 2 step
-  for it with its own `working-directory`. The run prints a note naming tracked lockfiles it did not analyse.
+  for it with its own `working-directory`. The run (which passes `--base`) prints a note naming tracked lockfiles it did not analyse.
 - **Use the Action, never the pull request's own copy.** Do not run scriptkitty in CI from a dev dependency: that
   copy comes from the pull request's lockfile and needs an install first, so the pull request picks its checker.
 - **GitHub-hosted runners for fork pull requests.** A pull request chooses the tarball URLs scriptkitty fetches. On

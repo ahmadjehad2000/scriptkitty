@@ -28,7 +28,7 @@ import { BinaryLockfileError, detectLockfiles } from '../lockfiles/detect.js';
 import { LockfileError, NoLockfileError, type LockfileAdapter } from '../lockfiles/types.js';
 import { berryCacheSlugs } from '../lockfiles/yarn-berry.js';
 import type { RegistryClient } from '../registry/client.js';
-import { conflictingAlgo, hasSri } from '../registry/integrity.js';
+import { conflictingAlgo, hasSri, sriProblem } from '../registry/integrity.js';
 import { pmInstallRedirect, pmRegistryFor, pmTarballUrl, sameRegistry, underRegistry, type MachineRegistryConfig, type RegistryOf } from '../registry/effective.js';
 import type { DirEntry, ReadFile } from '../util/fsread.js';
 import { quoteClip } from '../util/lines.js';
@@ -308,6 +308,15 @@ export async function resolveEffectiveRegistries(
           ...pkg,
           source: 'tarball',
           registryNote: `its integrity carries more than one ${conflict} digest: the package manager accepts any of them, so it pins no bytes`,
+        } satisfies ResolvedPackage;
+      }
+      // R105: so does any other non-empty integrity that is not strictly SRI: ssri checks algorithms, options and
+      // cases scriptkitty does not, so the package manager may accept other bytes than scriptkitty verifies
+      if (pkg.integrity !== undefined && pkg.integrity.trim() !== '' && !hasSri(pkg.integrity)) {
+        return {
+          ...pkg,
+          source: 'tarball',
+          registryNote: `its integrity has ${sriProblem(pkg.integrity) ?? 'no SRI'}: the package manager may check a digest scriptkitty does not, so it pins no bytes`,
         } satisfies ResolvedPackage;
       }
       // R59: an SRI integrity pins the bytes for both the package manager and scriptkitty

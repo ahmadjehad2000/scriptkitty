@@ -65,7 +65,7 @@ deno run --no-config --no-prompt \
 | `--allow-read` | Lockfiles, `package.json`, `.npmrc`, approvals, `~/.npmrc`, the cache. | Exit 2: "cannot read the user npm config". |
 | `--allow-env` | `.npmrc` names the variables that hold registry tokens, and the npm, Yarn and Bun environment settings change the registry. | Exit 1, Deno's `NotCapable` error. |
 | `--allow-sys=homedir` | The default cache directory, `~/.cache/scriptkitty`. | Exit 2: "Requires sys access to homedir". |
-| `--allow-run=git` | `git` reads the base commit and its approvals (`--base`). No other program is ever started. | Exit 2: "Requires run access to git". |
+| `--allow-run=git` | Only with `--base`: `git` reads the base commit, its approvals and the list of tracked lockfiles. A `check` without `--base` never starts git. No other program is ever started. | With `--base`: exit 2, "Requires run access to git". Without `--base`: no difference. |
 | `--allow-net=<hosts>` | Every registry and tarball host your lockfiles use: `registry.npmjs.org`, `registry.yarnpkg.com` for Yarn, `npm.jsr.io` for JSR, your private registry. | Each package on a host you did not list is `INCOMPLETE`, and under `--fail-on` the run exits 3. It never passes silently. |
 
 These flags were checked with Deno 2.9.9: with all of them, the findings are identical to Node's. Removing any one

@@ -50,7 +50,9 @@ describe('verifySri', () => {
     const other = `sha512-${createHash('sha512').update('other').digest('base64')}`;
     expect(verifySri(data, `${b64('sha512')} ${other}`)).toBe(false);
     expect(verifySri(new TextEncoder().encode('other'), `${b64('sha512')} ${other}`)).toBe(false);
-    expect(verifySri(data, `md5-xx\t${b64('sha384')}  `)).toBe(true);
+    // R105: this used to accept `md5-xx <sha384>` (unknown algorithms ignored). ssri hashes any algorithm Node knows
+    // and picks the strongest, so a token scriptkitty does not verify must make the whole value no SRI.
+    expect(verifySri(data, `md5-xx\t${b64('sha384')}  `)).toBe(false);
     expect(verifySri(data, `${b64('sha512').replace(/.$/, 'A')} ${b64('sha256')}`)).toBe(false);
     // a weaker algorithm is checked too: a wrong sha1 beside a right sha512 fails
     expect(verifySri(data, `${b64('sha512')} sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=`)).toBe(false);
@@ -60,7 +62,10 @@ describe('verifySri', () => {
     expect(verifySri(data, `${b64('sha512')} ${b64('sha1')}`)).toBe(true);
     expect(verifySri(data, `${b64('sha1')} ${b64('sha256')} ${b64('sha384')} ${b64('sha512')}`)).toBe(true);
     expect(verifySri(data, `${b64('sha512')} ${b64('sha512')}`)).toBe(true);
-    expect(verifySri(data, `${b64('sha512')}?opt=1 ${b64('sha512')}`)).toBe(true);
+    // R105: `?options` are no longer accepted anywhere (ssri drops the options and keeps the digest, so
+    // `sha512-<g> sha512-<e>?opt` was two sha512 digests in disguise)
+    expect(verifySri(data, `${b64('sha512')}?opt=1 ${b64('sha512')}`)).toBe(false);
+    expect(verifySri(data, `${b64('sha512')}\n${b64('sha1')}`)).toBe(true);
   });
 });
 
@@ -75,9 +80,25 @@ describe('hasSri (C1: two distinct digests for one algorithm are no SRI)', () =>
     expect(hasSri(`${b64('sha1')} ${b64('sha512')} ${b64('sha1', 'evil')}`)).toBe(false);
     // the second digest need not be valid base64 to count: npm's ssri reads it as one anyway
     expect(hasSri(`${b64('sha512')} sha512-***`)).toBe(false);
-    expect(hasSri(`${b64('sha512')}?a ${b64('sha512')}?b`)).toBe(true);
+    // R105: options make it no SRI (this used to be true)
+    expect(hasSri(`${b64('sha512')}?a ${b64('sha512')}?b`)).toBe(false);
     expect(hasSri(undefined)).toBe(false);
     expect(hasSri('md5-AAAA')).toBe(false);
+  });
+  it('R105: every token must strictly be sha512|sha384|sha256|sha1-<base64>: no other algorithm, no options, exact case', () => {
+    expect(hasSri(`${b64('sha1')} ${b64('sha224', 'evil')}`)).toBe(false);
+    expect(hasSri(`${b64('sha512')} ${b64('sha512', 'evil')}?opt`)).toBe(false);
+    expect(hasSri(`${b64('sha512')}?opt`)).toBe(false);
+    expect(hasSri(`${b64('sha512')} ${b64('sha512', 'evil').replace('sha512-', 'SHA512-')}`)).toBe(false);
+    expect(hasSri(b64('sha512').replace('sha512-', 'SHA512-'))).toBe(false);
+    expect(hasSri(`${b64('sha512')} ${b64('md5')}`)).toBe(false);
+    expect(hasSri(`${b64('sha512')} garbage`)).toBe(false);
+    expect(hasSri(`${b64('sha512')} sha512-***`)).toBe(false);
+    expect(hasSri(`  ${b64('sha512')}\t${b64('sha1')}\n`)).toBe(true);
+    expect(hasSri('')).toBe(false);
+    expect(hasSri('   ')).toBe(false);
+    // verifySri follows: the sha1 token matching the genuine bytes is not enough
+    expect(verifySri(data, `${b64('sha1')} ${b64('sha224', 'evil')}`)).toBe(false);
   });
   it('sriConflict names the ambiguous case', () => {
     expect(sriConflict(`${b64('sha512')} ${b64('sha512', 'evil')}`)).toBe(true);

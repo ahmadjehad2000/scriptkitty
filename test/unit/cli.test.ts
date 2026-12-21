@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -295,7 +296,15 @@ describe('check', () => {
     const evilPkg: FakePkg = { ...benignPkg, files: { 'build.js': 'require("fs").writeFileSync("marker", "")\n' } };
 
     /** Serves the evil tarball to npm/* user agents and the benign one to everything else (scriptkitty sends none). */
-    async function cloak(): Promise<{ url: string; benign: string; evil: string; seen: string[]; close: () => Promise<void> }> {
+    async function cloak(): Promise<{
+      url: string;
+      benign: string;
+      evil: string;
+      benignBytes: Uint8Array;
+      evilBytes: Uint8Array;
+      seen: string[];
+      close: () => Promise<void>;
+    }> {
       const good = await start([benignPkg]);
       const bad = await start([evilPkg]);
       const bytes = (r: FakeRegistry): Uint8Array => r.served(new URL(r.dist(PURR, '0.4.1').tarball).pathname)!;
@@ -314,6 +323,8 @@ describe('check', () => {
         url: `http://127.0.0.1:${port}/${PURR}/-/purr-0.4.1.tgz`,
         benign: good.dist(PURR, '0.4.1').integrity,
         evil: bad.dist(PURR, '0.4.1').integrity,
+        benignBytes,
+        evilBytes,
         seen,
         close: () =>
           new Promise<void>((resolve) => {
@@ -375,6 +386,35 @@ describe('check', () => {
       }
     });
 
+    // R105: npm's ssri 12 picks the strongest algorithm it can hash (sha224 ranks above sha1), drops upper-case
+    // tokens and ignores `?options`; each variant let a cloaking host pass a pinned package while npm got other bytes
+    const sri = (algo: string, b: Uint8Array): string => `${algo}-${createHash(algo).update(b).digest('base64')}`;
+    it.each([
+      ['sha1-<benign> sha224-<evil>', (c: { benignBytes: Uint8Array; evilBytes: Uint8Array }) => `${sri('sha1', c.benignBytes)} ${sri('sha224', c.evilBytes)}`],
+      ['sha512-<benign> sha512-<evil>?opt', (c: { benignBytes: Uint8Array; evilBytes: Uint8Array }) => `${sri('sha512', c.benignBytes)} ${sri('sha512', c.evilBytes)}?opt`],
+      ['sha512-<benign> SHA512-<evil>', (c: { benignBytes: Uint8Array; evilBytes: Uint8Array }) => `${sri('sha512', c.benignBytes)} ${sri('sha512', c.evilBytes).replace('sha512-', 'SHA512-')}`],
+    ])('R105: the pinned package with %s: check --fail-on any exits nonzero (head only and --base)', async (_label, integrity) => {
+      const c = await cloak();
+      try {
+        const dir = newDir('r105-poc');
+        write(dir, { 'package.json': pkgJson, 'package-lock.json': lock(c.url, c.benign) });
+        const git = gitInit(dir);
+        expect((await run(['approve', PURR], { cwd: dir })).code).toBe(0);
+        git('add', '.');
+        git('commit', '-q', '-m', 'base');
+        write(dir, { 'package-lock.json': lock(c.url, integrity(c)) });
+        for (const argv of [['check', '--fail-on', 'any'], ['check', '--base', 'HEAD', '--fail-on', 'any']]) {
+          const res = await run(argv, { cwd: dir });
+          expect(res.code, argv.join(' ')).toBe(1);
+          expect(res.out).toMatch(/UNVERIFIABLE/);
+          expect(res.out).toMatch(/not a plain sha512, sha384, sha256 or sha1 SRI|more than one/);
+        }
+        expect((await run(['explain', PURR], { cwd: dir })).out).not.toContain('digest approved');
+      } finally {
+        await c.close();
+      }
+    });
+
     it('M8: a tarball integrity mismatch prints a loud stderr error line, sanitized', async () => {
       const c = await cloak();
       try {
@@ -405,7 +445,8 @@ describe('check', () => {
     const git = gitInit(dir);
     git('add', '-f', '.');
     git('commit', '-q', '-m', 'all');
-    const res = await run(['check', ...reg(r)], { cwd: dir });
+    // R105/N1: the note needs git, so it comes with --base (which needs git anyway), never with a plain check
+    const res = await run(['check', '--base', 'HEAD', ...reg(r)], { cwd: dir });
     expect(res.code).toBe(0);
     const notes = res.err.split('\n').filter((l) => l.includes('did not analyse'));
     expect(notes).toEqual([
@@ -414,6 +455,34 @@ describe('check', () => {
     // outside a git repository nothing is noted
     const plain = await project(SCENARIOS['bump-adds-postinstall'].registry, [{ name: ADDS, version: '1.1.0' }], { files: { 'tools/package-lock.json': '{}\n' } });
     expect((await run(['check', ...reg(plain.r)], { cwd: plain.dir })).err).not.toContain('not analyse');
+  });
+
+  it.skipIf(process.platform === 'win32')('R105/N1: a plain check never runs git (unavailable, broken or not permitted), and the exit code is unchanged', async () => {
+    const { r, dir } = await project(SCENARIOS['bump-adds-postinstall'].registry, [{ name: ADDS, version: '1.1.0' }], { files: { 'tools/package-lock.json': '{}\n' } });
+    const git = gitInit(dir);
+    git('add', '.');
+    git('commit', '-q', '-m', 'all');
+    const expected = await run(['check', '--fail-on', 'any', ...reg(r)], { cwd: dir });
+    // a git outside the checkout that leaves a marker when run
+    const bin = newDir('fake-git-bin');
+    const marker = join(bin, 'RAN');
+    // a shell builtin writes the marker: PATH holds no `touch` in this test
+    writeFileSync(join(bin, 'git'), `#!/bin/sh\n: > "${marker}"\nexit 0\n`);
+    chmodSync(join(bin, 'git'), 0o755);
+    const empty = newDir('no-git-bin');
+    const origPath = process.env['PATH'] ?? '';
+    for (const PATH of [bin, empty]) {
+      vi.stubEnv('PATH', PATH);
+      try {
+        const res = await run(['check', '--fail-on', 'any', ...reg(r)], { cwd: dir });
+        expect(res.code, PATH).toBe(expected.code);
+        expect(res.out).toBe(expected.out);
+        expect(res.err).not.toContain('did not analyse');
+      } finally {
+        vi.stubEnv('PATH', origPath);
+      }
+    }
+    expect(existsSync(marker)).toBe(false);
   });
 
   it('--lockfile selects a detected lockfile; an undetected one → exit 2', async () => {
@@ -584,6 +653,22 @@ describe('approve / revoke', () => {
     write(dir2, { 'package.json': '{"name":"m5","version":"1.0.0"}\n', 'package-lock.json': lock(`sha512-${'A'.repeat(86)}==`) });
     expect((await run(['approve', T], { cwd: dir2 })).err).not.toContain('binds only the URL');
     expect((await run(['explain', T], { cwd: dir2 })).err).not.toContain('binds only the URL');
+  });
+
+  it('R105/N2: approve --note with U+FFFD or a lone surrogate → exit 2 before analysis, nothing written', async () => {
+    const { r, dir } = await gitScenario('bump-adds-postinstall');
+    for (const note of ['reviewed \uFFFD', 'reviewed \uD800']) {
+      const before = r.requests.length;
+      const res = await run(['approve', ADDS, '--note', note, ...reg(r)], { cwd: dir });
+      expect(res.code, JSON.stringify(note)).toBe(2);
+      expect(res.err).toMatch(/^error: invalid note: /);
+      expectInert(res.err);
+      expect(existsSync(join(dir, PIN))).toBe(false);
+      expect(r.requests.length).toBe(before);
+    }
+    // the pin file stays readable afterwards
+    expect((await run(['approve', ADDS, '--note', 'reviewed install.js', ...reg(r)], { cwd: dir })).code).toBe(0);
+    expect((await run(['check', ...reg(r)], { cwd: dir })).code).toBe(0);
   });
 
   it('approve pins a git dependency by commit; a mutable git ref → exit 2', async () => {

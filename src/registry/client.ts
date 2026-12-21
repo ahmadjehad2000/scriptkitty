@@ -1,6 +1,6 @@
 import type { Cache } from './cache.js';
 import type { RegistryConfig } from './config.js';
-import { hasSri, sriConflict, verifySri } from './integrity.js';
+import { hasSri, sriConflict, sriProblem, verifySri } from './integrity.js';
 
 export interface Manifest {
   name: string;
@@ -320,9 +320,10 @@ export function createRegistryClient(cfg: RegistryConfig, opts: ClientOptions = 
 
     async tarball(name, url, integrity) {
       if (integrity === undefined || integrity === '') throw new RegistryError('integrity', 'no integrity available');
-      // C1 (R104): the same SRI rule as verifySri and the engine; two distinct digests for one algorithm pin nothing
+      // C1 (R104/R105): the same SRI rule as verifySri and the engine: two distinct digests for one algorithm, or any
+      // token that is not a plain sha512/384/256/1 SRI, pin nothing
       if (sriConflict(integrity)) throw new RegistryError('integrity', 'integrity carries more than one digest for one algorithm');
-      if (!hasSri(integrity)) throw new RegistryError('integrity', 'integrity has no supported algorithm');
+      if (!hasSri(integrity)) throw new RegistryError('integrity', `integrity is not a plain SRI: ${sriProblem(integrity) ?? 'unsupported'}`);
       const cached = await cacheGet(integrity);
       if (cached !== undefined && verifySri(cached, integrity)) return cached;
       if (opts.offline === true) throw new RegistryError('offline', `tarball for ${name} is not in the cache and offline mode is on`);

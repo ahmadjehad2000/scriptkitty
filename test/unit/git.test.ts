@@ -5,7 +5,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { UsageError } from '../../src/core/model.js';
-import { gitHeadSha, gitReader, locateGit } from '../../src/util/git.js';
+import { gitHeadSha, gitReader, locateGit, trackedLockfiles } from '../../src/util/git.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'scriptkitty-git-'));
 const repo = join(tmp, 'repo');
@@ -306,6 +306,19 @@ describe('I1: git is an absolute path from PATH, never from the checkout', () =>
     symlinkSync(join(dir, 'bin'), link);
     process.env['PATH'] = [link, realGitDir].join(delimiter);
     expect(await gitReader(dir, 'HEAD').read('package.json')).toBeDefined();
+    expect(markers(dir)).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')('R105/N1: trackedLockfiles is best-effort: a git that cannot even start gives undefined, never a throw', async () => {
+    const dir = plantedCheckout('n1');
+    const bin = mkdtempSync(join(tmp, 'n1-bin-'));
+    // executable bit, but not a program (glibc's execvp hands it to /bin/sh, which fails): no list, no throw
+    writeFileSync(join(bin, 'git'), Buffer.from([0x00, 0x01, 0x02, 0x03]));
+    chmodSync(join(bin, 'git'), 0o755);
+    process.env['PATH'] = bin;
+    expect(await trackedLockfiles(dir, ['package-lock.json'])).toBeUndefined();
+    process.env['PATH'] = '';
+    expect(await trackedLockfiles(dir, ['package-lock.json'])).toBeUndefined();
     expect(markers(dir)).toEqual([]);
   });
 

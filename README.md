@@ -118,7 +118,7 @@ Run it **before** any install step.
 
 - A pinned package whose scripts or launched files changed, on every run.
 - With `--base`: a new scripted dependency (even one your package manager's allowlist already names), or a package that your package manager approves whose install code differs from the base's.
-- Tarballs that don't match the lockfile integrity. Those come out `INCOMPLETE` with a loud `error:` line, never trusted. Every digest in the integrity must match, and one with two digests for one algorithm (which package managers accept either of) is `UNVERIFIABLE`.
+- Tarballs that don't match the lockfile integrity. Those come out `INCOMPLETE` with a loud `error:` line, never trusted. An integrity counts only if every token in it is a plain lower-case `sha512`, `sha384`, `sha256` or `sha1` digest, at most one per algorithm, and every one of them must match. Anything else (another algorithm such as `sha224`, `?options`, an upper-case name, two digests for one algorithm) makes the entry `UNVERIFIABLE`, because the package manager may check a digest scriptkitty does not.
 - git, tarball, file and patched sources. They are `UNVERIFIABLE` until you pin the exact commit or integrity.
 - Scripts too complex to map to the files they launch (`opaque`). These are flagged as "launched files unknown" and pinned to the whole tarball. They are never passed silently.
 - With `--base`: committed caches, `node_modules` and Yarn unplugged files that the PR adds, changes or removes. These checks are drift-only: what the base already had is trusted. npm is exempt, because `npm ci` deletes `node_modules`.
@@ -133,7 +133,7 @@ Run it **before** any install step.
 - A PR that edits both the lockfile **and** `scriptkitty.lock.json`. Use CODEOWNERS on the pin file. The PR comment, the MR note and the `scriptkitty` status say when the pin file changed, and a pin file with a duplicate key is refused.
 - Your own project's and workspace members' lifecycle scripts (`postinstall` in your `package.json`). They are your code, in the PR diff.
 - Yarn Berry's `yarnPath` release and plugins: vendored `.cjs` files that every `yarn` command runs. A PR can swap them. Put `.yarn/releases` and `.yarn/plugins` under CODEOWNERS.
-- Lockfiles outside the root. Only the root's lockfiles are read, so a nested project installed by a later CI step passes. The CLI notes tracked lockfiles it skipped; run it once per project (`working-directory`).
+- Lockfiles outside the root. Only the root's lockfiles are read, so a nested project installed by a later CI step passes. With `--base`, the CLI notes tracked lockfiles it skipped; run it once per project (`working-directory`).
 
 **Trusting the result**
 

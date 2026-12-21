@@ -374,6 +374,21 @@ describe('input validation', () => {
     }
     expect(r.requests).toEqual([]);
   });
+
+  it('C1: rejects an integrity with two distinct digests for one algorithm before downloading', async () => {
+    const r = await start([pkgA]);
+    const c = client(r);
+    const m = await c.manifest('@kitty-fixture/a', '1.0.0');
+    const good = m.dist!.integrity!;
+    const before = r.requests.length;
+    const e = await c.tarball('@kitty-fixture/a', m.dist!.tarball, `${good} sha512-${'A'.repeat(86)}==`).then(
+      () => undefined,
+      (x: unknown) => x as RegistryError,
+    );
+    expect(e?.code).toBe('integrity');
+    expect(e?.message).toMatch(/more than one digest/);
+    expect(r.requests.length).toBe(before);
+  });
 });
 
 describe('fs cache', () => {

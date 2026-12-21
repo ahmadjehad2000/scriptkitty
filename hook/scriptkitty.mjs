@@ -6844,28 +6844,52 @@ function canonicalJson(v) {
 
 // src/registry/integrity.ts
 import { createHash as createHash2, timingSafeEqual } from "node:crypto";
-var ALGOS = ["sha512", "sha384", "sha256", "sha1"], B64 = /^[A-Za-z0-9+/]+={0,2}$/;
-function verifySri(bytes, sri) {
-  let tokens = sri.split(/\s+/).filter((t) => t !== "");
-  for (let algo of ALGOS) {
-    let prefix = `${algo}-`, mine = tokens.filter((t) => t.startsWith(prefix));
-    if (mine.length === 0)
+var ALGOS = ["sha512", "sha384", "sha256", "sha1"], B64 = /^[A-Za-z0-9+/]+={0,2}$/, WELL_FORMED = /(?:^|\s)(?:sha512|sha384|sha256|sha1)-[A-Za-z0-9+/]+={0,2}(?:\?\S*)?(?=\s|$)/;
+function digestsByAlgo(sri) {
+  let out = /* @__PURE__ */ new Map;
+  for (let t of sri.split(/\s+/)) {
+    if (t === "")
       continue;
-    let actual = createHash2(algo).update(bytes).digest(), ok = !1;
-    for (let t of mine) {
-      let b64 = t.slice(prefix.length).split("?")[0];
-      if (!B64.test(b64))
-        continue;
-      let expected = Buffer.from(b64, "base64");
-      if (expected.length === actual.length && timingSafeEqual(expected, actual))
-        ok = !0;
-    }
-    return ok;
+    let algo = ALGOS.find((a) => t.startsWith(`${a}-`));
+    if (algo === void 0)
+      continue;
+    let digest = t.slice(algo.length + 1).split("?")[0], l = out.get(algo);
+    if (l === void 0)
+      out.set(algo, [digest]);
+    else if (!l.includes(digest))
+      l.push(digest);
   }
-  return !1;
+  return out;
+}
+function sriConflict(sri) {
+  return conflictingAlgo(sri) !== void 0;
+}
+function conflictingAlgo(sri) {
+  if (sri === void 0)
+    return;
+  for (let [algo, l] of digestsByAlgo(sri))
+    if (l.length > 1)
+      return algo;
+  return;
+}
+function verifySri(bytes, sri) {
+  if (!hasSri(sri))
+    return !1;
+  let byAlgo = digestsByAlgo(sri);
+  for (let [algo, digests] of byAlgo) {
+    let actual = createHash2(algo).update(bytes).digest();
+    for (let b64 of digests) {
+      if (!B64.test(b64))
+        return !1;
+      let expected = Buffer.from(b64, "base64");
+      if (expected.length !== actual.length || !timingSafeEqual(expected, actual))
+        return !1;
+    }
+  }
+  return byAlgo.size > 0;
 }
 function hasSri(sri) {
-  return sri !== void 0 && /(?:^|\s)(?:sha512|sha384|sha256|sha1)-[A-Za-z0-9+/]+={0,2}(?:\?\S*)?(?=\s|$)/.test(sri);
+  return sri !== void 0 && WELL_FORMED.test(sri) && !sriConflict(sri);
 }
 
 // src/lockfiles/bun.ts
@@ -9269,6 +9293,8 @@ function suffix(a) {
     s += ` · whole-tarball pin (${a.fallbackReason ?? "unknown reason"})`;
   if (a.manifestMismatch)
     s += " · registry manifest disagrees with tarball";
+  if (a.pkg.source === "registry" && a.pkg.registryNote !== void 0)
+    s += ` · ${clip2(a.pkg.registryNote)}`;
   return s;
 }
 function shadowNote(a) {
@@ -9582,7 +9608,7 @@ class Semaphore {
     }
   }
 }
-var NAME_RE = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/i, SRI_ALGO = /(?:^|\s)(?:sha512|sha384|sha256|sha1)-[A-Za-z0-9+/]+={0,2}(?:\?\S*)?(?=\s|$)/, decoder = /* @__PURE__ */ new TextDecoder, encoder = /* @__PURE__ */ new TextEncoder;
+var NAME_RE = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/i, decoder = /* @__PURE__ */ new TextDecoder, encoder = /* @__PURE__ */ new TextEncoder;
 function describe(u) {
   return `${u.origin}${u.pathname}`;
 }
@@ -9771,7 +9797,9 @@ function createRegistryClient(cfg, opts = {}) {
     async tarball(name, url, integrity) {
       if (integrity === void 0 || integrity === "")
         throw new RegistryError("integrity", "no integrity available");
-      if (!SRI_ALGO.test(integrity))
+      if (sriConflict(integrity))
+        throw new RegistryError("integrity", "integrity carries more than one digest for one algorithm");
+      if (!hasSri(integrity))
         throw new RegistryError("integrity", "integrity has no supported algorithm");
       let cached = await cacheGet(integrity);
       if (cached !== void 0 && verifySri(cached, integrity))
@@ -10068,6 +10096,8 @@ function sriMap(sri) {
   return out.size === 0 ? void 0 : out;
 }
 function integritiesAgree(lock, manifest) {
+  if (!hasSri(lock) || !hasSri(manifest))
+    return !1;
   let l = sriMap(lock), m = sriMap(manifest);
   if (l === void 0 || m === void 0)
     return !1;
@@ -10234,6 +10264,26 @@ async function resolveLocalShadows(pkgs, read) {
     return file;
   }));
 }
+var NPMJS_ORIGIN = "https://registry.npmjs.org", originOf = (u) => {
+  if (u === void 0)
+    return;
+  try {
+    let o = new URL(u);
+    return o.protocol === "https:" || o.protocol === "http:" ? o.origin : void 0;
+  } catch {
+    return;
+  }
+};
+function noteForeignNpmHost(pkg, npmRegistry, ours) {
+  let at = originOf(pkg.resolved);
+  if (at === void 0 || at === NPMJS_ORIGIN || at === originOf(ours))
+    return pkg;
+  let theirs = npmRegistry(pkg.name);
+  if (theirs !== void 0 && originOf(theirs) === at)
+    return pkg;
+  let note = theirs === void 0 ? `its lockfile URL is on ${quoteClip(at)}; cannot tell which registry npm is configured with` : `its lockfile URL is on ${quoteClip(at)}, not the registry npm is configured with (${quoteClip(theirs)})`;
+  return { ...pkg, registryNote: pkg.registryNote === void 0 ? note : `${pkg.registryNote}; ${note}` };
+}
 var SRI_ONLY = /* @__PURE__ */ new Set(["npm", "pnpm", "yarn-classic"]);
 async function resolveEffectiveRegistries(pkgs, lockfiles, read, client, machine) {
   let pmOf = new Map(lockfiles.map((l) => [l.path, l.adapter.pm])), lookups = /* @__PURE__ */ new Map, lookup = (pm) => {
@@ -10245,7 +10295,15 @@ async function resolveEffectiveRegistries(pkgs, lockfiles, read, client, machine
   return Promise.all(pkgs.map(async (pkg) => {
     if (pkg.source !== "registry")
       return pkg;
-    let pm = pmOf.get(pkg.lockfile);
+    let pm = pmOf.get(pkg.lockfile), conflict = conflictingAlgo(pkg.integrity);
+    if (conflict !== void 0)
+      return {
+        ...pkg,
+        source: "tarball",
+        registryNote: `its integrity carries more than one ${conflict} digest: the package manager accepts any of them, so it pins no bytes`
+      };
+    if (pm === "npm" && hasSri(pkg.integrity))
+      return noteForeignNpmHost(pkg, await lookup(pm), client.registryFor(pkg.name));
     if (pm === void 0 || hasSri(pkg.integrity))
       return pkg;
     if (SRI_ONLY.has(pm))
@@ -12206,7 +12264,7 @@ async function check(io, a, deps) {
     ...lockfile !== void 0 ? { lockfile } : {},
     deep: bool(a, "deep")
   });
-  deps.onReport?.(report);
+  deps.onReport?.(report), emit(io.stderr, report.findings.filter((f) => f.kind === "INCOMPLETE" && f.detail.startsWith("integrity: integrity mismatch")).map((f) => `error: ${t(f.name)}@${t(f.version ?? "")} (${t(f.lockfile ?? "")}${f.line !== void 0 ? `:${f.line}` : ""}): tarball integrity mismatch: the bytes served do not match the lockfile integrity (possible tampering)`));
   let color = output === void 0 && io.isTTY === !0 && !io.env.NO_COLOR, text = format === "json" ? renderJson(report) : format === "sarif" ? renderSarif(report) : format === "gitlab" ? renderGitlab(report) : renderText(report, { color });
   if (output === void 0 || outAbs === void 0)
     io.stdout(text);
@@ -12283,6 +12341,8 @@ function explainEntry(x, pins) {
     out.push(`  fallback: whole ${x.fallback} (${t(x.fallbackReason ?? "")})`);
   if (x.manifestMismatch === !0)
     out.push("  manifest mismatch: the registry manifest's install scripts differ from the tarball's");
+  if (pkg.registryNote !== void 0)
+    out.push(`  note: ${t(pkg.registryNote)}`);
   let reg = has5(pins.registry, pkg.name) ? pins.registry[pkg.name] : void 0, src = has5(pins.sources, pkg.name) ? pins.sources[pkg.name] : void 0;
   if (reg !== void 0) {
     let status = x.fp === void 0 ? "no digest to compare" : isDigestPinned(pins, pkg.name, x.fp.digest) ? "digest approved" : "digest not approved";

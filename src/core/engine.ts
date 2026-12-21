@@ -25,7 +25,7 @@ import { BinaryLockfileError, detectLockfiles } from '../lockfiles/detect.js';
 import { LockfileError, NoLockfileError, type LockfileAdapter } from '../lockfiles/types.js';
 import { berryCacheSlugs } from '../lockfiles/yarn-berry.js';
 import type { RegistryClient } from '../registry/client.js';
-import { hasSri } from '../registry/integrity.js';
+import { conflictingAlgo, hasSri } from '../registry/integrity.js';
 import { pmInstallRedirect, pmRegistryFor, pmTarballUrl, sameRegistry, underRegistry, type MachineRegistryConfig, type RegistryOf } from '../registry/effective.js';
 import type { DirEntry, ReadFile } from '../util/fsread.js';
 import { quoteClip } from '../util/lines.js';
@@ -243,6 +243,36 @@ async function resolveLocalShadows(pkgs: ResolvedPackage[], read: ReadFile): Pro
  *   the URL lies under the registry both use; otherwise `tarball`.
  * Exported for the differential tests; `read` is the tree whose config the package manager reads.
  */
+/** npm rewrites a registry.npmjs.org lockfile URL to its configured registry (replace-registry-host, default `npmjs`). */
+const NPMJS_ORIGIN = 'https://registry.npmjs.org';
+
+const originOf = (u: string | undefined): string | undefined => {
+  if (u === undefined) return undefined;
+  try {
+    const o = new URL(u);
+    return o.protocol === 'https:' || o.protocol === 'http:' ? o.origin : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * C1 defence in depth (R104): the npm adapter calls any `/-/….tgz` URL a registry entry, on any host. One on a host
+ * other than the registry npm is configured with (and than the one scriptkitty checks) stays a registry entry (its SRI pins the bytes for both sides) but
+ * carries a registryNote, shown in findings and `explain`.
+ */
+function noteForeignNpmHost(pkg: ResolvedPackage, npmRegistry: RegistryOf, ours: string): ResolvedPackage {
+  const at = originOf(pkg.resolved);
+  if (at === undefined || at === NPMJS_ORIGIN || at === originOf(ours)) return pkg;
+  const theirs = npmRegistry(pkg.name);
+  if (theirs !== undefined && originOf(theirs) === at) return pkg;
+  const note =
+    theirs === undefined
+      ? `its lockfile URL is on ${quoteClip(at)}; cannot tell which registry npm is configured with`
+      : `its lockfile URL is on ${quoteClip(at)}, not the registry npm is configured with (${quoteClip(theirs)})`;
+  return { ...pkg, registryNote: pkg.registryNote === undefined ? note : `${pkg.registryNote}; ${note}` };
+}
+
 /** R59: package managers whose registry entries scriptkitty trusts only with an SRI integrity. */
 const SRI_ONLY: ReadonlySet<PmId> = new Set(['npm', 'pnpm', 'yarn-classic']);
 
@@ -267,7 +297,18 @@ export async function resolveEffectiveRegistries(
     pkgs.map(async (pkg) => {
       if (pkg.source !== 'registry') return pkg;
       const pm = pmOf.get(pkg.lockfile);
+      // C1 (R104): two distinct digests for one algorithm pin nothing (the package manager accepts either), whatever
+      // the package manager: such an entry is no SRI entry anywhere, so it is an unverifiable tarball
+      const conflict = conflictingAlgo(pkg.integrity);
+      if (conflict !== undefined) {
+        return {
+          ...pkg,
+          source: 'tarball',
+          registryNote: `its integrity carries more than one ${conflict} digest: the package manager accepts any of them, so it pins no bytes`,
+        } satisfies ResolvedPackage;
+      }
       // R59: an SRI integrity pins the bytes for both the package manager and scriptkitty
+      if (pm === 'npm' && hasSri(pkg.integrity)) return noteForeignNpmHost(pkg, await lookup(pm), client.registryFor(pkg.name));
       if (pm === undefined || hasSri(pkg.integrity)) return pkg;
       if (SRI_ONLY.has(pm)) {
         // R59: without one, npm (replace-registry-host), pnpm and Yarn 1 (host rewrites) may fetch other bytes

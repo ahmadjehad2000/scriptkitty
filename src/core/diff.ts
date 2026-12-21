@@ -20,6 +20,8 @@ function suffix(a: Analyzed): string {
   if (a.fp?.opaque) s += ' · launched files unknown';
   if (a.fallback) s += ` · whole-tarball pin (${a.fallbackReason ?? 'unknown reason'})`;
   if (a.manifestMismatch) s += ' · registry manifest disagrees with tarball';
+  // C1 defence in depth: a registry entry the engine noted (an npm lockfile URL on another host)
+  if (a.pkg.source === 'registry' && a.pkg.registryNote !== undefined) s += ` · ${clip(a.pkg.registryNote)}`;
   return s;
 }
 

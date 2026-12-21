@@ -342,6 +342,16 @@ async function check(io: Io, a: Args, deps: Deps): Promise<number> {
     deep: bool(a, 'deep'),
   });
   deps.onReport?.(report);
+  // M8: a tarball whose bytes do not match the lockfile's integrity is a tampering signal, loud even when report-only
+  emit(
+    io.stderr,
+    report.findings
+      .filter((f) => f.kind === 'INCOMPLETE' && f.detail.startsWith('integrity: integrity mismatch'))
+      .map(
+        (f) =>
+          `error: ${t(f.name)}@${t(f.version ?? '')} (${t(f.lockfile ?? '')}${f.line !== undefined ? `:${f.line}` : ''}): tarball integrity mismatch: the bytes served do not match the lockfile integrity (possible tampering)`,
+      ),
+  );
   const color = output === undefined && io.isTTY === true && !io.env['NO_COLOR'];
   const text =
     format === 'json'
@@ -462,6 +472,7 @@ function explainEntry(x: Analyzed, pins: PinFile): string[] {
   }
   if (x.fallback !== undefined) out.push(`  fallback: whole ${x.fallback} (${t(x.fallbackReason ?? '')})`);
   if (x.manifestMismatch === true) out.push("  manifest mismatch: the registry manifest's install scripts differ from the tarball's");
+  if (pkg.registryNote !== undefined) out.push(`  note: ${t(pkg.registryNote)}`);
   const reg = has(pins.registry, pkg.name) ? pins.registry[pkg.name]! : undefined;
   const src = has(pins.sources, pkg.name) ? pins.sources[pkg.name]! : undefined;
   if (reg !== undefined) {

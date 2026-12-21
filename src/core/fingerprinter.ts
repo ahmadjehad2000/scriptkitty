@@ -39,6 +39,7 @@ import { computeFingerprint, extractInstallScripts } from './hash.js';
 import { launchTargets } from './launch.js';
 import type { Analyzed, ResolvedPackage, ScriptName } from './model.js';
 import { RegistryError, type Manifest, type RegistryClient } from '../registry/client.js';
+import { hasSri } from '../registry/integrity.js';
 import { readTarGz, TarError } from '../registry/tar.js';
 
 export interface AnalyzeOptions {
@@ -147,8 +148,12 @@ function sriMap(sri: string): Map<string, string> | undefined {
   return out.size === 0 ? undefined : out;
 }
 
-/** R46/R47: every algorithm in the lockfile SRI is also in the manifest's, with an equal digest. */
+/**
+ * R46/R47: every algorithm in the lockfile SRI is also in the manifest's, with an equal digest. C1 (R104): either
+ * side carrying two distinct digests for one algorithm is no SRI (hasSri), so it vouches for nothing.
+ */
 function integritiesAgree(lock: string, manifest: string): boolean {
+  if (!hasSri(lock) || !hasSri(manifest)) return false;
   const l = sriMap(lock);
   const m = sriMap(manifest);
   if (l === undefined || m === undefined) return false;

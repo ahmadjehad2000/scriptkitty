@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
-import { verifySri } from '../../src/registry/integrity.js';
+import { hasSri, sriConflict, verifySri } from '../../src/registry/integrity.js';
 import { readTarGz, TarError } from '../../src/registry/tar.js';
 import { concat, patch, paxRecord, refix, tarEntry, writeTarGz, type RawEntry } from '../helpers/tar-write.js';
 
@@ -41,10 +41,48 @@ describe('verifySri', () => {
     expect(verifySri(data, `${b64('sha1')} ${b64('sha256')}`)).toBe(true);
     expect(verifySri(data, `sha256-AAAA ${b64('sha1')}`)).toBe(false);
   });
-  it('matches ANY token of the strongest algorithm; ignores unknown algorithms', () => {
-    expect(verifySri(data, `sha512-AAAA ${b64('sha512')}`)).toBe(true);
+  // C1 (final review, R104): this used to be "matches ANY token of the strongest algorithm". npm's ssri accepts
+  // any one token too, so `sha512-<benign> sha512-<evil>` let a cloaking host serve scriptkitty the benign bytes
+  // and npm the evil ones, both "verified". EVERY token of EVERY supported algorithm must now match the bytes.
+  it('requires EVERY token of every supported algorithm to match; ignores unknown algorithms', () => {
+    expect(verifySri(data, `sha512-AAAA ${b64('sha512')}`)).toBe(false);
+    expect(verifySri(data, `${b64('sha512')} sha512-AAAA`)).toBe(false);
+    const other = `sha512-${createHash('sha512').update('other').digest('base64')}`;
+    expect(verifySri(data, `${b64('sha512')} ${other}`)).toBe(false);
+    expect(verifySri(new TextEncoder().encode('other'), `${b64('sha512')} ${other}`)).toBe(false);
     expect(verifySri(data, `md5-xx\t${b64('sha384')}  `)).toBe(true);
     expect(verifySri(data, `${b64('sha512').replace(/.$/, 'A')} ${b64('sha256')}`)).toBe(false);
+    // a weaker algorithm is checked too: a wrong sha1 beside a right sha512 fails
+    expect(verifySri(data, `${b64('sha512')} sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=`)).toBe(false);
+    expect(verifySri(data, `${b64('sha512')} sha256-!!!!`)).toBe(false);
+  });
+  it('accepts a legitimate multi-algorithm SRI and a repeated identical token', () => {
+    expect(verifySri(data, `${b64('sha512')} ${b64('sha1')}`)).toBe(true);
+    expect(verifySri(data, `${b64('sha1')} ${b64('sha256')} ${b64('sha384')} ${b64('sha512')}`)).toBe(true);
+    expect(verifySri(data, `${b64('sha512')} ${b64('sha512')}`)).toBe(true);
+    expect(verifySri(data, `${b64('sha512')}?opt=1 ${b64('sha512')}`)).toBe(true);
+  });
+});
+
+describe('hasSri (C1: two distinct digests for one algorithm are no SRI)', () => {
+  const data = new TextEncoder().encode('hello');
+  const b64 = (algo: string, d: Uint8Array | string = data): string => `${algo}-${createHash(algo).update(d).digest('base64')}`;
+  it('is true for one digest per algorithm, false for two distinct digests of one algorithm', () => {
+    expect(hasSri(b64('sha512'))).toBe(true);
+    expect(hasSri(`${b64('sha512')} ${b64('sha1')}`)).toBe(true);
+    expect(hasSri(`${b64('sha512')} ${b64('sha512')}`)).toBe(true);
+    expect(hasSri(`${b64('sha512')} ${b64('sha512', 'evil')}`)).toBe(false);
+    expect(hasSri(`${b64('sha1')} ${b64('sha512')} ${b64('sha1', 'evil')}`)).toBe(false);
+    // the second digest need not be valid base64 to count: npm's ssri reads it as one anyway
+    expect(hasSri(`${b64('sha512')} sha512-***`)).toBe(false);
+    expect(hasSri(`${b64('sha512')}?a ${b64('sha512')}?b`)).toBe(true);
+    expect(hasSri(undefined)).toBe(false);
+    expect(hasSri('md5-AAAA')).toBe(false);
+  });
+  it('sriConflict names the ambiguous case', () => {
+    expect(sriConflict(`${b64('sha512')} ${b64('sha512', 'evil')}`)).toBe(true);
+    expect(sriConflict(`${b64('sha512')} ${b64('sha1')}`)).toBe(false);
+    expect(sriConflict(undefined)).toBe(false);
   });
 });
 

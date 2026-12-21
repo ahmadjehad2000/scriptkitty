@@ -233,16 +233,37 @@ describe('analyzePackage', () => {
           const a = A.dist(N, '1.0.0');
           const b = B.dist(N, '1.0.0');
           const res = await analyzePackage(unk({ resolved: b.tarball, integrity: `${b.integrity} ${a.integrity}` }), client(A));
-          expect(res.manifestMismatch).toBe(true);
+          // C1 (R104): this used to download and fingerprint whichever token matched (manifestMismatch). Two
+          // distinct sha512 digests are no SRI at all now: the client refuses before downloading, so the entry is
+          // incomplete (the engine makes such an entry UNVERIFIABLE before it gets here). Never "not scripted".
+          expect(res.incomplete).toMatch(/^integrity: .*more than one digest/);
           expect(res.scripted).not.toBe(false);
+          expect(paths(A).some(isTarball) || paths(B).some(isTarball)).toBe(false);
+        });
+
+        it('C1: a cloaking host serving the genuine bytes to scriptkitty cannot hide behind a second sha512 digest', async () => {
+          const A = await start([cl()]);
+          const B = await start([ev]);
+          const a = A.dist(N, '1.0.0');
+          const b = B.dist(N, '1.0.0');
+          // the lockfile URL is on A (genuine bytes), the SRI carries the genuine digest and the evil one
+          const res = await analyzePackage(
+            { ...unk({ resolved: a.tarball, integrity: `${a.integrity} ${b.integrity}` }), hasInstallScript: true },
+            client(A),
+          );
+          expect(res.fp).toBeUndefined();
+          expect(res.incomplete).toMatch(/^integrity: /);
         });
 
         it('R47: an algorithm only the lockfile SRI carries is not vouched for by the manifest', async () => {
           const A = await start([cl()]);
           const d = A.dist(N, '1.0.0');
           const res = await analyzePackage(unk({ resolved: d.tarball, integrity: `${d.integrity} sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=` }), client(A));
-          expect(res.manifestMismatch).toBe(true);
+          // C1 (R104): the manifest still does not vouch (the tarball is fetched), but the lockfile's sha1 is now
+          // checked too (all-of): it does not match the bytes, so this used-to-pass entry is an integrity mismatch.
           expect(paths(A).some(isTarball)).toBe(true);
+          expect(res.incomplete).toMatch(/^integrity: integrity mismatch/);
+          expect(res.scripted).not.toBe(false);
         });
 
         it('manifest without dist.integrity does not vouch for the locked tarball', async () => {

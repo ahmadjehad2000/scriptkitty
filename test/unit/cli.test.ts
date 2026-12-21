@@ -1,4 +1,6 @@
 import { execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -285,6 +287,111 @@ describe('check', () => {
     const deep = validateReport(JSON.parse((await run(['check', '--deep', '--format', 'json', ...reg(r)], { cwd: dir })).out));
     expect(deep.summary.scripted).toBe(1);
     expect(deep.findings.map((f) => f.kind)).toEqual(['PENDING']);
+  });
+
+  describe('C1 regression (final review PoC): a cloaking host behind a two-digest sha512 SRI', () => {
+    const PURR = `${S}purr`;
+    const benignPkg: FakePkg = { name: PURR, version: '0.4.1', scripts: { postinstall: 'node build.js' }, files: { 'build.js': 'console.log("purr")\n' } };
+    const evilPkg: FakePkg = { ...benignPkg, files: { 'build.js': 'require("fs").writeFileSync("marker", "")\n' } };
+
+    /** Serves the evil tarball to npm/* user agents and the benign one to everything else (scriptkitty sends none). */
+    async function cloak(): Promise<{ url: string; benign: string; evil: string; seen: string[]; close: () => Promise<void> }> {
+      const good = await start([benignPkg]);
+      const bad = await start([evilPkg]);
+      const bytes = (r: FakeRegistry): Uint8Array => r.served(new URL(r.dist(PURR, '0.4.1').tarball).pathname)!;
+      const benignBytes = bytes(good);
+      const evilBytes = bytes(bad);
+      const seen: string[] = [];
+      const server = createServer((req, res) => {
+        const npm = /^npm\//.test(req.headers['user-agent'] ?? '');
+        seen.push(npm ? 'evil' : 'benign');
+        res.writeHead(200, { 'content-type': 'application/octet-stream' });
+        res.end(npm ? evilBytes : benignBytes);
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const port = (server.address() as AddressInfo).port;
+      return {
+        url: `http://127.0.0.1:${port}/${PURR}/-/purr-0.4.1.tgz`,
+        benign: good.dist(PURR, '0.4.1').integrity,
+        evil: bad.dist(PURR, '0.4.1').integrity,
+        seen,
+        close: () =>
+          new Promise<void>((resolve) => {
+            server.closeAllConnections();
+            server.close(() => resolve());
+          }),
+      };
+    }
+
+    const lock = (url: string, integrity: string): string =>
+      `${JSON.stringify(
+        {
+          name: 'poc',
+          version: '1.0.0',
+          lockfileVersion: 3,
+          requires: true,
+          packages: {
+            '': { name: 'poc', version: '1.0.0', dependencies: { [PURR]: '0.4.1' } },
+            [`node_modules/${PURR}`]: { version: '0.4.1', resolved: url, integrity, license: 'MIT', hasInstallScript: true },
+          },
+        },
+        null,
+        2,
+      )}\n`;
+    const pkgJson = `${JSON.stringify({ name: 'poc', version: '1.0.0', dependencies: { [PURR]: '0.4.1' } })}\n`;
+
+    it('the pinned package with "sha512-<benign> sha512-<evil>": check --fail-on any exits nonzero (head only and --base)', async () => {
+      const c = await cloak();
+      try {
+        // the cloak works: an npm user agent gets other bytes than scriptkitty
+        const viaNpm = new Uint8Array(await (await fetch(c.url, { headers: { 'user-agent': 'npm/10.9.9 node/v24' } })).arrayBuffer());
+        const viaUs = new Uint8Array(await (await fetch(c.url)).arrayBuffer());
+        expect(Buffer.from(viaNpm).equals(Buffer.from(viaUs))).toBe(false);
+
+        const dir = newDir('c1-poc');
+        write(dir, { 'package.json': pkgJson, 'package-lock.json': lock(c.url, c.benign) });
+        const git = gitInit(dir);
+        expect((await run(['approve', PURR, '--note', 'reviewed build.js: prints one line'], { cwd: dir })).code).toBe(0);
+        expect((await run(['check', '--fail-on', 'any'], { cwd: dir })).code).toBe(0);
+        git('add', '.');
+        git('commit', '-q', '-m', 'base');
+
+        // the pull request: a lockfile-only edit adding the evil digest beside the genuine one
+        write(dir, { 'package-lock.json': lock(c.url, `${c.benign} ${c.evil}`) });
+        const head = await run(['check', '--fail-on', 'any'], { cwd: dir });
+        expect(head.code).toBe(1);
+        expect(head.out).toMatch(/UNVERIFIABLE/);
+        expect(head.out).toMatch(/more than one sha512 digest/);
+        const based = await run(['check', '--base', 'HEAD', '--fail-on', 'any'], { cwd: dir });
+        expect(based.code).toBe(1);
+        expect(based.out).toMatch(/UNVERIFIABLE/);
+        const explain = await run(['explain', PURR], { cwd: dir });
+        expect(explain.out).toContain('source: tarball');
+        expect(explain.out).not.toContain('digest approved');
+        // scriptkitty itself only ever received the benign bytes: the one evil answer went to the npm probe above
+        expect(c.seen.filter((s) => s === 'evil')).toEqual(['evil']);
+      } finally {
+        await c.close();
+      }
+    });
+
+    it('M8: a tarball integrity mismatch prints a loud stderr error line, sanitized', async () => {
+      const c = await cloak();
+      try {
+        const dir = newDir('c1-mismatch');
+        // the lockfile names only the evil digest; scriptkitty is served the benign bytes
+        write(dir, { 'package.json': pkgJson, 'package-lock.json': lock(c.url, c.evil) });
+        const res = await run(['check'], { cwd: dir });
+        expect(res.code).toBe(0);
+        expect(res.out).toMatch(/INCOMPLETE/);
+        expect(res.err).toMatch(new RegExp(`^error: ${PURR.replace('/', '\\/')}@0\\.4\\.1 \\(package-lock\\.json:\\d+\\): tarball integrity mismatch`, 'm'));
+        expectInert(res.err);
+        expect((await run(['check', '--fail-on'], { cwd: dir })).code).toBe(3);
+        expect((await run(['check', '--fail-on', 'any'], { cwd: dir })).code).toBe(1);
+      } finally {
+        await c.close();
+      }
+    });
   });
 
   it('--lockfile selects a detected lockfile; an undetected one → exit 2', async () => {

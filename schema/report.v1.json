@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ahmadjehad2000/scriptkitty/schema/report.v1.json",
+  "title": "scriptkitty report v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "tool", "lockfiles", "summary", "findings"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "tool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version"],
+      "properties": {
+        "name": { "const": "scriptkitty" },
+        "version": { "type": "string" }
+      }
+    },
+    "lockfiles": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "pm"],
+        "properties": {
+          "path": { "type": "string" },
+          "pm": { "enum": ["npm", "pnpm", "yarn-classic", "yarn-berry", "bun", "deno"] }
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["deps", "scripted", "changed", "new", "unverifiable", "pending", "incomplete"],
+      "properties": {
+        "deps": { "type": "integer", "minimum": 0 },
+        "scripted": { "type": "integer", "minimum": 0 },
+        "changed": { "type": "integer", "minimum": 0 },
+        "new": { "type": "integer", "minimum": 0 },
+        "unverifiable": { "type": "integer", "minimum": 0 },
+        "pending": { "type": "integer", "minimum": 0 },
+        "incomplete": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "severity", "name", "detail"],
+        "properties": {
+          "kind": {
+            "enum": ["CHANGED_APPROVED", "NEW_SCRIPTED", "UNVERIFIABLE", "PENDING", "PM_APPROVED_UNPINNED", "STALE_PIN", "INCOMPLETE"]
+          },
+          "severity": { "enum": ["high", "warn", "info"] },
+          "name": { "type": "string" },
+          "version": { "type": "string" },
+          "fromVersion": { "type": "string" },
+          "lockfile": { "type": "string" },
+          "line": { "type": "integer", "minimum": 1 },
+          "detail": { "type": "string" },
+          "digest": { "type": "string" },
+          "opaque": { "type": "boolean" }
+        }
+      }
+    },
+    "meta": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "pinFileChanged": { "type": "boolean" }
+      }
+    }
+  }
+}

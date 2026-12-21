@@ -96,4 +96,5 @@ export interface Report {
     incomplete: number;
   };
   findings: Finding[];
+  meta?: { pinFileChanged?: boolean };
 }

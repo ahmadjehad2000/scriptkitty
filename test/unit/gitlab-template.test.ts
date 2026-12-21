@@ -1,0 +1,271 @@
+/**
+ * The GitLab CI template (ci/gitlab/scriptkitty.gitlab-ci.yml): YAML shape, shell syntax, quoting, and the job
+ * script run for real against a fake `curl` and a fake scriptkitty binary (no network, no GitLab).
+ */
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterAll, describe, expect, it } from 'vitest';
+import { parse } from 'yaml';
+
+const TEMPLATE = fileURLToPath(new URL('../../ci/gitlab/scriptkitty.gitlab-ci.yml', import.meta.url));
+const doc = parse(readFileSync(TEMPLATE, 'utf8')) as Record<string, unknown>;
+const job = doc['scriptkitty'] as Record<string, unknown>;
+const script = (job['script'] as string[]).join('\n');
+
+describe('template shape', () => {
+  it('defines only the scriptkitty job', () => {
+    expect(Object.keys(doc)).toEqual(['scriptkitty']);
+  });
+
+  it('runs in .pre, only in merge request pipelines, allowed to fail unless SCRIPTKITTY_FAIL_ON is set', () => {
+    expect(job['stage']).toBe('.pre');
+    expect(job['rules']).toEqual([
+      { if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $SCRIPTKITTY_FAIL_ON', allow_failure: false },
+      { if: '$CI_PIPELINE_SOURCE == "merge_request_event"', allow_failure: true },
+    ]);
+    expect(job['allow_failure']).toBeUndefined();
+  });
+
+  it('pins the version, fetches full history, and does not default SCRIPTKITTY_SHA256 (it would shadow a global value)', () => {
+    expect(job['variables']).toEqual({ GIT_DEPTH: '0', SCRIPTKITTY_VERSION: '0.1.0' });
+  });
+
+  it('uploads the code quality report from the fresh output directory, also on failure', () => {
+    expect(job['artifacts']).toEqual({
+      when: 'always',
+      expire_in: '30 days',
+      paths: ['.scriptkitty.*/scriptkitty-report.json'],
+      reports: { codequality: '.scriptkitty.*/gl-code-quality-report.json' },
+    });
+    expect(script).toContain('OUT="$(mktemp -d "$CI_PROJECT_DIR/.scriptkitty.XXXXXX")"');
+  });
+
+  it('verifies the download against SCRIPTKITTY_SHA256, never against a downloaded SHA256SUMS', () => {
+    expect(script).toContain('echo "$SCRIPTKITTY_SHA256  scriptkitty-linux-x64" | sha256sum -c -');
+    expect(script).not.toMatch(/releases\/download\/[^\n]*SHA256SUMS/);
+    expect(script).not.toContain('--ignore-missing');
+  });
+
+  it('has valid bash and POSIX sh syntax', () => {
+    for (const sh of ['bash', 'dash']) {
+      const has = spawnSync(sh, ['-c', 'true']).status === 0;
+      if (!has) continue;
+      const r = spawnSync(sh, ['-n'], { input: script, encoding: 'utf8' });
+      expect({ sh, status: r.status, stderr: r.stderr }).toEqual({ sh, status: 0, stderr: '' });
+    }
+  });
+
+  it('quotes every variable expansion and command substitution', () => {
+    expect(unquotedExpansions(script)).toEqual([]);
+    // The checker itself sees an unquoted one.
+    expect(unquotedExpansions('echo $X "$(a $Y)" "${Z}"')).toEqual(['$X', '$Y']);
+  });
+});
+
+/** `$…` occurrences outside double quotes (single-quoted text has no expansions). Handles `$(…)` nesting. */
+function unquotedExpansions(sh: string): string[] {
+  const bad: string[] = [];
+  type Ctx = 'top' | 'dq' | 'sub';
+  const stack: Ctx[] = ['top'];
+  const depth: number[] = [0];
+  for (let i = 0; i < sh.length; i++) {
+    const c = sh[i]!;
+    const ctx = stack.at(-1)!;
+    if (c === '\\') {
+      i++;
+      continue;
+    }
+    if (ctx === 'dq') {
+      if (c === '"') stack.pop();
+      else if (c === '$' && sh[i + 1] === '(') {
+        stack.push('sub');
+        depth.push(0);
+        i++;
+      }
+      continue;
+    }
+    // top level or inside $( … ): unquoted context
+    if (c === '#' && (i === 0 || /\s/.test(sh[i - 1]!))) {
+      while (i < sh.length && sh[i] !== '\n') i++;
+      continue;
+    }
+    if (c === "'") {
+      i = sh.indexOf("'", i + 1);
+      continue;
+    }
+    if (c === '"') {
+      stack.push('dq');
+      continue;
+    }
+    if (c === '$') {
+      bad.push(/^\$(\{[^}]*\}|\(|[A-Za-z_][A-Za-z0-9_]*|.)/.exec(sh.slice(i))![0]);
+      continue;
+    }
+    if (ctx === 'sub') {
+      if (c === '(') depth[depth.length - 1]!++;
+      else if (c === ')') {
+        if (depth.at(-1) === 0) {
+          stack.pop();
+          depth.pop();
+        } else depth[depth.length - 1]!--;
+      }
+    }
+  }
+  return bad;
+}
+
+describe.skipIf(process.platform === 'win32')('template script, run against a fake curl and binary', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'scriptkitty-gltpl-'));
+  afterAll(() => rmSync(tmp, { recursive: true, force: true }));
+  let seq = 0;
+
+  const FAKE_BINARY = [
+    '#!/bin/sh',
+    'printf "%s|%s\\n" "$(pwd)" "$*" >> "$FAKE_LOG/sk.log"',
+    'out=""; failon=""',
+    'while [ "$#" -gt 0 ]; do',
+    '  case "$1" in --output) out="$2" ;; --fail-on=*) failon=1 ;; esac',
+    '  shift',
+    'done',
+    'if [ -n "$out" ]; then printf "[]\\n" > "$out"; fi',
+    'if [ -n "$failon" ]; then exit "${FAKE_EXIT:-0}"; fi',
+    'exit 0',
+    '',
+  ].join('\n');
+  const DIGEST = createHash('sha256').update(FAKE_BINARY).digest('hex');
+  const BASE = 'c'.repeat(40);
+
+  function setup(): { project: string; log: string; env: Record<string, string> } {
+    const root = join(tmp, `run-${seq++}`);
+    const project = join(root, 'project');
+    const bin = join(root, 'fakebin');
+    const log = join(root, 'log');
+    for (const d of [project, bin, log, join(root, 'home'), join(root, 'tmp')]) mkdirSync(d, { recursive: true });
+    writeFileSync(join(root, 'binary'), FAKE_BINARY);
+    // A fake curl: records the URL (its last argument) and writes the fake binary to --output.
+    writeFileSync(
+      join(bin, 'curl'),
+      [
+        '#!/bin/sh',
+        'out=""; url=""',
+        'while [ "$#" -gt 0 ]; do',
+        '  if [ "$1" = "--output" ]; then out="$2"; shift; fi',
+        '  url="$1"; shift',
+        'done',
+        'printf "%s\\n" "$url" >> "$FAKE_LOG/curl.log"',
+        'cp "$FAKE_SCRIPTKITTY" "$out"',
+        '',
+      ].join('\n'),
+    );
+    chmodSync(join(bin, 'curl'), 0o755);
+    const env: Record<string, string> = {
+      PATH: `${bin}:${process.env['PATH'] ?? '/usr/bin:/bin'}`,
+      HOME: join(root, 'home'),
+      TMPDIR: join(root, 'tmp'),
+      CI_PROJECT_DIR: project,
+      CI_MERGE_REQUEST_DIFF_BASE_SHA: BASE,
+      SCRIPTKITTY_VERSION: '0.1.0',
+      FAKE_LOG: log,
+      FAKE_SCRIPTKITTY: join(root, 'binary'),
+    };
+    return { project, log, env };
+  }
+
+  function runJob(env: Record<string, string>, sh = 'bash') {
+    const r = spawnSync(sh, ['-c', script], { env, cwd: tmp, encoding: 'utf8' });
+    return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+  }
+  const readLog = (log: string, name: string): string[] =>
+    existsSync(join(log, name)) ? readFileSync(join(log, name), 'utf8').trimEnd().split('\n') : [];
+
+  it('a correct digest: downloads the pinned release, runs both checks and the note from the repo root into a fresh dir', () => {
+    const { project, log, env } = setup();
+    const r = runJob({ ...env, SCRIPTKITTY_SHA256: DIGEST });
+    expect(r.stderr).not.toContain('FAILED');
+    expect(r.status).toBe(0);
+    expect(readLog(log, 'curl.log')).toEqual(['https://github.com/ahmadjehad2000/scriptkitty/releases/download/v0.1.0/scriptkitty-linux-x64']);
+    const dirs = readdirSync(project).filter((n) => n.startsWith('.scriptkitty.'));
+    expect(dirs).toHaveLength(1);
+    expect(dirs[0]).toMatch(/^\.scriptkitty\.[A-Za-z0-9]{6}$/);
+    const out = join(project, dirs[0]!);
+    expect(readLog(log, 'sk.log')).toEqual([
+      `${project}|check --base ${BASE} --format gitlab --output ${out}/gl-code-quality-report.json`,
+      `${project}|check --base ${BASE} --format json --output ${out}/scriptkitty-report.json`,
+      `${project}|gitlab-note --report ${out}/scriptkitty-report.json`,
+    ]);
+    expect(readFileSync(join(out, 'gl-code-quality-report.json'), 'utf8')).toBe('[]\n');
+  });
+
+  it.skipIf(spawnSync('dash', ['-c', 'true']).status !== 0)('also runs under a POSIX sh (dash)', () => {
+    const { log, env } = setup();
+    const r = runJob({ ...env, SCRIPTKITTY_SHA256: DIGEST }, 'dash');
+    expect(r.status).toBe(0);
+    expect(readLog(log, 'sk.log')).toHaveLength(3);
+    const bad = runJob({ ...setup().env, SCRIPTKITTY_SHA256: `${DIGEST.slice(0, 63)}\n` }, 'dash');
+    expect(bad.status).toBe(2);
+  });
+
+  it('SCRIPTKITTY_FAIL_ON is passed to --fail-on; a policy failure still posts the note, then fails the job', () => {
+    const { log, env } = setup();
+    const r = runJob({ ...env, SCRIPTKITTY_SHA256: DIGEST, SCRIPTKITTY_FAIL_ON: 'changed,new', FAKE_EXIT: '1' });
+    expect(r.status).toBe(1);
+    const lines = readLog(log, 'sk.log');
+    expect(lines[0]).toMatch(/--format gitlab --output \S+ --fail-on=changed,new$/);
+    expect(lines[2]).toContain('gitlab-note --report');
+  });
+
+  it('a wrong digest fails before the binary runs', () => {
+    const { log, env } = setup();
+    const r = runJob({ ...env, SCRIPTKITTY_SHA256: 'e'.repeat(64) });
+    expect(r.status).not.toBe(0);
+    expect(r.stdout + r.stderr).toContain('FAILED');
+    expect(readLog(log, 'sk.log')).toEqual([]);
+  });
+
+  it('an empty SCRIPTKITTY_SHA256 fails closed with a message naming where to get it, before any download', () => {
+    const { log, env } = setup();
+    for (const value of [undefined, '']) {
+      const r = runJob(value === undefined ? env : { ...env, SCRIPTKITTY_SHA256: value });
+      expect(r.status).toBe(2);
+      expect(r.stderr).toContain('SCRIPTKITTY_SHA256 is not set');
+      expect(r.stderr).toContain('SHA256SUMS');
+      expect(r.stderr).toContain('gh attestation verify');
+    }
+    expect(readLog(log, 'curl.log')).toEqual([]);
+  });
+
+  it.each([
+    ['too short', 'abc'],
+    ['upper case', 'E'.repeat(64)],
+    ['two lines', `${DIGEST}  x\n${DIGEST}`],
+    ['63 hex digits and a newline', `${DIGEST.slice(0, 63)}\n`],
+    ['a space', `${DIGEST.slice(0, 63)} `],
+  ])('a malformed SCRIPTKITTY_SHA256 (%s) fails closed before any download', (_what, value) => {
+    const { log, env } = setup();
+    const r = runJob({ ...env, SCRIPTKITTY_SHA256: value });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('64 lowercase hex');
+    expect(readLog(log, 'curl.log')).toEqual([]);
+  });
+
+  it('removes .scriptkitty.* paths planted in the checkout (a symlink is removed, its target untouched)', () => {
+    const { project, env } = setup();
+    const outside = join(tmp, `outside-${seq++}`);
+    mkdirSync(outside);
+    writeFileSync(join(outside, 'keep'), 'x');
+    symlinkSync(outside, join(project, '.scriptkitty.AAAAAA'));
+    mkdirSync(join(project, '.scriptkitty.forged'));
+    writeFileSync(join(project, '.scriptkitty.forged', 'gl-code-quality-report.json'), '[{"forged":true}]');
+    const r = runJob({ ...env, SCRIPTKITTY_SHA256: DIGEST });
+    expect(r.status).toBe(0);
+    expect(readdirSync(outside)).toEqual(['keep']);
+    const dirs = readdirSync(project).filter((n) => n.startsWith('.scriptkitty.'));
+    expect(dirs).toHaveLength(1);
+    expect(lstatSync(join(project, dirs[0]!)).isDirectory()).toBe(true);
+    expect(dirs[0]).not.toBe('.scriptkitty.forged');
+  });
+});

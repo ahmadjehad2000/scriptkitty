@@ -10924,361 +10924,6 @@ function exitCode(findings, failOn) {
   return 0;
 }
 
-// src/registry/cache.ts
-import { constants as fsConstants, mkdir, open, rename, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { randomBytes } from "node:crypto";
-function defaultCacheDir(env) {
-  let xdg = env.XDG_CACHE_HOME;
-  return xdg !== void 0 && xdg !== "" ? join(xdg, "scriptkitty") : join(homedir(), ".cache", "scriptkitty");
-}
-function createFsCache(dir, maxBytes = 209715200) {
-  return {
-    async get(key) {
-      let file = join(dir, sha256Hex(key)), fh;
-      try {
-        let flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
-        fh = await open(file, flags);
-        let st = await fh.stat();
-        if (!st.isFile())
-          return;
-        if (st.size > maxBytes) {
-          await fh.close(), fh = void 0, await rm(file, { force: !0 });
-          return;
-        }
-        let buf = new Uint8Array(st.size), off = 0;
-        while (off < buf.length) {
-          let { bytesRead } = await fh.read(buf, off, buf.length - off, off);
-          if (bytesRead === 0)
-            return;
-          off += bytesRead;
-        }
-        return buf;
-      } catch {
-        return;
-      } finally {
-        await fh?.close().catch(() => {
-          return;
-        });
-      }
-    },
-    async put(key, data) {
-      await mkdir(dir, { recursive: !0, mode: 448 });
-      let final = join(dir, sha256Hex(key)), tmp = `${final}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-      try {
-        await writeFile(tmp, data, { mode: 384 }), await rename(tmp, final);
-      } catch (e) {
-        throw await rm(tmp, { force: !0 }), e;
-      }
-    }
-  };
-}
-
-// src/registry/config.ts
-import { readFile, realpath } from "node:fs/promises";
-import { homedir as homedir2 } from "node:os";
-import { join as join2, resolve, sep } from "node:path";
-var DEFAULT_REGISTRY = "https://registry.npmjs.org/", ENV_REF = /\$\{([^}]*)\}/g, ENV_NAME = /^[A-Za-z0-9_]+$/, DEFAULT_ALLOWED_ENV = ["NPM_TOKEN", "NODE_AUTH_TOKEN", "NPM_AUTH_TOKEN", "YARN_NPM_AUTH_TOKEN"];
-function loadRegistryConfig(opts) {
-  let missing = /* @__PURE__ */ new Set, ignored = /* @__PURE__ */ new Set, allowed = new Set(DEFAULT_ALLOWED_ENV);
-  for (let n of (opts.env.SCRIPTKITTY_AUTH_ENV ?? "").split(",")) {
-    let t = n.trim();
-    if (ENV_NAME.test(t))
-      allowed.add(t);
-  }
-  let expand = (raw) => {
-    let ok = !0, out = raw.replace(ENV_REF, (_m, name) => {
-      if (!ENV_NAME.test(name)) {
-        let base = /^([A-Za-z0-9_]+)(:?[-+?=].*)?$/.exec(name);
-        if (base?.[1] !== void 0)
-          ignored.add(base[1]);
-        return ok = !1, "";
-      }
-      if (!allowed.has(name))
-        return ignored.add(name), ok = !1, "";
-      let v = opts.env[name];
-      if (v === void 0 || v === "")
-        return missing.add(name), ok = !1, "";
-      return v;
-    });
-    return ok && !out.includes("${") ? out : void 0;
-  }, npmrcSources = (opts.files.npmrc ?? []).map((t) => parseNpmrc(t, expand)), yarn = opts.files.yarnrc === void 0 ? emptySource() : parseYarnrc(opts.files.yarnrc, expand), project = npmrcSources[0], users = npmrcSources.slice(1), envRegistry = normalizeRegistry(opts.env.NPM_CONFIG_REGISTRY ?? opts.env.npm_config_registry), defaultRegistry = normalizeRegistry(opts.override) ?? envRegistry ?? project?.registry ?? yarn.registry ?? users.find((s) => s.registry !== void 0)?.registry ?? DEFAULT_REGISTRY, scoped = /* @__PURE__ */ new Map;
-  for (let s of [...project ? [project] : [], yarn, ...users])
-    for (let [scope, url] of s.scopes)
-      if (!scoped.has(scope))
-        scoped.set(scope, url);
-  let creds = /* @__PURE__ */ new Map;
-  for (let s of [...project ? [project] : [], yarn, ...users])
-    for (let [key, c] of s.creds) {
-      let have = creds.get(key) ?? {};
-      for (let f of ["token", "auth", "username", "password", "ident"])
-        if (have[f] === void 0 && c[f] !== void 0)
-          have[f] = c[f];
-      creds.set(key, have);
-    }
-  let httpHosts = /* @__PURE__ */ new Set;
-  for (let r of [defaultRegistry, ...scoped.values()]) {
-    let u = new URL(r);
-    if (u.protocol === "http:")
-      httpHosts.add(`${u.hostname}:${u.port || "80"}`);
-  }
-  let config = {
-    registryFor(name) {
-      if (name.startsWith("@")) {
-        let slash = name.indexOf("/"), scope = slash === -1 ? name : name.slice(0, slash), hit = scoped.get(scope);
-        if (hit !== void 0)
-          return hit;
-      }
-      return defaultRegistry;
-    },
-    authHeaderFor(url) {
-      let u;
-      try {
-        u = new URL(url);
-      } catch {
-        return;
-      }
-      if (u.protocol !== "https:" && u.protocol !== "http:")
-        return;
-      if (u.username !== "" || u.password !== "")
-        return;
-      let reqPath = u.pathname.endsWith("/") ? u.pathname : `${u.pathname}/`, best;
-      for (let [key, cred] of creds) {
-        let k = parseKey(key);
-        if (k.hostname !== u.hostname)
-          continue;
-        let reqScheme = u.protocol === "https:" ? "https" : "http";
-        if (k.scheme !== void 0 && k.scheme !== reqScheme)
-          continue;
-        if ((k.port ?? defaultPort(reqScheme)) !== (u.port || defaultPort(reqScheme)))
-          continue;
-        if (reqScheme === "http" && k.scheme !== "http" && !httpHosts.has(`${u.hostname}:${u.port || "80"}`))
-          continue;
-        if (!reqPath.startsWith(k.path))
-          continue;
-        if (best === void 0 || k.path.length > best.len)
-          best = { len: k.path.length, cred };
-      }
-      return best === void 0 ? void 0 : headerFor(best.cred);
-    },
-    missingEnv: [...missing].sort(),
-    ignoredEnv: [...ignored].sort()
-  };
-  return Object.defineProperty(config, "toString", { value: () => "[RegistryConfig]", enumerable: !1 }), config;
-}
-var realOr = (p) => realpath(p).catch(() => resolve(p)), nonEmpty2 = (s) => s === void 0 || s === "" ? void 0 : s;
-async function isInside(file, dir) {
-  let [f, d] = await Promise.all([realOr(file), realOr(dir)]);
-  return f === d || f.startsWith(d.endsWith(sep) ? d : d + sep);
-}
-function userNpmrcFile(cwd, env) {
-  let home = nonEmpty2(env.HOME) ?? nonEmpty2(env.USERPROFILE) ?? homedir2(), homeFile = home === "" ? void 0 : join2(home, ".npmrc"), custom = nonEmpty2(env.NPM_CONFIG_USERCONFIG) ?? nonEmpty2(env.npm_config_userconfig);
-  if (custom === void 0)
-    return { file: homeFile, notHome: !1 };
-  let file = custom === "~" || custom.startsWith("~/") ? join2(home, custom.slice(1)) : resolve(cwd, custom);
-  return { file, notHome: homeFile === void 0 || resolve(file) !== resolve(homeFile) };
-}
-async function readUserNpmrc(cwd, env) {
-  let { file } = userNpmrcFile(cwd, env);
-  if (file === void 0)
-    return;
-  if (await isInside(file, cwd))
-    return;
-  try {
-    return await readFile(file, "utf8");
-  } catch (e) {
-    let code = e.code;
-    if (code === "ENOENT" || code === "ENOTDIR")
-      return;
-    throw new UsageError(`cannot read the user npm config: ${code ?? "error"}`);
-  }
-}
-async function loadRegistryConfigFromDisk(o) {
-  let [project, yarnrc, user] = await Promise.all([
-    o.projectRead(".npmrc"),
-    o.projectRead(".yarnrc.yml"),
-    readUserNpmrc(o.cwd, o.env)
-  ]), npmrc = [project ?? "", ...user !== void 0 ? [user] : []];
-  return loadRegistryConfig({
-    files: { npmrc, ...yarnrc !== void 0 ? { yarnrc } : {} },
-    env: o.env,
-    ...o.override !== void 0 ? { override: o.override } : {}
-  });
-}
-function emptySource() {
-  return { scopes: /* @__PURE__ */ new Map, creds: /* @__PURE__ */ new Map };
-}
-function headerFor(c) {
-  if (c.token !== void 0 && c.token !== "")
-    return `Bearer ${c.token}`;
-  if (c.auth !== void 0 && c.auth !== "")
-    return `Basic ${c.auth}`;
-  if (c.ident !== void 0 && c.ident !== "")
-    return `Basic ${Buffer.from(c.ident).toString("base64")}`;
-  if (c.username !== void 0 && c.password !== void 0) {
-    let pw = Buffer.from(c.password, "base64").toString("utf8");
-    return `Basic ${Buffer.from(`${c.username}:${pw}`).toString("base64")}`;
-  }
-  return;
-}
-function normalizeRegistry(raw) {
-  if (raw === void 0)
-    return;
-  let t = raw.trim();
-  if (t === "")
-    return;
-  let u;
-  try {
-    u = new URL(t);
-  } catch {
-    return;
-  }
-  if (u.protocol !== "https:" && u.protocol !== "http:")
-    return;
-  if (u.username !== "" || u.password !== "")
-    return;
-  let s = u.href;
-  return s.endsWith("/") ? s : `${s}/`;
-}
-function defaultPort(scheme) {
-  return scheme === "https" ? "443" : "80";
-}
-function credKey(raw) {
-  let t = raw.trim(), m = /^(?:(https?):)?\/\/([^/?#]*)(\/[^?#]*)?$/i.exec(t);
-  if (m === null || m[2] === void 0 || m[2].includes("@"))
-    return;
-  let scheme = m[1]?.toLowerCase() ?? "", port = /:(\d+)$/.exec(m[2])?.[1] ?? "", u;
-  try {
-    u = new URL(`https://${m[2]}${m[3] ?? "/"}`);
-  } catch {
-    return;
-  }
-  if (u.hostname === "")
-    return;
-  let path = u.pathname.endsWith("/") ? u.pathname : `${u.pathname}/`;
-  return `${scheme}	${u.hostname}	${port}	${path}`;
-}
-function parseKey(key) {
-  let [scheme = "", hostname = "", port = "", path = "/"] = key.split("\t"), out = { hostname, path };
-  if (scheme === "http" || scheme === "https")
-    out.scheme = scheme;
-  if (port !== "")
-    out.port = port;
-  return out;
-}
-function stripInlineComment(v) {
-  let quote = "";
-  for (let i = 0;i < v.length; i++) {
-    let ch = v[i];
-    if (quote !== "") {
-      if (ch === quote)
-        quote = "";
-    } else if (ch === '"' || ch === "'")
-      quote = ch;
-    else if ((ch === "#" || ch === ";") && i > 0 && /\s/.test(v[i - 1]))
-      return v.slice(0, i).trimEnd();
-  }
-  return v;
-}
-function unquote(v) {
-  if (v.length >= 2 && (v[0] === '"' && v.endsWith('"') || v[0] === "'" && v.endsWith("'")))
-    return v.slice(1, -1);
-  return v;
-}
-function parseNpmrc(text, expand) {
-  let s = emptySource();
-  for (let line of text.split(/\r?\n/)) {
-    let t = line.trim();
-    if (t === "" || t.startsWith("#") || t.startsWith(";"))
-      continue;
-    let eq = t.indexOf("=");
-    if (eq <= 0)
-      continue;
-    let key = t.slice(0, eq).trim(), value = expand(unquote(stripInlineComment(t.slice(eq + 1).trim())));
-    if (value === void 0)
-      continue;
-    if (key === "registry") {
-      let r = normalizeRegistry(value);
-      if (r !== void 0)
-        s.registry = r;
-    } else if (key.startsWith("@") && key.endsWith(":registry")) {
-      let r = normalizeRegistry(value);
-      if (r !== void 0)
-        s.scopes.set(key.slice(0, -9), r);
-    } else if (key.startsWith("//")) {
-      let colon = key.lastIndexOf(":");
-      if (colon <= 1)
-        continue;
-      let field = key.slice(colon + 1), k = credKey(key.slice(0, colon));
-      if (k === void 0)
-        continue;
-      let cred = s.creds.get(k) ?? {};
-      if (field === "_authToken")
-        cred.token = value;
-      else if (field === "_auth")
-        cred.auth = value;
-      else if (field === "username")
-        cred.username = value;
-      else if (field === "_password")
-        cred.password = value;
-      else
-        continue;
-      s.creds.set(k, cred);
-    }
-  }
-  return s;
-}
-function isRecord3(v) {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-function str(v) {
-  return typeof v === "string" ? v : void 0;
-}
-function parseYarnrc(text, expand) {
-  let s = emptySource(), doc;
-  try {
-    doc = $parse(text, { maxAliasCount: 0, logLevel: "silent" });
-  } catch {
-    return s;
-  }
-  if (!isRecord3(doc))
-    return s;
-  let addCred = (url, c) => {
-    if (url === void 0)
-      return;
-    let k = credKey(url);
-    if (k === void 0)
-      return;
-    let cred = s.creds.get(k) ?? {}, tok = str(c.npmAuthToken), ident = str(c.npmAuthIdent), t = tok === void 0 ? void 0 : expand(tok), i = ident === void 0 ? void 0 : expand(ident);
-    if (t !== void 0)
-      cred.token = t;
-    if (i !== void 0)
-      cred.ident = i;
-    s.creds.set(k, cred);
-  }, rawServer = str(doc.npmRegistryServer), server = rawServer === void 0 ? void 0 : normalizeRegistry(expand(rawServer));
-  if (server !== void 0)
-    s.registry = server;
-  addCred(server ?? DEFAULT_REGISTRY, doc);
-  let scopes = doc.npmScopes;
-  if (isRecord3(scopes))
-    for (let [scope, v] of Object.entries(scopes)) {
-      if (!isRecord3(v))
-        continue;
-      let raw = str(v.npmRegistryServer), url = raw === void 0 ? void 0 : normalizeRegistry(expand(raw));
-      if (url !== void 0)
-        s.scopes.set(`@${scope}`, url);
-      addCred(url ?? server ?? DEFAULT_REGISTRY, v);
-    }
-  let regs = doc.npmRegistries;
-  if (isRecord3(regs)) {
-    for (let [url, v] of Object.entries(regs))
-      if (isRecord3(v))
-        addCred(url, v);
-  }
-  return s;
-}
-
 // src/report/sanitize.ts
 var UNSAFE_RE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\uFEFF]/u, SPACE_RE = /\p{Zs}/u;
 function isUnsafe(ch) {
@@ -11324,110 +10969,6 @@ function escapeMd(s, max = 300) {
   return out + escapeChunk(text.slice(last));
 }
 
-// src/report/location.ts
-var SCHEME_OR_DRIVE_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
-function safeSegments(p) {
-  let posix = p.replace(/\\/g, "/");
-  if (posix.startsWith("/") || SCHEME_OR_DRIVE_RE.test(posix))
-    return;
-  let parts = posix.split("/").filter((s) => s !== "" && s !== ".");
-  if (parts.length === 0 || parts.includes(".."))
-    return;
-  return parts;
-}
-function findingLocation(f, r) {
-  let own = f.kind === "STALE_PIN" || f.lockfile === void 0 ? void 0 : safeSegments(f.lockfile), first = f.kind !== "STALE_PIN" && r.lockfiles[0] !== void 0 ? safeSegments(r.lockfiles[0].path) : void 0, segs = own ?? first ?? [PIN_FILENAME], line = own !== void 0 && f.line !== void 0 && Number.isInteger(f.line) && f.line >= 1 ? f.line : 1;
-  return { segments: segs.map((s) => sanitizeText(s, 200)), line };
-}
-function findingFingerprint(f, extra) {
-  let path = f.lockfile === void 0 ? "" : safeSegments(f.lockfile)?.join("/") ?? f.lockfile, parts = [f.kind, f.name, f.version ?? null, path];
-  if (extra !== void 0)
-    parts.push(extra);
-  return sha256Hex(canonicalJson(parts));
-}
-function sarifText(s) {
-  return s.replace(/[\\[\]]/g, (c) => `\\${c}`).replace(/[{}]/g, (c) => c + c);
-}
-function defang(s) {
-  return s.replace(/[[\]<>]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
-}
-function findingSubject(f) {
-  return `${sanitizeText(f.kind)} ${sanitizeText(f.name, 120)}${f.version !== void 0 ? `@${sanitizeText(f.version, 120)}` : ""}`;
-}
-
-// src/report/gitlab.ts
-var LEVEL = { high: "critical", warn: "minor", info: "info" };
-function renderGitlab(r) {
-  let seen = /* @__PURE__ */ new Map, out = r.findings.map((f) => {
-    let fingerprint = findingFingerprint(f), n = seen.get(fingerprint) ?? 0;
-    if (seen.set(fingerprint, n + 1), n > 0)
-      fingerprint = findingFingerprint(f, n);
-    let loc = findingLocation(f, r);
-    return {
-      description: defang(`${findingSubject(f)}: ${sanitizeText(f.detail)}`),
-      check_name: f.kind,
-      fingerprint,
-      severity: LEVEL[SEVERITY[f.kind]],
-      location: { path: loc.segments.join("/"), lines: { begin: loc.line } }
-    };
-  });
-  return JSON.stringify(out, null, 2) + `
-`;
-}
-
-// src/report/json.ts
-function renderJson(r) {
-  return JSON.stringify(r, null, 2) + `
-`;
-}
-
-// src/report/sarif.ts
-var HELP_URI = "https://github.com/ahmadjehad2000/scriptkitty#what-it-flags-on-every-pr", RULES = {
-  CHANGED_APPROVED: "An approved package's install-time code changed",
-  NEW_SCRIPTED: "A new dependency brings an install script",
-  UNVERIFIABLE: "git / tarball / file / patched source, or a fetch scriptkitty can't vouch for",
-  PENDING: "Scripted package that nobody has reviewed yet",
-  PM_APPROVED_UNPINNED: "The package manager approves this install script but no scriptkitty pin covers it",
-  STALE_PIN: "A pin names a package that is no longer in the lockfile",
-  INCOMPLETE: "Install scripts could not be fully analysed for this package"
-}, KINDS = Object.keys(RULES), LEVEL2 = { high: "error", warn: "warning", info: "note" };
-function renderSarif(r) {
-  let results = r.findings.map((f) => {
-    let loc = findingLocation(f, r), uri = loc.segments.map((s) => encodeURIComponent(s).replace(/%40/g, "@")).join("/");
-    return {
-      ruleId: f.kind,
-      ruleIndex: KINDS.indexOf(f.kind),
-      level: LEVEL2[SEVERITY[f.kind]],
-      message: { text: sarifText(`${findingSubject(f)} — ${sanitizeText(f.detail)}`) },
-      locations: [{ physicalLocation: { artifactLocation: { uri }, region: { startLine: loc.line } } }],
-      partialFingerprints: { "scriptkitty/v1": findingFingerprint(f) }
-    };
-  }), sarif = {
-    $schema: "https://json.schemastore.org/sarif-2.1.0.json",
-    version: "2.1.0",
-    runs: [
-      {
-        tool: {
-          driver: {
-            name: "scriptkitty",
-            version: sanitizeText(r.tool.version, 40),
-            informationUri: "https://github.com/ahmadjehad2000/scriptkitty",
-            rules: KINDS.map((k) => ({
-              id: k,
-              shortDescription: { text: RULES[k] },
-              helpUri: HELP_URI,
-              defaultConfiguration: { level: LEVEL2[SEVERITY[k]] }
-            }))
-          }
-        },
-        results
-      }
-    ]
-  };
-  return JSON.stringify(sarif, null, 2) + `
-`;
-}
-
 // src/report/text.ts
 var RESET = "\x1B[0m", COLORS = {
   high: "\x1B[31m",
@@ -11466,6 +11007,40 @@ function renderText(r, o) {
   if (r.lockfiles.some((l) => l.pm === "deno"))
     lines.push(DENO_NOTE);
   return lines.map(guardLine).join(`
+`) + `
+`;
+}
+
+// src/report/markdown.ts
+var pinFileWarning = (req) => [
+  "> [!WARNING]",
+  `> ⚠️ **scriptkitty.lock.json changed in this ${req}.** Approvals live in that file, so this ${req} can approve its own install scripts. Review every changed pin, and require a code owner review for the file (CODEOWNERS).`
+];
+function renderMarkdown(r, o) {
+  let pinChanged = o?.pinFileChanged ?? r.meta?.pinFileChanged ?? !1, gitlab = o?.flavor === "gitlab", prose = (s, max) => gitlab ? codeSpan(s, max) : escapeMd(s, max), out = ["<!-- scriptkitty -->", ""];
+  if (pinChanged)
+    out.push(...pinFileWarning(gitlab ? "merge request" : "pull request"), "");
+  if (out.push(summaryLine(r, (x) => prose(x, 120)), ""), r.findings.length === 0)
+    out.push("No install-script findings.");
+  else
+    for (let f of r.findings) {
+      let subject = codeSpan(f.version !== void 0 ? `${f.name}@${f.version}` : f.name);
+      if (f.fromVersion !== void 0)
+        subject += ` (from ${codeSpan(f.fromVersion)})`;
+      let line = `- **${escapeMd(f.severity.toUpperCase())}** ${codeSpan(f.kind)} ${subject} — ${prose(f.detail)}`;
+      if (f.lockfile !== void 0) {
+        let loc = f.line !== void 0 ? `${f.lockfile}:${f.line}` : f.lockfile;
+        line += ` (${codeSpan(loc)})`;
+      }
+      out.push(line);
+    }
+  if (r.lockfiles.some((l) => l.pm === "yarn-classic"))
+    out.push("", escapeMd("note: Yarn 1 runs every install script; scriptkitty can report but not prevent them"));
+  if (r.lockfiles.some((l) => l.pm === "yarn-berry"))
+    out.push("", escapeMd(BERRY_NOTE));
+  if (r.lockfiles.some((l) => l.pm === "deno"))
+    out.push("", escapeMd(DENO_NOTE));
+  return out.join(`
 `) + `
 `;
 }
@@ -11738,374 +11313,6 @@ async function gitHeadSha(cwd) {
   return r.code === 0 && OID_RE.test(sha) ? sha : void 0;
 }
 
-// src/cli.ts
-function defaultIo() {
-  return {
-    stdout: (s) => {
-      process.stdout.write(s);
-    },
-    stderr: (s) => {
-      process.stderr.write(s);
-    },
-    cwd: process.cwd(),
-    env: process.env,
-    isTTY: process.stdout.isTTY === !0
-  };
-}
-var HELP = `scriptkitty ${VERSION}
-
-Usage: scriptkitty <command> [options]
-
-Commands:
-  check                 report new or changed install-time code in the lockfile
-  init                  pin the package manager's current approvals, list the rest as pending
-  approve <pkg...>      pin the current install-time code of these packages
-  revoke <pkg...>       remove the pins of these packages
-  explain <pkg>         show scripts, launched files, digests and pin status
-
-check options:
-  --base <ref>              compare against a git ref; in CI pass --base <base sha>. Its .npmrc and
-                            .yarnrc.yml configure the registry. Without a base, unapproved install
-                            scripts only warn (PENDING, not in the default --fail-on set)
-  --base-lockfile <path>    compare against a lockfile on disk; it has no base approvals, so
-                            package-manager approvals are ignored
-  --format text|json|sarif|gitlab  output format (default text)
-  --fail-on[=list]          exit 1 on these findings: changed,new,unverifiable,pending,incomplete,
-                            any, none (bare: changed,new,unverifiable); incomplete analysis exits 3
-  --lockfile <path>         analyse only this detected lockfile
-  --output <file>           write the report to a file instead of stdout
-  --deep                    download every registry tarball, ignoring script hints
-
-init options:
-  --deep                    download every registry tarball, ignoring script hints
-
-approve options:
-  --note <text>             record a note with the pin
-
-Common options:
-  --registry <url>          default registry (check, init, approve, explain)
-  --offline                 use only the local cache (check, init, approve, explain)
-  --version                 print the version
-  --help                    print this help
-
-Exit codes: 0 ok, 1 policy failure, 2 usage or configuration error, 3 incomplete under --fail-on.
-`, NET = { registry: "value", offline: "bool" }, COMMANDS = {
-  check: {
-    flags: {
-      ...NET,
-      base: "value",
-      "base-lockfile": "value",
-      format: "value",
-      "fail-on": "optional",
-      lockfile: "value",
-      output: "value",
-      deep: "bool"
-    },
-    min: 0,
-    max: 0
-  },
-  init: { flags: { ...NET, deep: "bool" }, min: 0, max: 0 },
-  approve: { flags: { ...NET, note: "value" }, min: 1, max: 1 / 0 },
-  revoke: { flags: {}, min: 1, max: 1 / 0 },
-  explain: { flags: { ...NET }, min: 1, max: 1 }
-}, has5 = (o, k) => Object.prototype.hasOwnProperty.call(o, k), q2 = (s) => sanitizeText(quoteClip(s)), t = (s) => sanitizeText(s);
-function parseArgs(cmd, argv) {
-  let spec = COMMANDS[cmd], flags = /* @__PURE__ */ new Map, positionals = [];
-  for (let i = 0;i < argv.length; i++) {
-    let a = argv[i];
-    if (a === "--") {
-      positionals.push(...argv.slice(i + 1));
-      break;
-    }
-    if (!a.startsWith("-") || a === "-") {
-      positionals.push(a);
-      continue;
-    }
-    let eq = a.indexOf("="), name = a.startsWith("--") ? a.slice(2, eq < 0 ? void 0 : eq) : "", kind = name !== "" && has5(spec.flags, name) ? spec.flags[name] : void 0;
-    if (kind === void 0)
-      throw new UsageError(`unknown option ${q2(eq < 0 ? a : a.slice(0, eq))} for ${cmd}`);
-    if (flags.has(name))
-      throw new UsageError(`--${name} given more than once`);
-    let value;
-    if (eq >= 0) {
-      if (kind === "bool")
-        throw new UsageError(`--${name} takes no value`);
-      value = a.slice(eq + 1);
-    } else if (kind === "bool")
-      value = !0;
-    else if (kind === "optional") {
-      let next = argv[i + 1];
-      value = next !== void 0 && !next.startsWith("-") ? (i++, next) : !0;
-    } else {
-      let next = argv[++i];
-      if (next === void 0)
-        throw new UsageError(`--${name} needs a value`);
-      value = next;
-    }
-    flags.set(name, value);
-  }
-  if (positionals.length < spec.min)
-    throw new UsageError(`${cmd} needs at least ${spec.min} package name`);
-  if (positionals.length > spec.max)
-    throw new UsageError(`unexpected argument ${q2(positionals[spec.max])} for ${cmd}`);
-  return { flags, positionals };
-}
-var str2 = (a, k) => {
-  let v = a.flags.get(k);
-  return typeof v === "string" ? v : void 0;
-}, bool = (a, k) => a.flags.get(k) === !0;
-function emit(write, lines) {
-  if (lines.length > 0)
-    write(lines.map(guardLine).join(`
-`) + `
-`);
-}
-async function machineConfig(io) {
-  let userNpmrc = await readUserNpmrc(io.cwd, io.env), { notHome } = userNpmrcFile(io.cwd, io.env);
-  return { env: io.env, ...userNpmrc !== void 0 ? { userNpmrc } : {}, ...notHome ? { userConfigNotHome: !0 } : {} };
-}
-async function makeClient(io, a, projectRead, deps) {
-  let override = str2(a, "registry"), cfg = await loadRegistryConfigFromDisk({ cwd: io.cwd, env: io.env, projectRead, ...override !== void 0 ? { override } : {} }), warn = [];
-  if (cfg.missingEnv.length > 0)
-    warn.push(`warning: auth env vars not set (their registry credentials are not sent): ${t(cfg.missingEnv.join(", "))}`);
-  if (cfg.ignoredEnv.length > 0)
-    warn.push(`warning: auth env var references ignored: ${t(cfg.ignoredEnv.join(", "))} (not allowlisted; list them in SCRIPTKITTY_AUTH_ENV)`);
-  return emit(io.stderr, warn), (deps.createClient ?? createRegistryClient)(cfg, { cache: createFsCache(defaultCacheDir(io.env)), offline: bool(a, "offline") });
-}
-function noMatch(what, name) {
-  let hint = name.lastIndexOf("@") > 0 ? "; pass the package name without a version" : "";
-  return new UsageError(`${what}: ${q2(name)}${hint}`);
-}
-async function atomicWrite(dir, name, text, label) {
-  let tmp = path7.join(dir, `.${name}.${randomBytes2(6).toString("hex")}.tmp`);
-  try {
-    await writeFile2(tmp, text, { mode: 420, flag: "wx" }), await rename2(tmp, path7.join(dir, name));
-  } catch (e) {
-    throw await rm2(tmp, { force: !0 }), new UsageError(`cannot write ${label}: ${errCode(e)}`);
-  }
-}
-var errCode = (e) => e.code ?? "error";
-async function baseLockfileReader(io, file, head, headExists, lockfile) {
-  let abs = path7.resolve(io.cwd, file), content;
-  try {
-    if ((await stat2(abs)).size > MAX_FILE_BYTES)
-      throw new UsageError(`--base-lockfile ${q2(file)} is too large`);
-    content = await readFile2(abs, "utf8");
-  } catch (e) {
-    if (e instanceof UsageError)
-      throw e;
-    throw new UsageError(`cannot read --base-lockfile ${q2(file)}: ${errCode(e)}`);
-  }
-  let names = (await detectLockfiles(head, headExists)).map((l) => l.path);
-  if (lockfile !== void 0)
-    names = names.filter((n) => n === lockfile);
-  if (names.length > 1)
-    throw new UsageError(`--base-lockfile is ambiguous with several lockfiles (${names.map(q2).join(", ")}); pass --lockfile`);
-  let detected = new Set(names);
-  return {
-    read: Object.assign(async (rel) => detected.has(rel) ? content : void 0, {
-      list: async (dir) => dir === "" ? names.map((name) => ({ name, kind: "file" })) : void 0
-    }),
-    exists: async (rel) => detected.has(rel)
-  };
-}
-async function check(io, a, deps) {
-  let format = str2(a, "format") ?? "text";
-  if (!["text", "json", "sarif", "gitlab"].includes(format))
-    throw new UsageError(`unknown format ${q2(format)}; expected text, json, sarif or gitlab`);
-  let failOn = parseFailOn(a.flags.get("fail-on")), baseRef = str2(a, "base"), baseFile = str2(a, "base-lockfile");
-  if (baseRef !== void 0 && baseFile !== void 0)
-    throw new UsageError("--base and --base-lockfile cannot be used together");
-  let lockfile = str2(a, "lockfile"), output = str2(a, "output"), outAbs = output === void 0 ? void 0 : path7.resolve(io.cwd, output);
-  if (output !== void 0 && outAbs !== void 0) {
-    if (!await stat2(path7.dirname(outAbs)).then((st) => st.isDirectory(), () => !1))
-      throw new UsageError(`cannot write --output ${q2(output)}: parent directory does not exist`);
-  }
-  let head = fsReader(io.cwd), headExists = fsExists(io.cwd), base, projectRead = head;
-  if (baseRef !== void 0)
-    base = gitReader(io.cwd, baseRef), projectRead = base.read;
-  else if (baseFile !== void 0)
-    base = await baseLockfileReader(io, baseFile, head, headExists, lockfile);
-  if (base === void 0 && failOn.size > 0 && !failOn.has("PENDING"))
-    emit(io.stderr, [
-      "note: no --base given, so unapproved install scripts are reported as PENDING, which this --fail-on does not fail on; in CI pass --base <base sha>"
-    ]);
-  let client = await makeClient(io, a, projectRead, deps), committed = base === void 0 ? void 0 : await gitHeadReader(io.cwd), report = await runCheck({
-    head,
-    headExists,
-    client,
-    machine: await machineConfig(io),
-    ...base !== void 0 ? { base: base.read, baseExists: base.exists } : {},
-    ...committed !== void 0 ? { headCommitted: committed.read } : {},
-    ...lockfile !== void 0 ? { lockfile } : {},
-    deep: bool(a, "deep")
-  });
-  deps.onReport?.(report);
-  let color = output === void 0 && io.isTTY === !0 && !io.env.NO_COLOR, text = format === "json" ? renderJson(report) : format === "sarif" ? renderSarif(report) : format === "gitlab" ? renderGitlab(report) : renderText(report, { color });
-  if (output === void 0 || outAbs === void 0)
-    io.stdout(text);
-  else
-    await atomicWrite(path7.dirname(outAbs), path7.basename(outAbs), text, `--output ${q2(output)}`);
-  return exitCode(report.findings, failOn);
-}
-var writePins = (io, pins) => atomicWrite(io.cwd, PIN_FILENAME, serializePins(pins), PIN_FILENAME), id = (a) => `${t(a.pkg.name)}@${t(a.pkg.version)}`, where = (a) => `${t(a.pkg.lockfile)}${a.pkg.line !== void 0 ? `:${a.pkg.line}` : ""}`;
-async function init(io, a, deps) {
-  let head = fsReader(io.cwd), client = await makeClient(io, a, head, deps), { pins, pending } = await runInit({ head, headExists: fsExists(io.cwd), client, now: /* @__PURE__ */ new Date, deep: bool(a, "deep"), machine: await machineConfig(io) });
-  await writePins(io, pins);
-  let nReg = Object.values(pins.registry).reduce((n, l) => n + l.length, 0), nSrc = Object.keys(pins.sources).length, reason = (p) => p.incomplete !== void 0 ? `incomplete: ${t(p.incomplete)}` : p.pkg.source !== "registry" ? `${p.pkg.source} source` : "install scripts, not approved";
-  return emit(io.stdout, [
-    `wrote ${PIN_FILENAME}: ${nReg} registry digest(s), ${nSrc} source pin(s)`,
-    pending.length === 0 ? "0 pending" : `${pending.length} pending:`,
-    ...pending.map((p) => `  ${id(p)} (${where(p)}) — ${reason(p)}`)
-  ]), 0;
-}
-async function approve(io, a, deps) {
-  let names = [...new Set(a.positionals)], note = str2(a, "note"), head = fsReader(io.cwd), client = await makeClient(io, a, head, deps), { analyzed, pins } = await analyzeNames({ head, headExists: fsExists(io.cwd), client, names, machine: await machineConfig(io) }), now = /* @__PURE__ */ new Date, next = pins, done = [];
-  for (let name of names) {
-    let entries = analyzed.filter((x) => x.pkg.name === name), broken = entries.find((x) => x.pkg.source === "registry" && x.incomplete !== void 0);
-    if (broken !== void 0)
-      throw new UsageError(`cannot analyse ${q2(`${name}@${broken.pkg.version}`)}: ${broken.incomplete}`);
-    let scripted = entries.filter((x) => x.pkg.source !== "registry" || x.fp !== void 0);
-    if (scripted.length === 0)
-      throw noMatch("not an install-script package", name);
-    for (let x of scripted)
-      next = addPin(next, x, now, note), done.push(x);
-  }
-  await writePins(io, next);
-  let warn = [], lines = /* @__PURE__ */ new Set;
-  for (let x of done) {
-    if (x.fp?.opaque === !0)
-      warn.push(`warning: ${id(x)}: launched files unknown; approving pins the whole tarball`);
-    lines.add(`approved ${id(x)} ${x.fp !== void 0 ? `digest ${x.fp.digest.slice(0, 12)}` : `${x.pkg.source} source`}`);
-  }
-  return emit(io.stderr, [...new Set(warn)]), emit(io.stdout, [...lines]), 0;
-}
-async function readPins(io) {
-  let text = await fsReader(io.cwd)(PIN_FILENAME);
-  return text === void 0 ? emptyPins() : parsePins(text);
-}
-async function revoke(io, a) {
-  let names = [...new Set(a.positionals)], pins = await readPins(io);
-  for (let name of names) {
-    if (!hasPin(pins, name))
-      throw noMatch("no pin for", name);
-    pins = revokePins(pins, name);
-  }
-  return await writePins(io, pins), emit(io.stdout, names.map((n) => `revoked ${t(n)}`)), 0;
-}
-var MAX_SCRIPT = 65536;
-function scriptBody(v) {
-  let shown = v.replace(/ {8,}/g, (m) => `[${m.length} spaces]`), body = sanitizeText(shown, MAX_SCRIPT);
-  return sanitizeText(shown, Number.MAX_SAFE_INTEGER).length > MAX_SCRIPT ? `${body} (truncated, ${v.length} chars)` : body;
-}
-function explainEntry(x, pins) {
-  let { pkg } = x, out = [`${id(x)} (${where(x)})`, `  source: ${pkg.source}`];
-  if (out.push(`  scripted: ${x.scripted === !0 ? "yes" : x.scripted === !1 ? "no" : "unknown"}`), x.incomplete !== void 0)
-    out.push(`  incomplete: ${t(x.incomplete)}`);
-  if (x.fp !== void 0) {
-    let scripts = Object.entries(x.fp.scripts);
-    out.push(scripts.length === 0 ? "  scripts: none" : "  scripts:");
-    for (let [k, v] of scripts)
-      out.push(`    ${t(k)}: ${scriptBody(v ?? "")}`);
-    let launched = Object.entries(x.fp.launched);
-    out.push(launched.length === 0 ? "  launched: none" : "  launched:");
-    for (let [p, h] of launched)
-      out.push(`    ${t(p)} ${h === "missing" ? "missing" : `sha256 ${t(h)}`}`);
-    out.push(`  digest: ${x.fp.digest}`, `  opaque: ${x.fp.opaque ? "yes" : "no"}`);
-  }
-  if (x.fallback !== void 0)
-    out.push(`  fallback: whole ${x.fallback} (${t(x.fallbackReason ?? "")})`);
-  if (x.manifestMismatch === !0)
-    out.push("  manifest mismatch: the registry manifest's install scripts differ from the tarball's");
-  let reg = has5(pins.registry, pkg.name) ? pins.registry[pkg.name] : void 0, src = has5(pins.sources, pkg.name) ? pins.sources[pkg.name] : void 0;
-  if (reg !== void 0) {
-    let status = x.fp === void 0 ? "no digest to compare" : isDigestPinned(pins, pkg.name, x.fp.digest) ? "digest approved" : "digest not approved";
-    out.push(`  pin: ${status}; approved digests:`);
-    for (let e of reg) {
-      let line = `    ${e.digest} firstVersion ${t(e.firstVersion)} approvedAt ${t(e.approvedAt)}`;
-      if (e.opaque === !0)
-        line += " opaque";
-      if (e.note !== void 0)
-        line += ` note ${q2(e.note)}`;
-      out.push(line);
-    }
-  }
-  if (src !== void 0)
-    out.push(`  pin: ${src.source} ${t(src.ref)} (${isSourcePinned(pins, pkg) ? "matches" : "does not match"})`);
-  if (reg === void 0 && src === void 0)
-    out.push("  pin: none");
-  return out;
-}
-async function explain(io, a, deps) {
-  let name = a.positionals[0], head = fsReader(io.cwd), client = await makeClient(io, a, head, deps), { analyzed, pins } = await analyzeNames({ head, headExists: fsExists(io.cwd), client, names: [name], machine: await machineConfig(io) });
-  if (analyzed.length === 0)
-    throw noMatch("not in the lockfile", name);
-  return emit(io.stdout, analyzed.flatMap((x) => explainEntry(x, pins))), 0;
-}
-var RUN = { check, init, approve, revoke, explain };
-async function dispatch(argv, io, deps) {
-  let first = argv[0];
-  if (first === "--version")
-    return io.stdout(`${VERSION}
-`), 0;
-  let end = argv.indexOf("--"), opts = end < 0 ? argv : argv.slice(0, end);
-  if (first === void 0 || opts.includes("--help") || opts.includes("-h"))
-    return io.stdout(HELP), 0;
-  if (!has5(COMMANDS, first))
-    throw new UsageError(`unknown command ${q2(first)}; see --help`);
-  let cmd = first;
-  return RUN[cmd](io, parseArgs(cmd, argv.slice(1)), deps);
-}
-async function main(argv, io = defaultIo(), deps = {}) {
-  try {
-    return await dispatch(argv, io, deps);
-  } catch (e) {
-    if (e instanceof UsageError || e instanceof LockfileError || e instanceof PinFileError)
-      emit(io.stderr, [`error: ${sanitizeText(e.message, 1000)}`]);
-    else if (io.stderr(`internal error
-`), io.env.SCRIPTKITTY_DEBUG === "1") {
-      let stack = e instanceof Error ? e.stack ?? e.message : String(e);
-      emit(io.stderr, stack.split(`
-`).map((l) => sanitizeText(l, 1000)));
-    }
-    return 2;
-  }
-}
-
-// src/report/markdown.ts
-var PIN_FILE_WARNING = [
-  "> [!WARNING]",
-  "> ⚠️ **scriptkitty.lock.json changed in this pull request.** Approvals live in that file, so this pull request can approve its own install scripts. Review every changed pin, and require a code owner review for the file (CODEOWNERS)."
-];
-function renderMarkdown(r, o) {
-  let pinChanged = o?.pinFileChanged ?? r.meta?.pinFileChanged ?? !1, out = ["<!-- scriptkitty -->", ""];
-  if (pinChanged)
-    out.push(...PIN_FILE_WARNING, "");
-  if (out.push(summaryLine(r, (x) => escapeMd(x, 120)), ""), r.findings.length === 0)
-    out.push("No install-script findings.");
-  else
-    for (let f of r.findings) {
-      let subject = codeSpan(f.version !== void 0 ? `${f.name}@${f.version}` : f.name);
-      if (f.fromVersion !== void 0)
-        subject += ` (from ${codeSpan(f.fromVersion)})`;
-      let line = `- **${escapeMd(f.severity.toUpperCase())}** ${codeSpan(f.kind)} ${subject} — ${escapeMd(f.detail)}`;
-      if (f.lockfile !== void 0) {
-        let loc = f.line !== void 0 ? `${f.lockfile}:${f.line}` : f.lockfile;
-        line += ` (${codeSpan(loc)})`;
-      }
-      out.push(line);
-    }
-  if (r.lockfiles.some((l) => l.pm === "yarn-classic"))
-    out.push("", escapeMd("note: Yarn 1 runs every install script; scriptkitty can report but not prevent them"));
-  if (r.lockfiles.some((l) => l.pm === "yarn-berry"))
-    out.push("", escapeMd(BERRY_NOTE));
-  if (r.lockfiles.some((l) => l.pm === "deno"))
-    out.push("", escapeMd(DENO_NOTE));
-  return out.join(`
-`) + `
-`;
-}
-
 // src/integrations/github.ts
 var COMMENT_MARKER = "<!-- scriptkitty -->", STATUS_CONTEXT = "scriptkitty", MAX_COMMENT_CHARS = 65000, OID_RE2 = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/, REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, PER_PAGE = 100, MAX_PAGES = 100, TIMEOUT_MS = 30000;
 
@@ -12270,6 +11477,1061 @@ function commentBody(r, o) {
   ].join(`
 `);
   return clampMarkdown(renderMarkdown(r, { pinFileChanged: o.pinFileChanged }), MAX_COMMENT_CHARS, footer.length) + footer;
+}
+
+// src/integrations/gitlab.ts
+var NOTE_MARKER = COMMENT_MARKER, MAX_NOTE_CHARS = 1e5, PER_PAGE2 = 100, MAX_PAGES2 = 100, TIMEOUT_MS2 = 30000, TOKEN_RE = /^[\x21-\x7e]+$/;
+
+class GitLabApiError extends Error {
+  status;
+  name = "GitLabApiError";
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
+var isObj7 = (x) => typeof x === "object" && x !== null && !Array.isArray(x), isId = (x) => typeof x === "number" && Number.isSafeInteger(x) && x > 0;
+function context(o) {
+  if (!TOKEN_RE.test(o.token))
+    throw new UsageError("SCRIPTKITTY_GITLAB_TOKEN is empty or contains characters a header cannot hold");
+  let base;
+  try {
+    base = new URL(o.api);
+  } catch {
+    throw new UsageError("invalid GitLab API URL (CI_API_V4_URL)");
+  }
+  if (base.protocol !== "https:" && base.protocol !== "http:" || base.username !== "" || base.password !== "" || base.search !== "" || base.hash !== "")
+    throw new UsageError("invalid GitLab API URL (CI_API_V4_URL): expected http(s)://host/api/v4 without credentials or query");
+  if (!/^[1-9][0-9]{0,18}$/.test(o.projectId))
+    throw new UsageError("invalid GitLab project id (CI_PROJECT_ID)");
+  if (!isId(o.mrIid))
+    throw new UsageError("invalid merge request iid (CI_MERGE_REQUEST_IID)");
+  return { origin: base.origin, basePath: base.pathname.replace(/\/+$/, ""), token: o.token, fetch: o.fetch ?? fetch };
+}
+var apiUrl = (c, path) => new URL(`${c.origin}${c.basePath}${path}`), insideApi = (c, u) => u.origin === c.origin && u.pathname.startsWith(`${c.basePath}/`);
+async function request2(c, method, route, url, body) {
+  if (!insideApi(c, url))
+    throw new GitLabApiError(`GitLab API ${method} ${route}: refusing a URL outside the API`, 0);
+  let res;
+  try {
+    res = await c.fetch(url, {
+      method,
+      headers: {
+        accept: "application/json",
+        "private-token": c.token,
+        "user-agent": "scriptkitty",
+        ...body !== void 0 ? { "content-type": "application/json" } : {}
+      },
+      ...body !== void 0 ? { body: JSON.stringify(body) } : {},
+      redirect: "error",
+      signal: AbortSignal.timeout(TIMEOUT_MS2)
+    });
+  } catch (e) {
+    throw new GitLabApiError(`GitLab API ${method} ${route} failed: ${e instanceof Error ? sanitizeText(e.name, 60) : "network error"}`, 0);
+  }
+  if (!res.ok)
+    throw await res.body?.cancel().catch(() => {
+      return;
+    }), new GitLabApiError(`GitLab API ${method} ${route} failed: HTTP ${res.status}`, res.status);
+  let text = await res.text();
+  if (text === "")
+    return { data: void 0, headers: res.headers };
+  try {
+    return { data: JSON.parse(text), headers: res.headers };
+  } catch {
+    throw new GitLabApiError(`GitLab API ${method} ${route} returned invalid JSON`, res.status);
+  }
+}
+function nextPage(c, route, current, headers) {
+  let xNext = headers.get("x-next-page");
+  if (xNext !== null) {
+    if (xNext.trim() === "")
+      return;
+    if (!/^[1-9][0-9]{0,6}$/.test(xNext.trim()))
+      throw new GitLabApiError(`GitLab API GET ${route} returned an invalid x-next-page header`, 200);
+    let u = new URL(current);
+    return u.searchParams.set("page", xNext.trim()), u;
+  }
+  let link = headers.get("link");
+  if (link === null)
+    return;
+  for (let part of link.split(",")) {
+    let m = /^\s*<([^>]*)>\s*;(.*)$/.exec(part);
+    if (m === null || !/(?:^|;)\s*rel="?next"?\s*(?:;|$)/.test(m[2]))
+      continue;
+    let u;
+    try {
+      u = new URL(m[1], current);
+    } catch {
+      throw new GitLabApiError(`GitLab API GET ${route} returned an invalid next-page link`, 200);
+    }
+    if (!insideApi(c, u) || u.pathname !== current.pathname)
+      throw new GitLabApiError(`GitLab API GET ${route} returned a next-page link outside the listing`, 200);
+    return u;
+  }
+  return;
+}
+async function findPaged2(c, route, first, stop) {
+  let url = first;
+  for (let page = 1;page <= MAX_PAGES2 && url !== void 0; page++) {
+    let { data, headers } = await request2(c, "GET", route, url);
+    if (!Array.isArray(data))
+      throw new GitLabApiError(`GitLab API GET ${route} returned a non-list`, 200);
+    let hit = data.find(stop);
+    if (hit !== void 0)
+      return hit;
+    if (data.length === 0)
+      return;
+    url = nextPage(c, route, url, headers);
+  }
+  return;
+}
+async function upsertMrNote(o) {
+  let c = context(o), me = (await request2(c, "GET", "current user", apiUrl(c, "/user"))).data, myId = isObj7(me) ? me.id : void 0;
+  if (!isId(myId))
+    throw new GitLabApiError("GitLab API GET current user returned no user id", 200);
+  let notesPath = `/projects/${o.projectId}/merge_requests/${o.mrIid}/notes`, list = apiUrl(c, notesPath);
+  for (let [k, v] of Object.entries({ sort: "asc", order_by: "created_at", per_page: String(PER_PAGE2), page: "1" }))
+    list.searchParams.set(k, v);
+  let found = await findPaged2(c, "list notes", list, (n) => isObj7(n) && n.system !== !0 && isId(n.id) && typeof n.body === "string" && n.body.startsWith(NOTE_MARKER) && isObj7(n.author) && n.author.id === myId);
+  if (isObj7(found) && isId(found.id))
+    try {
+      return await request2(c, "PUT", "update note", apiUrl(c, `${notesPath}/${found.id}`), { body: o.body }), "updated";
+    } catch (e) {
+      if (!(e instanceof GitLabApiError) || e.status !== 403 && e.status !== 404)
+        throw e;
+    }
+  return await request2(c, "POST", "create note", apiUrl(c, notesPath), { body: o.body }), "created";
+}
+function mrNoteBody(r, o) {
+  let md = renderMarkdown(r, { flavor: "gitlab", ...o.pinFileChanged !== void 0 ? { pinFileChanged: o.pinFileChanged } : {} });
+  return clampMarkdown(md, MAX_NOTE_CHARS);
+}
+
+// src/registry/cache.ts
+import { constants as fsConstants, mkdir, open as open2, rename, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join as join2 } from "node:path";
+import { randomBytes } from "node:crypto";
+function defaultCacheDir(env) {
+  let xdg = env.XDG_CACHE_HOME;
+  return xdg !== void 0 && xdg !== "" ? join2(xdg, "scriptkitty") : join2(homedir(), ".cache", "scriptkitty");
+}
+function createFsCache(dir, maxBytes = 209715200) {
+  return {
+    async get(key) {
+      let file = join2(dir, sha256Hex(key)), fh;
+      try {
+        let flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+        fh = await open2(file, flags);
+        let st = await fh.stat();
+        if (!st.isFile())
+          return;
+        if (st.size > maxBytes) {
+          await fh.close(), fh = void 0, await rm(file, { force: !0 });
+          return;
+        }
+        let buf = new Uint8Array(st.size), off = 0;
+        while (off < buf.length) {
+          let { bytesRead } = await fh.read(buf, off, buf.length - off, off);
+          if (bytesRead === 0)
+            return;
+          off += bytesRead;
+        }
+        return buf;
+      } catch {
+        return;
+      } finally {
+        await fh?.close().catch(() => {
+          return;
+        });
+      }
+    },
+    async put(key, data) {
+      await mkdir(dir, { recursive: !0, mode: 448 });
+      let final = join2(dir, sha256Hex(key)), tmp = `${final}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+      try {
+        await writeFile(tmp, data, { mode: 384 }), await rename(tmp, final);
+      } catch (e) {
+        throw await rm(tmp, { force: !0 }), e;
+      }
+    }
+  };
+}
+
+// src/registry/config.ts
+import { readFile, realpath as realpath2 } from "node:fs/promises";
+import { homedir as homedir2 } from "node:os";
+import { join as join3, resolve as resolve2, sep as sep2 } from "node:path";
+var DEFAULT_REGISTRY = "https://registry.npmjs.org/", ENV_REF = /\$\{([^}]*)\}/g, ENV_NAME = /^[A-Za-z0-9_]+$/, DEFAULT_ALLOWED_ENV = ["NPM_TOKEN", "NODE_AUTH_TOKEN", "NPM_AUTH_TOKEN", "YARN_NPM_AUTH_TOKEN"];
+function loadRegistryConfig(opts) {
+  let missing = /* @__PURE__ */ new Set, ignored = /* @__PURE__ */ new Set, allowed = new Set(DEFAULT_ALLOWED_ENV);
+  for (let n of (opts.env.SCRIPTKITTY_AUTH_ENV ?? "").split(",")) {
+    let t = n.trim();
+    if (ENV_NAME.test(t))
+      allowed.add(t);
+  }
+  let expand = (raw) => {
+    let ok = !0, out = raw.replace(ENV_REF, (_m, name) => {
+      if (!ENV_NAME.test(name)) {
+        let base = /^([A-Za-z0-9_]+)(:?[-+?=].*)?$/.exec(name);
+        if (base?.[1] !== void 0)
+          ignored.add(base[1]);
+        return ok = !1, "";
+      }
+      if (!allowed.has(name))
+        return ignored.add(name), ok = !1, "";
+      let v = opts.env[name];
+      if (v === void 0 || v === "")
+        return missing.add(name), ok = !1, "";
+      return v;
+    });
+    return ok && !out.includes("${") ? out : void 0;
+  }, npmrcSources = (opts.files.npmrc ?? []).map((t) => parseNpmrc(t, expand)), yarn = opts.files.yarnrc === void 0 ? emptySource() : parseYarnrc(opts.files.yarnrc, expand), project = npmrcSources[0], users = npmrcSources.slice(1), envRegistry = normalizeRegistry(opts.env.NPM_CONFIG_REGISTRY ?? opts.env.npm_config_registry), defaultRegistry = normalizeRegistry(opts.override) ?? envRegistry ?? project?.registry ?? yarn.registry ?? users.find((s) => s.registry !== void 0)?.registry ?? DEFAULT_REGISTRY, scoped = /* @__PURE__ */ new Map;
+  for (let s of [...project ? [project] : [], yarn, ...users])
+    for (let [scope, url] of s.scopes)
+      if (!scoped.has(scope))
+        scoped.set(scope, url);
+  let creds = /* @__PURE__ */ new Map;
+  for (let s of [...project ? [project] : [], yarn, ...users])
+    for (let [key, c] of s.creds) {
+      let have = creds.get(key) ?? {};
+      for (let f of ["token", "auth", "username", "password", "ident"])
+        if (have[f] === void 0 && c[f] !== void 0)
+          have[f] = c[f];
+      creds.set(key, have);
+    }
+  let httpHosts = /* @__PURE__ */ new Set;
+  for (let r of [defaultRegistry, ...scoped.values()]) {
+    let u = new URL(r);
+    if (u.protocol === "http:")
+      httpHosts.add(`${u.hostname}:${u.port || "80"}`);
+  }
+  let config = {
+    registryFor(name) {
+      if (name.startsWith("@")) {
+        let slash = name.indexOf("/"), scope = slash === -1 ? name : name.slice(0, slash), hit = scoped.get(scope);
+        if (hit !== void 0)
+          return hit;
+      }
+      return defaultRegistry;
+    },
+    authHeaderFor(url) {
+      let u;
+      try {
+        u = new URL(url);
+      } catch {
+        return;
+      }
+      if (u.protocol !== "https:" && u.protocol !== "http:")
+        return;
+      if (u.username !== "" || u.password !== "")
+        return;
+      let reqPath = u.pathname.endsWith("/") ? u.pathname : `${u.pathname}/`, best;
+      for (let [key, cred] of creds) {
+        let k = parseKey(key);
+        if (k.hostname !== u.hostname)
+          continue;
+        let reqScheme = u.protocol === "https:" ? "https" : "http";
+        if (k.scheme !== void 0 && k.scheme !== reqScheme)
+          continue;
+        if ((k.port ?? defaultPort(reqScheme)) !== (u.port || defaultPort(reqScheme)))
+          continue;
+        if (reqScheme === "http" && k.scheme !== "http" && !httpHosts.has(`${u.hostname}:${u.port || "80"}`))
+          continue;
+        if (!reqPath.startsWith(k.path))
+          continue;
+        if (best === void 0 || k.path.length > best.len)
+          best = { len: k.path.length, cred };
+      }
+      return best === void 0 ? void 0 : headerFor(best.cred);
+    },
+    missingEnv: [...missing].sort(),
+    ignoredEnv: [...ignored].sort()
+  };
+  return Object.defineProperty(config, "toString", { value: () => "[RegistryConfig]", enumerable: !1 }), config;
+}
+var realOr = (p) => realpath2(p).catch(() => resolve2(p)), nonEmpty2 = (s) => s === void 0 || s === "" ? void 0 : s;
+async function isInside(file, dir) {
+  let [f, d] = await Promise.all([realOr(file), realOr(dir)]);
+  return f === d || f.startsWith(d.endsWith(sep2) ? d : d + sep2);
+}
+function userNpmrcFile(cwd, env) {
+  let home = nonEmpty2(env.HOME) ?? nonEmpty2(env.USERPROFILE) ?? homedir2(), homeFile = home === "" ? void 0 : join3(home, ".npmrc"), custom = nonEmpty2(env.NPM_CONFIG_USERCONFIG) ?? nonEmpty2(env.npm_config_userconfig);
+  if (custom === void 0)
+    return { file: homeFile, notHome: !1 };
+  let file = custom === "~" || custom.startsWith("~/") ? join3(home, custom.slice(1)) : resolve2(cwd, custom);
+  return { file, notHome: homeFile === void 0 || resolve2(file) !== resolve2(homeFile) };
+}
+async function readUserNpmrc(cwd, env) {
+  let { file } = userNpmrcFile(cwd, env);
+  if (file === void 0)
+    return;
+  if (await isInside(file, cwd))
+    return;
+  try {
+    return await readFile(file, "utf8");
+  } catch (e) {
+    let code = e.code;
+    if (code === "ENOENT" || code === "ENOTDIR")
+      return;
+    throw new UsageError(`cannot read the user npm config: ${code ?? "error"}`);
+  }
+}
+async function loadRegistryConfigFromDisk(o) {
+  let [project, yarnrc, user] = await Promise.all([
+    o.projectRead(".npmrc"),
+    o.projectRead(".yarnrc.yml"),
+    readUserNpmrc(o.cwd, o.env)
+  ]), npmrc = [project ?? "", ...user !== void 0 ? [user] : []];
+  return loadRegistryConfig({
+    files: { npmrc, ...yarnrc !== void 0 ? { yarnrc } : {} },
+    env: o.env,
+    ...o.override !== void 0 ? { override: o.override } : {}
+  });
+}
+function emptySource() {
+  return { scopes: /* @__PURE__ */ new Map, creds: /* @__PURE__ */ new Map };
+}
+function headerFor(c) {
+  if (c.token !== void 0 && c.token !== "")
+    return `Bearer ${c.token}`;
+  if (c.auth !== void 0 && c.auth !== "")
+    return `Basic ${c.auth}`;
+  if (c.ident !== void 0 && c.ident !== "")
+    return `Basic ${Buffer.from(c.ident).toString("base64")}`;
+  if (c.username !== void 0 && c.password !== void 0) {
+    let pw = Buffer.from(c.password, "base64").toString("utf8");
+    return `Basic ${Buffer.from(`${c.username}:${pw}`).toString("base64")}`;
+  }
+  return;
+}
+function normalizeRegistry(raw) {
+  if (raw === void 0)
+    return;
+  let t = raw.trim();
+  if (t === "")
+    return;
+  let u;
+  try {
+    u = new URL(t);
+  } catch {
+    return;
+  }
+  if (u.protocol !== "https:" && u.protocol !== "http:")
+    return;
+  if (u.username !== "" || u.password !== "")
+    return;
+  let s = u.href;
+  return s.endsWith("/") ? s : `${s}/`;
+}
+function defaultPort(scheme) {
+  return scheme === "https" ? "443" : "80";
+}
+function credKey(raw) {
+  let t = raw.trim(), m = /^(?:(https?):)?\/\/([^/?#]*)(\/[^?#]*)?$/i.exec(t);
+  if (m === null || m[2] === void 0 || m[2].includes("@"))
+    return;
+  let scheme = m[1]?.toLowerCase() ?? "", port = /:(\d+)$/.exec(m[2])?.[1] ?? "", u;
+  try {
+    u = new URL(`https://${m[2]}${m[3] ?? "/"}`);
+  } catch {
+    return;
+  }
+  if (u.hostname === "")
+    return;
+  let path = u.pathname.endsWith("/") ? u.pathname : `${u.pathname}/`;
+  return `${scheme}	${u.hostname}	${port}	${path}`;
+}
+function parseKey(key) {
+  let [scheme = "", hostname = "", port = "", path = "/"] = key.split("\t"), out = { hostname, path };
+  if (scheme === "http" || scheme === "https")
+    out.scheme = scheme;
+  if (port !== "")
+    out.port = port;
+  return out;
+}
+function stripInlineComment(v) {
+  let quote = "";
+  for (let i = 0;i < v.length; i++) {
+    let ch = v[i];
+    if (quote !== "") {
+      if (ch === quote)
+        quote = "";
+    } else if (ch === '"' || ch === "'")
+      quote = ch;
+    else if ((ch === "#" || ch === ";") && i > 0 && /\s/.test(v[i - 1]))
+      return v.slice(0, i).trimEnd();
+  }
+  return v;
+}
+function unquote(v) {
+  if (v.length >= 2 && (v[0] === '"' && v.endsWith('"') || v[0] === "'" && v.endsWith("'")))
+    return v.slice(1, -1);
+  return v;
+}
+function parseNpmrc(text, expand) {
+  let s = emptySource();
+  for (let line of text.split(/\r?\n/)) {
+    let t = line.trim();
+    if (t === "" || t.startsWith("#") || t.startsWith(";"))
+      continue;
+    let eq = t.indexOf("=");
+    if (eq <= 0)
+      continue;
+    let key = t.slice(0, eq).trim(), value = expand(unquote(stripInlineComment(t.slice(eq + 1).trim())));
+    if (value === void 0)
+      continue;
+    if (key === "registry") {
+      let r = normalizeRegistry(value);
+      if (r !== void 0)
+        s.registry = r;
+    } else if (key.startsWith("@") && key.endsWith(":registry")) {
+      let r = normalizeRegistry(value);
+      if (r !== void 0)
+        s.scopes.set(key.slice(0, -9), r);
+    } else if (key.startsWith("//")) {
+      let colon = key.lastIndexOf(":");
+      if (colon <= 1)
+        continue;
+      let field = key.slice(colon + 1), k = credKey(key.slice(0, colon));
+      if (k === void 0)
+        continue;
+      let cred = s.creds.get(k) ?? {};
+      if (field === "_authToken")
+        cred.token = value;
+      else if (field === "_auth")
+        cred.auth = value;
+      else if (field === "username")
+        cred.username = value;
+      else if (field === "_password")
+        cred.password = value;
+      else
+        continue;
+      s.creds.set(k, cred);
+    }
+  }
+  return s;
+}
+function isRecord3(v) {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+function str(v) {
+  return typeof v === "string" ? v : void 0;
+}
+function parseYarnrc(text, expand) {
+  let s = emptySource(), doc;
+  try {
+    doc = $parse(text, { maxAliasCount: 0, logLevel: "silent" });
+  } catch {
+    return s;
+  }
+  if (!isRecord3(doc))
+    return s;
+  let addCred = (url, c) => {
+    if (url === void 0)
+      return;
+    let k = credKey(url);
+    if (k === void 0)
+      return;
+    let cred = s.creds.get(k) ?? {}, tok = str(c.npmAuthToken), ident = str(c.npmAuthIdent), t = tok === void 0 ? void 0 : expand(tok), i = ident === void 0 ? void 0 : expand(ident);
+    if (t !== void 0)
+      cred.token = t;
+    if (i !== void 0)
+      cred.ident = i;
+    s.creds.set(k, cred);
+  }, rawServer = str(doc.npmRegistryServer), server = rawServer === void 0 ? void 0 : normalizeRegistry(expand(rawServer));
+  if (server !== void 0)
+    s.registry = server;
+  addCred(server ?? DEFAULT_REGISTRY, doc);
+  let scopes = doc.npmScopes;
+  if (isRecord3(scopes))
+    for (let [scope, v] of Object.entries(scopes)) {
+      if (!isRecord3(v))
+        continue;
+      let raw = str(v.npmRegistryServer), url = raw === void 0 ? void 0 : normalizeRegistry(expand(raw));
+      if (url !== void 0)
+        s.scopes.set(`@${scope}`, url);
+      addCred(url ?? server ?? DEFAULT_REGISTRY, v);
+    }
+  let regs = doc.npmRegistries;
+  if (isRecord3(regs)) {
+    for (let [url, v] of Object.entries(regs))
+      if (isRecord3(v))
+        addCred(url, v);
+  }
+  return s;
+}
+
+// src/report/location.ts
+var SCHEME_OR_DRIVE_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+function safeSegments(p) {
+  let posix = p.replace(/\\/g, "/");
+  if (posix.startsWith("/") || SCHEME_OR_DRIVE_RE.test(posix))
+    return;
+  let parts = posix.split("/").filter((s) => s !== "" && s !== ".");
+  if (parts.length === 0 || parts.includes(".."))
+    return;
+  return parts;
+}
+function findingLocation(f, r) {
+  let own = f.kind === "STALE_PIN" || f.lockfile === void 0 ? void 0 : safeSegments(f.lockfile), first = f.kind !== "STALE_PIN" && r.lockfiles[0] !== void 0 ? safeSegments(r.lockfiles[0].path) : void 0, segs = own ?? first ?? [PIN_FILENAME], line = own !== void 0 && f.line !== void 0 && Number.isInteger(f.line) && f.line >= 1 ? f.line : 1;
+  return { segments: segs.map((s) => sanitizeText(s, 200)), line };
+}
+function findingFingerprint(f, extra) {
+  let path = f.lockfile === void 0 ? "" : safeSegments(f.lockfile)?.join("/") ?? f.lockfile, parts = [f.kind, f.name, f.version ?? null, path];
+  if (extra !== void 0)
+    parts.push(extra);
+  return sha256Hex(canonicalJson(parts));
+}
+function sarifText(s) {
+  return s.replace(/[\\[\]]/g, (c) => `\\${c}`).replace(/[{}]/g, (c) => c + c);
+}
+function defang(s) {
+  return s.replace(/[[\]<>]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+function findingSubject(f) {
+  return `${sanitizeText(f.kind)} ${sanitizeText(f.name, 120)}${f.version !== void 0 ? `@${sanitizeText(f.version, 120)}` : ""}`;
+}
+
+// src/report/gitlab.ts
+var LEVEL = { high: "critical", warn: "minor", info: "info" };
+function renderGitlab(r) {
+  let seen = /* @__PURE__ */ new Map, out = r.findings.map((f) => {
+    let fingerprint = findingFingerprint(f), n = seen.get(fingerprint) ?? 0;
+    if (seen.set(fingerprint, n + 1), n > 0)
+      fingerprint = findingFingerprint(f, n);
+    let loc = findingLocation(f, r);
+    return {
+      description: defang(`${findingSubject(f)}: ${sanitizeText(f.detail)}`),
+      check_name: f.kind,
+      fingerprint,
+      severity: LEVEL[SEVERITY[f.kind]],
+      location: { path: loc.segments.join("/"), lines: { begin: loc.line } }
+    };
+  });
+  return JSON.stringify(out, null, 2) + `
+`;
+}
+
+// src/report/json.ts
+function renderJson(r) {
+  return JSON.stringify(r, null, 2) + `
+`;
+}
+
+// src/report/sarif.ts
+var HELP_URI = "https://github.com/ahmadjehad2000/scriptkitty#what-it-flags-on-every-pr", RULES = {
+  CHANGED_APPROVED: "An approved package's install-time code changed",
+  NEW_SCRIPTED: "A new dependency brings an install script",
+  UNVERIFIABLE: "git / tarball / file / patched source, or a fetch scriptkitty can't vouch for",
+  PENDING: "Scripted package that nobody has reviewed yet",
+  PM_APPROVED_UNPINNED: "The package manager approves this install script but no scriptkitty pin covers it",
+  STALE_PIN: "A pin names a package that is no longer in the lockfile",
+  INCOMPLETE: "Install scripts could not be fully analysed for this package"
+}, KINDS = Object.keys(RULES), LEVEL2 = { high: "error", warn: "warning", info: "note" };
+function renderSarif(r) {
+  let results = r.findings.map((f) => {
+    let loc = findingLocation(f, r), uri = loc.segments.map((s) => encodeURIComponent(s).replace(/%40/g, "@")).join("/");
+    return {
+      ruleId: f.kind,
+      ruleIndex: KINDS.indexOf(f.kind),
+      level: LEVEL2[SEVERITY[f.kind]],
+      message: { text: sarifText(`${findingSubject(f)} — ${sanitizeText(f.detail)}`) },
+      locations: [{ physicalLocation: { artifactLocation: { uri }, region: { startLine: loc.line } } }],
+      partialFingerprints: { "scriptkitty/v1": findingFingerprint(f) }
+    };
+  }), sarif = {
+    $schema: "https://json.schemastore.org/sarif-2.1.0.json",
+    version: "2.1.0",
+    runs: [
+      {
+        tool: {
+          driver: {
+            name: "scriptkitty",
+            version: sanitizeText(r.tool.version, 40),
+            informationUri: "https://github.com/ahmadjehad2000/scriptkitty",
+            rules: KINDS.map((k) => ({
+              id: k,
+              shortDescription: { text: RULES[k] },
+              helpUri: HELP_URI,
+              defaultConfiguration: { level: LEVEL2[SEVERITY[k]] }
+            }))
+          }
+        },
+        results
+      }
+    ]
+  };
+  return JSON.stringify(sarif, null, 2) + `
+`;
+}
+
+// src/report/validate.ts
+var PMS = ["npm", "pnpm", "yarn-classic", "yarn-berry", "bun", "deno"], SEVERITIES = ["high", "warn", "info"], SUMMARY_KEYS = ["deps", "scripted", "changed", "new", "unverifiable", "pending", "incomplete"];
+function q2(s) {
+  let c = s.length > 60 ? `${s.slice(0, 59)}…` : s;
+  return JSON.stringify(c);
+}
+function fail(path, msg) {
+  throw new UsageError(`invalid report at ${path}: ${msg}`);
+}
+function obj(x, path) {
+  if (typeof x !== "object" || x === null || Array.isArray(x))
+    fail(path, "expected object");
+  return x;
+}
+function keys(o, path, required, optional = []) {
+  for (let k of Object.keys(o))
+    if (!required.includes(k) && !optional.includes(k))
+      fail(path, `unknown key ${q2(k)}`);
+  for (let k of required)
+    if (!Object.prototype.hasOwnProperty.call(o, k))
+      fail(path, `missing key ${q2(k)}`);
+}
+function str2(v, path) {
+  if (typeof v !== "string")
+    fail(path, "expected string");
+  return v;
+}
+function count(v, path) {
+  if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 0)
+    fail(path, "expected non-negative integer");
+  return v;
+}
+function validateReport(x) {
+  let top = obj(x, "report");
+  if (keys(top, "report", ["schemaVersion", "tool", "lockfiles", "summary", "findings"], ["meta"]), top.schemaVersion !== 1)
+    fail("report.schemaVersion", "expected 1");
+  let tool = obj(top.tool, "report.tool");
+  if (keys(tool, "report.tool", ["name", "version"]), tool.name !== "scriptkitty")
+    fail("report.tool.name", 'expected "scriptkitty"');
+  if (str2(tool.version, "report.tool.version"), !Array.isArray(top.lockfiles))
+    fail("report.lockfiles", "expected array");
+  top.lockfiles.forEach((l, i) => {
+    let p = `report.lockfiles[${i}]`, lo = obj(l, p);
+    if (keys(lo, p, ["path", "pm"]), str2(lo.path, `${p}.path`), !PMS.includes(lo.pm))
+      fail(`${p}.pm`, "unknown package manager");
+  });
+  let sum = obj(top.summary, "report.summary");
+  keys(sum, "report.summary", SUMMARY_KEYS);
+  for (let k of SUMMARY_KEYS)
+    count(sum[k], `report.summary.${k}`);
+  if (!Array.isArray(top.findings))
+    fail("report.findings", "expected array");
+  if (top.findings.forEach((f, i) => {
+    let p = `report.findings[${i}]`, fo = obj(f, p);
+    if (keys(fo, p, ["kind", "severity", "name", "detail"], ["version", "fromVersion", "lockfile", "line", "digest", "opaque"]), typeof fo.kind !== "string" || !Object.prototype.hasOwnProperty.call(SEVERITY, fo.kind))
+      fail(`${p}.kind`, "unknown finding kind");
+    if (!SEVERITIES.includes(fo.severity))
+      fail(`${p}.severity`, "unknown severity");
+    if (fo.severity !== SEVERITY[fo.kind])
+      fail(`${p}.severity`, "does not match kind");
+    str2(fo.name, `${p}.name`), str2(fo.detail, `${p}.detail`);
+    for (let k of ["version", "fromVersion", "lockfile", "digest"])
+      if (fo[k] !== void 0)
+        str2(fo[k], `${p}.${k}`);
+    if (fo.line !== void 0 && (typeof fo.line !== "number" || !Number.isSafeInteger(fo.line) || fo.line < 1))
+      fail(`${p}.line`, "expected positive integer");
+    if (fo.opaque !== void 0 && typeof fo.opaque !== "boolean")
+      fail(`${p}.opaque`, "expected boolean");
+  }), top.meta !== void 0) {
+    let m = obj(top.meta, "report.meta");
+    if (keys(m, "report.meta", [], ["pinFileChanged"]), m.pinFileChanged !== void 0 && typeof m.pinFileChanged !== "boolean")
+      fail("report.meta.pinFileChanged", "expected boolean");
+  }
+  return top;
+}
+
+// src/cli.ts
+function defaultIo() {
+  return {
+    stdout: (s) => {
+      process.stdout.write(s);
+    },
+    stderr: (s) => {
+      process.stderr.write(s);
+    },
+    cwd: process.cwd(),
+    env: process.env,
+    isTTY: process.stdout.isTTY === !0
+  };
+}
+var HELP = `scriptkitty ${VERSION}
+
+Usage: scriptkitty <command> [options]
+
+Commands:
+  check                 report new or changed install-time code in the lockfile
+  init                  pin the package manager's current approvals, list the rest as pending
+  approve <pkg...>      pin the current install-time code of these packages
+  revoke <pkg...>       remove the pins of these packages
+  explain <pkg>         show scripts, launched files, digests and pin status
+  gitlab-note           create or update the merge request note in GitLab CI (needs
+                        SCRIPTKITTY_GITLAB_TOKEN; without it, prints a notice and exits 0)
+
+check options:
+  --base <ref>              compare against a git ref; in CI pass --base <base sha>. Its .npmrc and
+                            .yarnrc.yml configure the registry. Without a base, unapproved install
+                            scripts only warn (PENDING, not in the default --fail-on set)
+  --base-lockfile <path>    compare against a lockfile on disk; it has no base approvals, so
+                            package-manager approvals are ignored
+  --format text|json|sarif|gitlab  output format (default text)
+  --fail-on[=list]          exit 1 on these findings: changed,new,unverifiable,pending,incomplete,
+                            any, none (bare: changed,new,unverifiable); incomplete analysis exits 3
+  --lockfile <path>         analyse only this detected lockfile
+  --output <file>           write the report to a file instead of stdout
+  --deep                    download every registry tarball, ignoring script hints
+
+init options:
+  --deep                    download every registry tarball, ignoring script hints
+
+gitlab-note options:
+  --report <file>           a report written by check --format json
+                            (reads CI_API_V4_URL, CI_PROJECT_ID, CI_MERGE_REQUEST_IID)
+
+approve options:
+  --note <text>             record a note with the pin
+
+Common options:
+  --registry <url>          default registry (check, init, approve, explain)
+  --offline                 use only the local cache (check, init, approve, explain)
+  --version                 print the version
+  --help                    print this help
+
+Exit codes: 0 ok, 1 policy failure, 2 usage or configuration error, 3 incomplete under --fail-on.
+`, NET = { registry: "value", offline: "bool" }, COMMANDS = {
+  check: {
+    flags: {
+      ...NET,
+      base: "value",
+      "base-lockfile": "value",
+      format: "value",
+      "fail-on": "optional",
+      lockfile: "value",
+      output: "value",
+      deep: "bool"
+    },
+    min: 0,
+    max: 0
+  },
+  init: { flags: { ...NET, deep: "bool" }, min: 0, max: 0 },
+  approve: { flags: { ...NET, note: "value" }, min: 1, max: 1 / 0 },
+  revoke: { flags: {}, min: 1, max: 1 / 0 },
+  explain: { flags: { ...NET }, min: 1, max: 1 },
+  "gitlab-note": { flags: { report: "value" }, min: 0, max: 0 }
+}, has5 = (o, k) => Object.prototype.hasOwnProperty.call(o, k), q3 = (s) => sanitizeText(quoteClip(s)), t = (s) => sanitizeText(s);
+function parseArgs(cmd, argv) {
+  let spec = COMMANDS[cmd], flags = /* @__PURE__ */ new Map, positionals = [];
+  for (let i = 0;i < argv.length; i++) {
+    let a = argv[i];
+    if (a === "--") {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
+    if (!a.startsWith("-") || a === "-") {
+      positionals.push(a);
+      continue;
+    }
+    let eq = a.indexOf("="), name = a.startsWith("--") ? a.slice(2, eq < 0 ? void 0 : eq) : "", kind = name !== "" && has5(spec.flags, name) ? spec.flags[name] : void 0;
+    if (kind === void 0)
+      throw new UsageError(`unknown option ${q3(eq < 0 ? a : a.slice(0, eq))} for ${cmd}`);
+    if (flags.has(name))
+      throw new UsageError(`--${name} given more than once`);
+    let value;
+    if (eq >= 0) {
+      if (kind === "bool")
+        throw new UsageError(`--${name} takes no value`);
+      value = a.slice(eq + 1);
+    } else if (kind === "bool")
+      value = !0;
+    else if (kind === "optional") {
+      let next = argv[i + 1];
+      value = next !== void 0 && !next.startsWith("-") ? (i++, next) : !0;
+    } else {
+      let next = argv[++i];
+      if (next === void 0)
+        throw new UsageError(`--${name} needs a value`);
+      value = next;
+    }
+    flags.set(name, value);
+  }
+  if (positionals.length < spec.min)
+    throw new UsageError(`${cmd} needs at least ${spec.min} package name`);
+  if (positionals.length > spec.max)
+    throw new UsageError(`unexpected argument ${q3(positionals[spec.max])} for ${cmd}`);
+  return { flags, positionals };
+}
+var str3 = (a, k) => {
+  let v = a.flags.get(k);
+  return typeof v === "string" ? v : void 0;
+}, bool = (a, k) => a.flags.get(k) === !0;
+function emit(write, lines) {
+  if (lines.length > 0)
+    write(lines.map(guardLine).join(`
+`) + `
+`);
+}
+async function machineConfig(io) {
+  let userNpmrc = await readUserNpmrc(io.cwd, io.env), { notHome } = userNpmrcFile(io.cwd, io.env);
+  return { env: io.env, ...userNpmrc !== void 0 ? { userNpmrc } : {}, ...notHome ? { userConfigNotHome: !0 } : {} };
+}
+async function makeClient(io, a, projectRead, deps) {
+  let override = str3(a, "registry"), cfg = await loadRegistryConfigFromDisk({ cwd: io.cwd, env: io.env, projectRead, ...override !== void 0 ? { override } : {} }), warn = [];
+  if (cfg.missingEnv.length > 0)
+    warn.push(`warning: auth env vars not set (their registry credentials are not sent): ${t(cfg.missingEnv.join(", "))}`);
+  if (cfg.ignoredEnv.length > 0)
+    warn.push(`warning: auth env var references ignored: ${t(cfg.ignoredEnv.join(", "))} (not allowlisted; list them in SCRIPTKITTY_AUTH_ENV)`);
+  return emit(io.stderr, warn), (deps.createClient ?? createRegistryClient)(cfg, { cache: createFsCache(defaultCacheDir(io.env)), offline: bool(a, "offline") });
+}
+function noMatch(what, name) {
+  let hint = name.lastIndexOf("@") > 0 ? "; pass the package name without a version" : "";
+  return new UsageError(`${what}: ${q3(name)}${hint}`);
+}
+async function atomicWrite(dir, name, text, label) {
+  let tmp = path7.join(dir, `.${name}.${randomBytes2(6).toString("hex")}.tmp`);
+  try {
+    await writeFile2(tmp, text, { mode: 420, flag: "wx" }), await rename2(tmp, path7.join(dir, name));
+  } catch (e) {
+    throw await rm2(tmp, { force: !0 }), new UsageError(`cannot write ${label}: ${errCode(e)}`);
+  }
+}
+var errCode = (e) => e.code ?? "error";
+async function baseLockfileReader(io, file, head, headExists, lockfile) {
+  let abs = path7.resolve(io.cwd, file), content;
+  try {
+    if ((await stat2(abs)).size > MAX_FILE_BYTES)
+      throw new UsageError(`--base-lockfile ${q3(file)} is too large`);
+    content = await readFile2(abs, "utf8");
+  } catch (e) {
+    if (e instanceof UsageError)
+      throw e;
+    throw new UsageError(`cannot read --base-lockfile ${q3(file)}: ${errCode(e)}`);
+  }
+  let names = (await detectLockfiles(head, headExists)).map((l) => l.path);
+  if (lockfile !== void 0)
+    names = names.filter((n) => n === lockfile);
+  if (names.length > 1)
+    throw new UsageError(`--base-lockfile is ambiguous with several lockfiles (${names.map(q3).join(", ")}); pass --lockfile`);
+  let detected = new Set(names);
+  return {
+    read: Object.assign(async (rel) => detected.has(rel) ? content : void 0, {
+      list: async (dir) => dir === "" ? names.map((name) => ({ name, kind: "file" })) : void 0
+    }),
+    exists: async (rel) => detected.has(rel)
+  };
+}
+async function check(io, a, deps) {
+  let format = str3(a, "format") ?? "text";
+  if (!["text", "json", "sarif", "gitlab"].includes(format))
+    throw new UsageError(`unknown format ${q3(format)}; expected text, json, sarif or gitlab`);
+  let failOn = parseFailOn(a.flags.get("fail-on")), baseRef = str3(a, "base"), baseFile = str3(a, "base-lockfile");
+  if (baseRef !== void 0 && baseFile !== void 0)
+    throw new UsageError("--base and --base-lockfile cannot be used together");
+  let lockfile = str3(a, "lockfile"), output = str3(a, "output"), outAbs = output === void 0 ? void 0 : path7.resolve(io.cwd, output);
+  if (output !== void 0 && outAbs !== void 0) {
+    if (!await stat2(path7.dirname(outAbs)).then((st) => st.isDirectory(), () => !1))
+      throw new UsageError(`cannot write --output ${q3(output)}: parent directory does not exist`);
+  }
+  let head = fsReader(io.cwd), headExists = fsExists(io.cwd), base, projectRead = head;
+  if (baseRef !== void 0)
+    base = gitReader(io.cwd, baseRef), projectRead = base.read;
+  else if (baseFile !== void 0)
+    base = await baseLockfileReader(io, baseFile, head, headExists, lockfile);
+  if (base === void 0 && failOn.size > 0 && !failOn.has("PENDING"))
+    emit(io.stderr, [
+      "note: no --base given, so unapproved install scripts are reported as PENDING, which this --fail-on does not fail on; in CI pass --base <base sha>"
+    ]);
+  let client = await makeClient(io, a, projectRead, deps), committed = base === void 0 ? void 0 : await gitHeadReader(io.cwd), report = await runCheck({
+    head,
+    headExists,
+    client,
+    machine: await machineConfig(io),
+    ...base !== void 0 ? { base: base.read, baseExists: base.exists } : {},
+    ...committed !== void 0 ? { headCommitted: committed.read } : {},
+    ...lockfile !== void 0 ? { lockfile } : {},
+    deep: bool(a, "deep")
+  });
+  deps.onReport?.(report);
+  let color = output === void 0 && io.isTTY === !0 && !io.env.NO_COLOR, text = format === "json" ? renderJson(report) : format === "sarif" ? renderSarif(report) : format === "gitlab" ? renderGitlab(report) : renderText(report, { color });
+  if (output === void 0 || outAbs === void 0)
+    io.stdout(text);
+  else
+    await atomicWrite(path7.dirname(outAbs), path7.basename(outAbs), text, `--output ${q3(output)}`);
+  return exitCode(report.findings, failOn);
+}
+var writePins = (io, pins) => atomicWrite(io.cwd, PIN_FILENAME, serializePins(pins), PIN_FILENAME), id = (a) => `${t(a.pkg.name)}@${t(a.pkg.version)}`, where = (a) => `${t(a.pkg.lockfile)}${a.pkg.line !== void 0 ? `:${a.pkg.line}` : ""}`;
+async function init(io, a, deps) {
+  let head = fsReader(io.cwd), client = await makeClient(io, a, head, deps), { pins, pending } = await runInit({ head, headExists: fsExists(io.cwd), client, now: /* @__PURE__ */ new Date, deep: bool(a, "deep"), machine: await machineConfig(io) });
+  await writePins(io, pins);
+  let nReg = Object.values(pins.registry).reduce((n, l) => n + l.length, 0), nSrc = Object.keys(pins.sources).length, reason = (p) => p.incomplete !== void 0 ? `incomplete: ${t(p.incomplete)}` : p.pkg.source !== "registry" ? `${p.pkg.source} source` : "install scripts, not approved";
+  return emit(io.stdout, [
+    `wrote ${PIN_FILENAME}: ${nReg} registry digest(s), ${nSrc} source pin(s)`,
+    pending.length === 0 ? "0 pending" : `${pending.length} pending:`,
+    ...pending.map((p) => `  ${id(p)} (${where(p)}) — ${reason(p)}`)
+  ]), 0;
+}
+async function approve(io, a, deps) {
+  let names = [...new Set(a.positionals)], note = str3(a, "note"), head = fsReader(io.cwd), client = await makeClient(io, a, head, deps), { analyzed, pins } = await analyzeNames({ head, headExists: fsExists(io.cwd), client, names, machine: await machineConfig(io) }), now = /* @__PURE__ */ new Date, next = pins, done = [];
+  for (let name of names) {
+    let entries = analyzed.filter((x) => x.pkg.name === name), broken = entries.find((x) => x.pkg.source === "registry" && x.incomplete !== void 0);
+    if (broken !== void 0)
+      throw new UsageError(`cannot analyse ${q3(`${name}@${broken.pkg.version}`)}: ${broken.incomplete}`);
+    let scripted = entries.filter((x) => x.pkg.source !== "registry" || x.fp !== void 0);
+    if (scripted.length === 0)
+      throw noMatch("not an install-script package", name);
+    for (let x of scripted)
+      next = addPin(next, x, now, note), done.push(x);
+  }
+  await writePins(io, next);
+  let warn = [], lines = /* @__PURE__ */ new Set;
+  for (let x of done) {
+    if (x.fp?.opaque === !0)
+      warn.push(`warning: ${id(x)}: launched files unknown; approving pins the whole tarball`);
+    lines.add(`approved ${id(x)} ${x.fp !== void 0 ? `digest ${x.fp.digest.slice(0, 12)}` : `${x.pkg.source} source`}`);
+  }
+  return emit(io.stderr, [...new Set(warn)]), emit(io.stdout, [...lines]), 0;
+}
+async function readPins(io) {
+  let text = await fsReader(io.cwd)(PIN_FILENAME);
+  return text === void 0 ? emptyPins() : parsePins(text);
+}
+async function revoke(io, a) {
+  let names = [...new Set(a.positionals)], pins = await readPins(io);
+  for (let name of names) {
+    if (!hasPin(pins, name))
+      throw noMatch("no pin for", name);
+    pins = revokePins(pins, name);
+  }
+  return await writePins(io, pins), emit(io.stdout, names.map((n) => `revoked ${t(n)}`)), 0;
+}
+var MAX_SCRIPT = 65536;
+function scriptBody(v) {
+  let shown = v.replace(/ {8,}/g, (m) => `[${m.length} spaces]`), body = sanitizeText(shown, MAX_SCRIPT);
+  return sanitizeText(shown, Number.MAX_SAFE_INTEGER).length > MAX_SCRIPT ? `${body} (truncated, ${v.length} chars)` : body;
+}
+function explainEntry(x, pins) {
+  let { pkg } = x, out = [`${id(x)} (${where(x)})`, `  source: ${pkg.source}`];
+  if (out.push(`  scripted: ${x.scripted === !0 ? "yes" : x.scripted === !1 ? "no" : "unknown"}`), x.incomplete !== void 0)
+    out.push(`  incomplete: ${t(x.incomplete)}`);
+  if (x.fp !== void 0) {
+    let scripts = Object.entries(x.fp.scripts);
+    out.push(scripts.length === 0 ? "  scripts: none" : "  scripts:");
+    for (let [k, v] of scripts)
+      out.push(`    ${t(k)}: ${scriptBody(v ?? "")}`);
+    let launched = Object.entries(x.fp.launched);
+    out.push(launched.length === 0 ? "  launched: none" : "  launched:");
+    for (let [p, h] of launched)
+      out.push(`    ${t(p)} ${h === "missing" ? "missing" : `sha256 ${t(h)}`}`);
+    out.push(`  digest: ${x.fp.digest}`, `  opaque: ${x.fp.opaque ? "yes" : "no"}`);
+  }
+  if (x.fallback !== void 0)
+    out.push(`  fallback: whole ${x.fallback} (${t(x.fallbackReason ?? "")})`);
+  if (x.manifestMismatch === !0)
+    out.push("  manifest mismatch: the registry manifest's install scripts differ from the tarball's");
+  let reg = has5(pins.registry, pkg.name) ? pins.registry[pkg.name] : void 0, src = has5(pins.sources, pkg.name) ? pins.sources[pkg.name] : void 0;
+  if (reg !== void 0) {
+    let status = x.fp === void 0 ? "no digest to compare" : isDigestPinned(pins, pkg.name, x.fp.digest) ? "digest approved" : "digest not approved";
+    out.push(`  pin: ${status}; approved digests:`);
+    for (let e of reg) {
+      let line = `    ${e.digest} firstVersion ${t(e.firstVersion)} approvedAt ${t(e.approvedAt)}`;
+      if (e.opaque === !0)
+        line += " opaque";
+      if (e.note !== void 0)
+        line += ` note ${q3(e.note)}`;
+      out.push(line);
+    }
+  }
+  if (src !== void 0)
+    out.push(`  pin: ${src.source} ${t(src.ref)} (${isSourcePinned(pins, pkg) ? "matches" : "does not match"})`);
+  if (reg === void 0 && src === void 0)
+    out.push("  pin: none");
+  return out;
+}
+async function explain(io, a, deps) {
+  let name = a.positionals[0], head = fsReader(io.cwd), client = await makeClient(io, a, head, deps), { analyzed, pins } = await analyzeNames({ head, headExists: fsExists(io.cwd), client, names: [name], machine: await machineConfig(io) });
+  if (analyzed.length === 0)
+    throw noMatch("not in the lockfile", name);
+  return emit(io.stdout, analyzed.flatMap((x) => explainEntry(x, pins))), 0;
+}
+async function gitlabNote(io, a, deps) {
+  let file = str3(a, "report");
+  if (file === void 0)
+    throw new UsageError("gitlab-note needs --report <file> (written by check --format json)");
+  let token = io.env.SCRIPTKITTY_GITLAB_TOKEN;
+  if (token === void 0 || token === "")
+    return emit(io.stdout, ["skipping MR note: SCRIPTKITTY_GITLAB_TOKEN is not set (the Code Quality report still shows the findings)"]), 0;
+  let iid = io.env.CI_MERGE_REQUEST_IID;
+  if (iid === void 0 || iid === "")
+    return emit(io.stdout, ["skipping MR note: not a merge request pipeline (CI_MERGE_REQUEST_IID is not set)"]), 0;
+  let api = io.env.CI_API_V4_URL, projectId = io.env.CI_PROJECT_ID;
+  if (api === void 0 || api === "")
+    throw new UsageError("gitlab-note needs CI_API_V4_URL");
+  if (projectId === void 0 || projectId === "")
+    throw new UsageError("gitlab-note needs CI_PROJECT_ID");
+  let abs = path7.resolve(io.cwd, file), text;
+  try {
+    if ((await stat2(abs)).size > MAX_FILE_BYTES)
+      throw new UsageError(`--report ${q3(file)} is too large`);
+    text = await readFile2(abs, "utf8");
+  } catch (e) {
+    if (e instanceof UsageError)
+      throw e;
+    throw new UsageError(`cannot read --report ${q3(file)}: ${errCode(e)}`);
+  }
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new UsageError(`--report ${q3(file)} is not valid JSON`);
+  }
+  let report = validateReport(json), base = io.env.CI_MERGE_REQUEST_DIFF_BASE_SHA, pinChanged = base === void 0 || base === "" ? void 0 : await pinFileChanged(io.cwd, base).catch(() => {
+    return;
+  }), result = await upsertMrNote({
+    api,
+    projectId,
+    mrIid: /^[1-9][0-9]{0,15}$/.test(iid) ? Number(iid) : 0,
+    token,
+    body: mrNoteBody(report, pinChanged !== void 0 ? { pinFileChanged: pinChanged } : {}),
+    ...deps.fetch !== void 0 ? { fetch: deps.fetch } : {}
+  });
+  return emit(io.stdout, [`${result} MR note`]), 0;
+}
+var RUN = {
+  check,
+  init,
+  approve,
+  revoke,
+  explain,
+  "gitlab-note": gitlabNote
+};
+async function dispatch(argv, io, deps) {
+  let first = argv[0];
+  if (first === "--version")
+    return io.stdout(`${VERSION}
+`), 0;
+  let end = argv.indexOf("--"), opts = end < 0 ? argv : argv.slice(0, end);
+  if (first === void 0 || opts.includes("--help") || opts.includes("-h"))
+    return io.stdout(HELP), 0;
+  if (!has5(COMMANDS, first))
+    throw new UsageError(`unknown command ${q3(first)}; see --help`);
+  let cmd = first;
+  return RUN[cmd](io, parseArgs(cmd, argv.slice(1)), deps);
+}
+async function main(argv, io = defaultIo(), deps = {}) {
+  try {
+    return await dispatch(argv, io, deps);
+  } catch (e) {
+    if (e instanceof UsageError || e instanceof LockfileError || e instanceof PinFileError || e instanceof GitLabApiError)
+      emit(io.stderr, [`error: ${sanitizeText(e.message, 1000)}`]);
+    else if (io.stderr(`internal error
+`), io.env.SCRIPTKITTY_DEBUG === "1") {
+      let stack = e instanceof Error ? e.stack ?? e.message : String(e);
+      emit(io.stderr, stack.split(`
+`).map((l) => sanitizeText(l, 1000)));
+    }
+    return 2;
+  }
 }
 
 // action/src/main.ts

@@ -27,6 +27,8 @@ import {
   type PinFile,
 } from './core/pins.js';
 import { exitCode, parseFailOn } from './core/policy.js';
+import { pinFileChanged } from './integrations/github.js';
+import { GitLabApiError, mrNoteBody, upsertMrNote } from './integrations/gitlab.js';
 import { detectLockfiles } from './lockfiles/detect.js';
 import { LockfileError } from './lockfiles/types.js';
 import { defaultCacheDir, createFsCache } from './registry/cache.js';
@@ -38,6 +40,7 @@ import { renderJson } from './report/json.js';
 import { renderSarif } from './report/sarif.js';
 import { sanitizeText } from './report/sanitize.js';
 import { guardLine, renderText } from './report/text.js';
+import { validateReport } from './report/validate.js';
 import { fsExists, fsReader, MAX_FILE_BYTES, type ReadFile } from './util/fsread.js';
 import { gitHeadReader, gitReader } from './util/git.js';
 import { quoteClip } from './util/lines.js';
@@ -58,6 +61,8 @@ export interface Deps {
   createClient?: (cfg: RegistryConfig, opts: ClientOptions) => RegistryClient;
   /** Receives the report of a `check` before it is rendered (the GitHub Action builds its outputs from it). */
   onReport?: (report: Report) => void;
+  /** fetch for the GitLab API (gitlab-note); defaults to the global fetch. */
+  fetch?: typeof fetch;
 }
 
 export function defaultIo(): Io {
@@ -84,6 +89,8 @@ Commands:
   approve <pkg...>      pin the current install-time code of these packages
   revoke <pkg...>       remove the pins of these packages
   explain <pkg>         show scripts, launched files, digests and pin status
+  gitlab-note           create or update the merge request note in GitLab CI (needs
+                        SCRIPTKITTY_GITLAB_TOKEN; without it, prints a notice and exits 0)
 
 check options:
   --base <ref>              compare against a git ref; in CI pass --base <base sha>. Its .npmrc and
@@ -101,6 +108,10 @@ check options:
 init options:
   --deep                    download every registry tarball, ignoring script hints
 
+gitlab-note options:
+  --report <file>           a report written by check --format json
+                            (reads CI_API_V4_URL, CI_PROJECT_ID, CI_MERGE_REQUEST_IID)
+
 approve options:
   --note <text>             record a note with the pin
 
@@ -114,7 +125,7 @@ Exit codes: 0 ok, 1 policy failure, 2 usage or configuration error, 3 incomplete
 `;
 
 type Kind = 'value' | 'bool' | 'optional';
-type Command = 'check' | 'init' | 'approve' | 'revoke' | 'explain';
+type Command = 'check' | 'init' | 'approve' | 'revoke' | 'explain' | 'gitlab-note';
 
 const NET: Record<string, Kind> = { registry: 'value', offline: 'bool' };
 const COMMANDS: Record<Command, { flags: Record<string, Kind>; min: number; max: number }> = {
@@ -136,6 +147,7 @@ const COMMANDS: Record<Command, { flags: Record<string, Kind>; min: number; max:
   approve: { flags: { ...NET, note: 'value' }, min: 1, max: Infinity },
   revoke: { flags: {}, min: 1, max: Infinity },
   explain: { flags: { ...NET }, min: 1, max: 1 },
+  'gitlab-note': { flags: { report: 'value' }, min: 0, max: 0 },
 };
 
 const has = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
@@ -479,7 +491,67 @@ async function explain(io: Io, a: Args, deps: Deps): Promise<number> {
   return 0;
 }
 
-const RUN: Record<Command, (io: Io, a: Args, deps: Deps) => Promise<number>> = { check, init, approve, revoke, explain };
+/**
+ * Post the report as the merge request note (GitLab CI). Without a token, or outside a merge request pipeline, it
+ * prints why it skipped and exits 0: the Code Quality report is the default output (R95).
+ */
+async function gitlabNote(io: Io, a: Args, deps: Deps): Promise<number> {
+  const file = str(a, 'report');
+  if (file === undefined) throw new UsageError('gitlab-note needs --report <file> (written by check --format json)');
+  const token = io.env['SCRIPTKITTY_GITLAB_TOKEN'];
+  if (token === undefined || token === '') {
+    emit(io.stdout, ['skipping MR note: SCRIPTKITTY_GITLAB_TOKEN is not set (the Code Quality report still shows the findings)']);
+    return 0;
+  }
+  const iid = io.env['CI_MERGE_REQUEST_IID'];
+  if (iid === undefined || iid === '') {
+    emit(io.stdout, ['skipping MR note: not a merge request pipeline (CI_MERGE_REQUEST_IID is not set)']);
+    return 0;
+  }
+  const api = io.env['CI_API_V4_URL'];
+  const projectId = io.env['CI_PROJECT_ID'];
+  if (api === undefined || api === '') throw new UsageError('gitlab-note needs CI_API_V4_URL');
+  if (projectId === undefined || projectId === '') throw new UsageError('gitlab-note needs CI_PROJECT_ID');
+
+  const abs = path.resolve(io.cwd, file);
+  let text: string;
+  try {
+    if ((await stat(abs)).size > MAX_FILE_BYTES) throw new UsageError(`--report ${q(file)} is too large`);
+    text = await readFile(abs, 'utf8');
+  } catch (e) {
+    if (e instanceof UsageError) throw e;
+    throw new UsageError(`cannot read --report ${q(file)}: ${errCode(e)}`);
+  }
+  let json: unknown;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new UsageError(`--report ${q(file)} is not valid JSON`);
+  }
+  const report = validateReport(json);
+  // As in the GitHub comment, the pin-file warning is computed from git against the merge request base.
+  const base = io.env['CI_MERGE_REQUEST_DIFF_BASE_SHA'];
+  const pinChanged = base === undefined || base === '' ? undefined : await pinFileChanged(io.cwd, base).catch(() => undefined);
+  const result = await upsertMrNote({
+    api,
+    projectId,
+    mrIid: /^[1-9][0-9]{0,15}$/.test(iid) ? Number(iid) : 0,
+    token,
+    body: mrNoteBody(report, pinChanged !== undefined ? { pinFileChanged: pinChanged } : {}),
+    ...(deps.fetch !== undefined ? { fetch: deps.fetch } : {}),
+  });
+  emit(io.stdout, [`${result} MR note`]);
+  return 0;
+}
+
+const RUN: Record<Command, (io: Io, a: Args, deps: Deps) => Promise<number>> = {
+  check,
+  init,
+  approve,
+  revoke,
+  explain,
+  'gitlab-note': gitlabNote,
+};
 
 async function dispatch(argv: string[], io: Io, deps: Deps): Promise<number> {
   const first = argv[0];
@@ -502,7 +574,7 @@ export async function main(argv: string[], io: Io = defaultIo(), deps: Deps = {}
   try {
     return await dispatch(argv, io, deps);
   } catch (e) {
-    if (e instanceof UsageError || e instanceof LockfileError || e instanceof PinFileError) {
+    if (e instanceof UsageError || e instanceof LockfileError || e instanceof PinFileError || e instanceof GitLabApiError) {
       emit(io.stderr, [`error: ${sanitizeText(e.message, 1000)}`]);
     } else {
       io.stderr('internal error\n');

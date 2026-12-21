@@ -1,0 +1,71 @@
+# scriptkitty: report new or changed npm install scripts on every merge request. See docs/gitlab.md.
+#
+#   include:
+#     - remote: https://raw.githubusercontent.com/ahmadjehad2000/scriptkitty/<commit-sha>/ci/gitlab/scriptkitty.gitlab-ci.yml
+#   scriptkitty:
+#     variables:
+#       SCRIPTKITTY_VERSION: "0.1.0"
+#       SCRIPTKITTY_SHA256: "<sha256 of scriptkitty-linux-x64 for that version>"
+#
+# Required: SCRIPTKITTY_SHA256. Optional: SCRIPTKITTY_FAIL_ON (a --fail-on list; makes the job blocking) and
+# SCRIPTKITTY_GITLAB_TOKEN (posts a merge request note; read the trust model in docs/gitlab.md first).
+# The job never installs packages or runs package code. A merge request pipeline runs the merge request's own
+# .gitlab-ci.yml, so this job's result is not a tamper-proof merge gate on its own.
+scriptkitty:
+  stage: .pre
+  image: buildpack-deps:bookworm-scm@sha256:f72a59dae9cb6862c944362ab93ec2d99cda8d2b8dbbabfb4b0b8a2ae832ebae
+  variables:
+    GIT_DEPTH: "0"
+    SCRIPTKITTY_VERSION: "0.1.0"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $SCRIPTKITTY_FAIL_ON
+      allow_failure: false
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      allow_failure: true
+  script:
+    - |
+      set -eu
+      if [ -z "${SCRIPTKITTY_SHA256:-}" ]; then
+        echo "scriptkitty: SCRIPTKITTY_SHA256 is not set, so the downloaded binary cannot be verified." >&2
+        echo "Set it to the scriptkitty-linux-x64 line of SHA256SUMS in release v${SCRIPTKITTY_VERSION}, after checking that file with: gh attestation verify SHA256SUMS --repo ahmadjehad2000/scriptkitty (see docs/gitlab.md)." >&2
+        exit 2
+      fi
+      case "$SCRIPTKITTY_SHA256" in
+        *[!0123456789abcdef]*) echo "scriptkitty: SCRIPTKITTY_SHA256 must be 64 lowercase hex characters." >&2; exit 2 ;;
+      esac
+      if [ "${#SCRIPTKITTY_SHA256}" -ne 64 ]; then
+        echo "scriptkitty: SCRIPTKITTY_SHA256 must be 64 lowercase hex characters." >&2
+        exit 2
+      fi
+      case "$SCRIPTKITTY_VERSION" in
+        "" | *[!0-9A-Za-z.+-]*) echo "scriptkitty: SCRIPTKITTY_VERSION must be a version such as 0.1.0." >&2; exit 2 ;;
+      esac
+      SK_DIR="$(mktemp -d)"
+      curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 \
+        --output "$SK_DIR/scriptkitty-linux-x64" \
+        "https://github.com/ahmadjehad2000/scriptkitty/releases/download/v${SCRIPTKITTY_VERSION}/scriptkitty-linux-x64"
+      (cd "$SK_DIR" && echo "$SCRIPTKITTY_SHA256  scriptkitty-linux-x64" | sha256sum -c -)
+      chmod 0755 "$SK_DIR/scriptkitty-linux-x64"
+      SK="$SK_DIR/scriptkitty-linux-x64"
+      cd "$CI_PROJECT_DIR"
+      # Paths the checkout planted where the artifact globs look are removed (a symlink itself, not its target).
+      rm -rf -- "$CI_PROJECT_DIR"/.scriptkitty.*
+      OUT="$(mktemp -d "$CI_PROJECT_DIR/.scriptkitty.XXXXXX")"
+      set --
+      if [ -n "${SCRIPTKITTY_FAIL_ON:-}" ]; then set -- "--fail-on=$SCRIPTKITTY_FAIL_ON"; fi
+      status=0
+      "$SK" check --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --format gitlab --output "$OUT/gl-code-quality-report.json" "$@" || status="$?"
+      json=0
+      "$SK" check --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --format json --output "$OUT/scriptkitty-report.json" || json="$?"
+      if [ -f "$OUT/scriptkitty-report.json" ]; then
+        "$SK" gitlab-note --report "$OUT/scriptkitty-report.json" || echo "scriptkitty: the merge request note was not posted (see above)." >&2
+      fi
+      if [ "$status" -eq 0 ]; then status="$json"; fi
+      exit "$status"
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - .scriptkitty.*/scriptkitty-report.json
+    reports:
+      codequality: .scriptkitty.*/gl-code-quality-report.json

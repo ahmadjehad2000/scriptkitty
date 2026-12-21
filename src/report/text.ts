@@ -34,6 +34,13 @@ function findingLine(f: Finding, color: boolean): string {
   return `${head} ${subject} — ${sanitizeText(f.detail)}`;
 }
 
+/**
+ * R53: Yarn Berry builds every third-party package unless enableScripts is false (its default only since 4.14,
+ * and `yarn install` re-enables it for older lockfiles), so its approvals count only under enableScripts: false.
+ */
+export const BERRY_NOTE =
+  'note: Yarn Berry may run every install script unless .yarnrc.yml sets enableScripts: false; scriptkitty can report but not prevent them';
+
 /** R29: a line a CI runner would read as a workflow command (`::`, `##[`) is prefixed with `> `. */
 export function guardLine(line: string): string {
   return line.startsWith('::') || line.startsWith('##[') ? `> ${line}` : line;
@@ -43,6 +50,9 @@ export function renderText(r: Report, o: { color: boolean }): string {
   const lines = [summaryLine(r), ...r.findings.map((f) => findingLine(f, o.color))];
   if (r.lockfiles.some((l) => l.pm === 'yarn-classic')) {
     lines.push('note: Yarn 1 runs every install script; scriptkitty can report but not prevent them');
+  }
+  if (r.lockfiles.some((l) => l.pm === 'yarn-berry')) {
+    lines.push(BERRY_NOTE);
   }
   return lines.map(guardLine).join('\n') + '\n';
 }

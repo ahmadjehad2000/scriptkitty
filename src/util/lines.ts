@@ -136,3 +136,26 @@ function readYamlKey(s: string, start: number, eol: number): string | undefined 
   }
   return undefined;
 }
+
+/**
+ * One linear, regex-free pass: 1-based line of every top-level key of a block-style YAML mapping (a key at
+ * column 0, plain or quoted, single-line). First occurrence wins; cosmetic like yamlSectionKeyLines.
+ */
+export function yamlTopKeyLines(content: string): Map<string, number> {
+  const out = new Map<string, number>();
+  const n = content.length;
+  let line = 0;
+  let i = content.charCodeAt(0) === 0xfeff ? 1 : 0;
+  while (i < n) {
+    let eol = content.indexOf('\n', i);
+    if (eol < 0) eol = n;
+    line++;
+    const c = content[i];
+    if (i < eol && c !== ' ' && c !== '\t' && c !== '#' && c !== '\r') {
+      const key = readYamlKey(content, i, eol);
+      if (key !== undefined && !out.has(key)) out.set(key, line);
+    }
+    i = eol + 1;
+  }
+  return out;
+}

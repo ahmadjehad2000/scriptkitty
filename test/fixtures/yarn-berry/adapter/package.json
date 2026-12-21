@@ -1,0 +1,19 @@
+{
+  "name": "@kitty-fixture/root",
+  "version": "0.0.0",
+  "private": true,
+  "packageManager": "yarn@4.19.0",
+  "workspaces": ["packages/*"],
+  "dependencies": {
+    "@kitty-fixture/a": "^1.0.0",
+    "@kitty-fixture/ws": "workspace:^"
+  },
+  "dependenciesMeta": {
+    "@kitty-fixture/a": { "built": true },
+    "@kitty-fixture/b@2.1.0": { "built": true },
+    "@kitty-fixture/c": { "built": true },
+    "@kitty-fixture/c@3.0.0": { "built": false },
+    "@kitty-fixture/http": { "built": "true" },
+    "@kitty-fixture/git": { "unplugged": true }
+  }
+}

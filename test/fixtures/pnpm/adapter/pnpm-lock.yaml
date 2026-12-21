@@ -1,0 +1,104 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      '@kitty-fixture/a':
+        specifier: 1.0.0
+        version: 1.0.0
+      '@kitty-fixture/b':
+        specifier: 1.0.0
+        version: 1.0.0(@kitty-fixture/c@1.0.0)
+      '@kitty-fixture/c':
+        specifier: 1.0.0
+        version: 1.0.0
+      '@kitty-fixture/d':
+        specifier: 1.0.0
+        version: 1.0.0(@kitty-fixture/c@1.0.0)
+      '@kitty-fixture/filedep':
+        specifier: file:./local/filedep
+        version: file:local/filedep
+      '@kitty-fixture/linkdep':
+        specifier: link:./local/linkdep
+        version: link:local/linkdep
+      '@kitty-fixture/tarballdep':
+        specifier: http://127.0.0.1:36135/-/a-1.0.0.tgz
+        version: '@kitty-fixture/a@http://127.0.0.1:36135/-/a-1.0.0.tgz'
+      '@kitty-fixture/gitdep':
+        specifier: github:kitty-fixture/gitdep
+        version: https://codeload.github.com/kitty-fixture/gitdep/tar.gz/0123456789ABCDEF0123456789abcdef01234567
+      plain:
+        specifier: 2.0.0
+        version: 2.0.0
+
+  packages/ws:
+    dependencies:
+      '@kitty-fixture/c':
+        specifier: 1.0.0
+        version: 1.0.0
+
+packages:
+
+  '@kitty-fixture/a@1.0.0':
+    resolution: {integrity: sha512-UJi+mx6V8MzxhkiWdTFE0YNVstNMQ2PBZET3RJe8kjeaqO7kP8mGNnHWG9RgF8Tpuco5w9cUE9TXdn/EN9IuOQ==, tarball: http://127.0.0.1:36135/-/a-1.0.0.tgz}
+    requiresBuild: true
+
+  '@kitty-fixture/a@http://127.0.0.1:36135/-/a-1.0.0.tgz':
+    resolution: {integrity: sha512-UJi+mx6V8MzxhkiWdTFE0YNVstNMQ2PBZET3RJe8kjeaqO7kP8mGNnHWG9RgF8Tpuco5w9cUE9TXdn/EN9IuOQ==, tarball: http://127.0.0.1:36135/-/a-1.0.0.tgz}
+    version: 1.0.0
+
+  '@kitty-fixture/b@1.0.0':
+    resolution: {integrity: sha512-BmC14zA0nJftC4+4nz6/bp/+LtE/duBaQS8HNAopHBqyqaPmKcHQbsZnCEY9bB/EIb5ERxS3Y0UsShLrzfsVQQ==, tarball: http://127.0.0.1:36135/-/b-1.0.0.tgz}
+    peerDependencies:
+      '@kitty-fixture/c': ^1.0.0
+
+  '@kitty-fixture/c@1.0.0':
+    resolution: {integrity: sha512-RGwbPCcZORraDpnhhgK407dwreM1XBlR8Kk3qYkiMUHWyZ7OX0MBFTu21k45cdrymy1uMfnYY/yPEXprvuIsOA==}
+
+  '@kitty-fixture/d@1.0.0':
+    resolution: {integrity: sha512-0Thq9aACw3RNoWS9A/tTMs4IJL3DvOarj7TdBgysnzDcUzBg54LJW6HwNAcYobNQSie+H0tj6OoH5pDBK/uQ9w==}
+
+  '@kitty-fixture/filedep@file:local/filedep':
+    resolution: {directory: local/filedep, type: directory}
+
+  '@kitty-fixture/gitdep@https://codeload.github.com/kitty-fixture/gitdep/tar.gz/0123456789ABCDEF0123456789abcdef01234567':
+    resolution: {tarball: https://codeload.github.com/kitty-fixture/gitdep/tar.gz/0123456789ABCDEF0123456789abcdef01234567}
+    version: 0.1.0
+
+  '@kitty-fixture/gitdep2@git+https://github.com/kitty-fixture/gitdep2.git#0123456789abcdef0123456789abcdef01234567':
+    resolution: {commit: 0123456789abcdef0123456789abcdef01234567, repo: https://github.com/kitty-fixture/gitdep2.git, type: git}
+    version: 0.2.0
+
+  plain@2.0.0:
+    resolution: {integrity: sha512-mUDBMXf69ZUtl4tNUv8f2F7YRLnCKsN3n5DyIfbOsIqkjWVwOpOKdRRiC+nqyV+JwvayP3OaUcsE/mRCLxO89Q==}
+
+snapshots:
+
+  '@kitty-fixture/a@1.0.0': {}
+
+  '@kitty-fixture/a@http://127.0.0.1:36135/-/a-1.0.0.tgz': {}
+
+  '@kitty-fixture/b@1.0.0(@kitty-fixture/c@1.0.0)':
+    dependencies:
+      '@kitty-fixture/c': 1.0.0
+
+  '@kitty-fixture/c@1.0.0': {}
+
+  '@kitty-fixture/d@1.0.0(@kitty-fixture/c@1.0.0)':
+    dependencies:
+      '@kitty-fixture/b': 1.0.0(@kitty-fixture/c@1.0.0)
+    transitivePeerDependencies:
+      - '@kitty-fixture/c'
+
+  '@kitty-fixture/filedep@file:local/filedep': {}
+
+  '@kitty-fixture/gitdep@https://codeload.github.com/kitty-fixture/gitdep/tar.gz/0123456789ABCDEF0123456789abcdef01234567': {}
+
+  '@kitty-fixture/gitdep2@git+https://github.com/kitty-fixture/gitdep2.git#0123456789abcdef0123456789abcdef01234567': {}
+
+  plain@2.0.0: {}

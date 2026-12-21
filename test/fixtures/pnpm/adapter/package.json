@@ -1,0 +1,7 @@
+{
+  "name": "@kitty-fixture/root",
+  "version": "1.0.0",
+  "pnpm": {
+    "onlyBuiltDependencies": ["@kitty-fixture/legacy", "@kitty-fixture/never"]
+  }
+}

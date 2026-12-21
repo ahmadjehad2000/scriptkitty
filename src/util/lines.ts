@@ -55,3 +55,83 @@ export function objectKeyLines(content: string): Map<string, number> {
   }
   return out;
 }
+
+/**
+ * One linear, regex-free pass over a block-style YAML file: 1-based line of every direct key of the
+ * top-level mapping `section` (keys at the section's first key indent). Single-line plain, 'single' and
+ * "double" quoted keys only; first occurrence wins. Cosmetic: a miss just means no line number.
+ */
+export function yamlSectionKeyLines(content: string, section: string): Map<string, number> {
+  const out = new Map<string, number>();
+  const n = content.length;
+  const head = `${section}:`;
+  let inSection = false;
+  let keyIndent = -1;
+  let line = 0;
+  let i = 0;
+  while (i < n) {
+    let eol = content.indexOf('\n', i);
+    if (eol < 0) eol = n;
+    line++;
+    const c = content[i];
+    if (c !== ' ' && c !== '\t' && c !== '\n' && c !== '\r' && c !== '#' && i < eol) {
+      // a top-level line: starts, continues or ends the section
+      inSection = content.startsWith(head, i) && (i + head.length >= eol || ' \t\r'.includes(content[i + head.length]!));
+      keyIndent = -1;
+    } else if (inSection) {
+      let j = i;
+      while (j < eol && content[j] === ' ') j++;
+      const ch = content[j];
+      if (j < eol && ch !== '#' && ch !== '\r' && ch !== '\t' && (keyIndent < 0 || j - i === keyIndent)) {
+        if (keyIndent < 0) keyIndent = j - i;
+        const key = readYamlKey(content, j, eol);
+        if (key !== undefined && !out.has(key)) out.set(key, line);
+      }
+    }
+    i = eol + 1;
+  }
+  return out;
+}
+
+function readYamlKey(s: string, start: number, eol: number): string | undefined {
+  const q = s[start];
+  let end = eol;
+  while (end > start && (s[end - 1] === '\r' || s[end - 1] === ' ' || s[end - 1] === '\t')) end--;
+  if (q === "'" || q === '"') {
+    let j = start + 1;
+    while (j < end) {
+      if (q === "'") {
+        if (s[j] === "'") {
+          if (s[j + 1] === "'") {
+            j += 2;
+            continue;
+          }
+          break;
+        }
+        j++;
+      } else {
+        if (s[j] === '"') break;
+        j += s[j] === '\\' ? 2 : 1;
+      }
+    }
+    if (j >= end) return undefined;
+    let k = j + 1;
+    while (k < end && (s[k] === ' ' || s[k] === '\t')) k++;
+    if (s[k] !== ':' || (k + 1 < end && s[k + 1] !== ' ' && s[k + 1] !== '\t')) return undefined;
+    const lit = s.slice(start + 1, j);
+    if (q === "'") return lit.replaceAll("''", "'");
+    try {
+      const v: unknown = JSON.parse(`"${lit}"`);
+      return typeof v === 'string' ? v : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  if (q === '-' || q === '?' || q === '[' || q === '{' || q === '&' || q === '*' || q === '!' || q === '|' || q === '>') {
+    return undefined;
+  }
+  for (let j = s.indexOf(':', start); j >= 0 && j < end; j = s.indexOf(':', j + 1)) {
+    if (j + 1 >= end || s[j + 1] === ' ' || s[j + 1] === '\t') return s.slice(start, j);
+  }
+  return undefined;
+}

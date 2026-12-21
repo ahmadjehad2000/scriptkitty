@@ -95,7 +95,10 @@ describe('markdown', () => {
   it('renders with marker once and pin warning', () => {
     const md = renderMarkdown(fixed, { pinFileChanged: true });
     expect(md.startsWith('<!-- scriptkitty -->\n')).toBe(true);
-    expect(md).toContain('⚠️ scriptkitty.lock.json changed in this PR — review approvals');
+    expect(md).toContain('> [!WARNING]\n> ⚠️ **scriptkitty.lock.json changed in this pull request.**');
+    expect(md).toContain('CODEOWNERS');
+    // above the summary, so it cannot be missed
+    expect(md.indexOf('[!WARNING]')).toBeLessThan(md.indexOf('🐱'));
     expect(md.match(/<!-- scriptkitty -->/g)).toHaveLength(1);
     expect(renderMarkdown(fixed)).not.toContain('⚠️');
   });

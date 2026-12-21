@@ -4,12 +4,20 @@ import { BERRY_NOTE, DENO_NOTE, summaryLine } from './text.js';
 
 export { escapeMd };
 
+/**
+ * The pin file holds the approvals, so a pull request that edits it can approve its own install scripts; review
+ * by a code owner is the defence. Shown above everything else.
+ */
+const PIN_FILE_WARNING = [
+  '> [!WARNING]',
+  '> ⚠️ **scriptkitty.lock.json changed in this pull request.** Approvals live in that file, so this pull request can approve its own install scripts. Review every changed pin, and require a code owner review for the file (CODEOWNERS).',
+];
+
 export function renderMarkdown(r: Report, o?: { pinFileChanged?: boolean }): string {
   const pinChanged = o?.pinFileChanged ?? r.meta?.pinFileChanged ?? false;
-  const out: string[] = ['<!-- scriptkitty -->', '', summaryLine(r, (x) => escapeMd(x, 120)), ''];
-  if (pinChanged) {
-    out.push('⚠️ scriptkitty.lock.json changed in this PR — review approvals', '');
-  }
+  const out: string[] = ['<!-- scriptkitty -->', ''];
+  if (pinChanged) out.push(...PIN_FILE_WARNING, '');
+  out.push(summaryLine(r, (x) => escapeMd(x, 120)), '');
   if (r.findings.length === 0) {
     out.push('No install-script findings.');
   } else {

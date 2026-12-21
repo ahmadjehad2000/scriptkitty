@@ -1,0 +1,6 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": { "rootDir": "../..", "outDir": "../../build/e2e", "declaration": false },
+  "include": [],
+  "files": ["action-fixture.ts"]
+}

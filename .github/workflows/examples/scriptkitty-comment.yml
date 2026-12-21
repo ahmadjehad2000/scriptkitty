@@ -1,0 +1,39 @@
+# scriptkitty stage 2 of 2 (copy to .github/workflows/scriptkitty-comment.yml). See docs/github-action.md.
+#
+# Runs after stage 1 with THIS file as it is on the default branch (workflow_run), so a pull request cannot change
+# it. It checks out the pull request head as data (no install, no scripts, no credentials), runs scriptkitty
+# itself, comments on the pull request and posts the `scriptkitty` commit status on its head commit.
+# Branch protection must require that status. Stage 1's artifact and check are never used.
+#
+# Replace <pin-a-release-sha> with the full commit SHA of a scriptkitty release (docs/github-action.md).
+name: scriptkitty-comment
+
+on:
+  workflow_run:
+    workflows: [scriptkitty-analyze]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  comment:
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      statuses: write
+    steps:
+      # The pull request head commit, fetched from this repository (fork commits are reachable through the pull
+      # request ref) with full history, so the base commit is present too. Data only: nothing here runs it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      # Verifies the pull request still has this head (otherwise skips), runs `check --base <PR base sha>`,
+      # upserts the comment and posts the status.
+      - uses: ahmadjehad2000/scriptkitty/action@<pin-a-release-sha> # v0.1.0
+        with:
+          mode: comment
+          fail-on: changed,new,unverifiable

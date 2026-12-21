@@ -168,6 +168,12 @@ export function gitReader(cwd: string, ref: string, what = 'base ref'): GitReade
  * reads the working tree, which counts more as committed, never less.
  */
 export async function gitHeadReader(cwd: string): Promise<GitReader | undefined> {
+  const sha = await gitHeadSha(cwd);
+  return sha === undefined ? undefined : gitReader(cwd, sha, 'head commit');
+}
+
+/** The commit checked out in `cwd`, or undefined when git cannot run, `cwd` is not in a work tree, or HEAD has no commit. */
+export async function gitHeadSha(cwd: string): Promise<string | undefined> {
   let r: Run;
   try {
     r = await git(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
@@ -176,5 +182,5 @@ export async function gitHeadReader(cwd: string): Promise<GitReader | undefined>
     throw e;
   }
   const sha = r.stdout.toString('utf8').trim();
-  return r.code === 0 && OID_RE.test(sha) ? gitReader(cwd, sha, 'head commit') : undefined;
+  return r.code === 0 && OID_RE.test(sha) ? sha : undefined;
 }

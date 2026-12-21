@@ -1,0 +1,256 @@
+/**
+ * The scriptkitty GitHub Action (action.yml, bundled to action/dist/index.js).
+ *
+ * mode: analyze (stage 1, `on: pull_request`): `check --base <base>` from the working directory (the repository
+ * root), the JSON report and SARIF written under RUNNER_TEMP, the markdown report appended to the job summary.
+ * On a fork pull request this stage runs the fork's own copy of the workflow, so nothing it produces is trusted.
+ *
+ * mode: comment (stage 2, `on: workflow_run`, the base branch's workflow definition; R86): resolves the pull request
+ * from the event payload and verifies via the API that its head is still the run's head SHA (otherwise skips), checks
+ * that the checkout is that commit, runs `check --base <PR base sha>` itself, computes whether the pin file changed,
+ * upserts the marker comment and posts the `scriptkitty` commit status on the head SHA: the merge gate. Any
+ * stage-1 artifact is ignored.
+ *
+ * Inputs come from INPUT_* variables; nothing from the event is interpolated into a shell. Both modes write
+ * `exit-code`, `findings` and `high` to GITHUB_OUTPUT. The step fails when the check's exit code is not 0.
+ */
+import { appendFile, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { main as cli, type Deps } from '../../src/cli.js';
+import { UsageError, type Report } from '../../src/core/model.js';
+import { parseFailOn } from '../../src/core/policy.js';
+import {
+  clampMarkdown,
+  commentBody,
+  GitHubApiError,
+  pinFileChanged,
+  postCommitStatus,
+  resolvePullRequest,
+  upsertPrComment,
+  type ApiOptions,
+  type Verdict,
+} from '../../src/integrations/github.js';
+import { renderMarkdown } from '../../src/report/markdown.js';
+import { renderSarif } from '../../src/report/sarif.js';
+import { sanitizeText } from '../../src/report/sanitize.js';
+import { gitHeadSha } from '../../src/util/git.js';
+
+export interface ActionContext {
+  env: Record<string, string | undefined>;
+  stdout(s: string): void;
+  stderr(s: string): void;
+  fetch?: typeof fetch;
+  /** CLI collaborators (tests inject a registry client without back-off sleeps). */
+  deps?: Deps;
+}
+
+/** The job summary accepts up to 1 MiB per step. */
+const MAX_SUMMARY_CHARS = 1_000_000;
+
+class ActionError extends Error {
+  override name = 'ActionError';
+}
+
+/** A workflow command (`::notice::`, `::error::`) with its data escaped as @actions/core does. */
+function command(ctx: ActionContext, kind: 'notice' | 'error' | 'warning', msg: string): void {
+  const data = sanitizeText(msg, 2000).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+  ctx.stdout(`::${kind}::${data}\n`);
+}
+
+const input = (ctx: ActionContext, name: string): string => (ctx.env[`INPUT_${name.replace(/ /g, '_').toUpperCase()}`] ?? '').trim();
+
+async function setOutput(ctx: ActionContext, name: string, value: number): Promise<void> {
+  const file = ctx.env['GITHUB_OUTPUT'];
+  if (file !== undefined && file !== '') await appendFile(file, `${name}=${value}\n`);
+}
+
+async function addSummary(ctx: ActionContext, md: string): Promise<void> {
+  const file = ctx.env['GITHUB_STEP_SUMMARY'];
+  if (file !== undefined && file !== '') await appendFile(file, clampMarkdown(md, MAX_SUMMARY_CHARS));
+}
+
+/** An output file under RUNNER_TEMP; never inside the checkout (R86/Task 13: the checkout is the PR's data). */
+function outFile(ctx: ActionContext, cwd: string, name: string, fallback: string): string {
+  const temp = ctx.env['RUNNER_TEMP'] || tmpdir();
+  const file = path.resolve(temp, input(ctx, name) || fallback);
+  const rel = path.relative(cwd, file);
+  const outside = rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+  if (!outside) {
+    throw new ActionError(`${name} must be outside the checkout (it is resolved against RUNNER_TEMP)`);
+  }
+  return file;
+}
+
+interface Checked {
+  code: number;
+  report?: Report;
+}
+
+/** `scriptkitty check` in-process: JSON report to `reportFile`, the parsed report handed back. */
+async function check(ctx: ActionContext, cwd: string, o: { base?: string; reportFile: string }): Promise<Checked> {
+  const argv = ['check', '--format', 'json', '--output', o.reportFile];
+  if (o.base !== undefined) argv.push('--base', o.base);
+  const failOn = input(ctx, 'fail-on');
+  if (failOn !== '') argv.push(`--fail-on=${failOn}`);
+  const registry = input(ctx, 'registry');
+  if (registry !== '') argv.push('--registry', registry);
+  let report: Report | undefined;
+  const code = await cli(argv, { stdout: ctx.stdout, stderr: ctx.stderr, cwd, env: ctx.env, isTTY: false }, {
+    ...ctx.deps,
+    onReport: (r) => {
+      report = r;
+    },
+  });
+  return report !== undefined && code !== 2 ? { code, report } : { code };
+}
+
+async function reportOutputs(ctx: ActionContext, r: Report): Promise<void> {
+  await setOutput(ctx, 'findings', r.findings.length);
+  await setOutput(ctx, 'high', r.findings.filter((f) => f.severity === 'high').length);
+}
+
+async function analyze(ctx: ActionContext, cwd: string): Promise<number> {
+  const reportFile = outFile(ctx, cwd, 'report-path', 'scriptkitty-report.json');
+  const sarifFile = outFile(ctx, cwd, 'sarif-path', 'scriptkitty.sarif');
+  const base = input(ctx, 'base');
+  const { code, report } = await check(ctx, cwd, { reportFile, ...(base !== '' ? { base } : {}) });
+  await setOutput(ctx, 'exit-code', code);
+  if (report === undefined) return 1;
+  await reportOutputs(ctx, report);
+  await writeFile(sarifFile, renderSarif(report)).catch((e: unknown) => {
+    throw new ActionError(`cannot write sarif-path: ${(e as NodeJS.ErrnoException).code ?? 'error'}`);
+  });
+  const pinChanged = base !== '' ? await pinFileChanged(cwd, base) : false;
+  await addSummary(ctx, renderMarkdown(report, { pinFileChanged: pinChanged }));
+  return code === 0 ? 0 : 1;
+}
+
+function verdict(ctx: ActionContext, code: number, r: Report): Verdict {
+  const raw = input(ctx, 'fail-on');
+  const failOn = parseFailOn(raw === '' ? undefined : raw);
+  const n = (k: number, what: string): string => `${k} ${what}${k === 1 ? '' : 's'}`;
+  if (code === 1) return { state: 'failure', description: `${n(r.findings.filter((f) => failOn.has(f.kind)).length, 'finding')} match fail-on (${raw})` };
+  if (code === 3) return { state: 'failure', description: 'analysis incomplete while fail-on is set' };
+  if (failOn.size === 0) return { state: 'success', description: `report only (fail-on not set): ${n(r.findings.length, 'finding')}` };
+  return { state: 'success', description: `no findings match fail-on (${raw})` };
+}
+
+async function comment(ctx: ActionContext, cwd: string): Promise<number> {
+  const token = input(ctx, 'github-token');
+  if (token === '') throw new ActionError('comment mode needs the github-token input');
+  if (ctx.env['GITHUB_EVENT_NAME'] !== 'workflow_run') {
+    throw new ActionError('comment mode runs on a workflow_run event (never pull_request_target)');
+  }
+  const reportFile = outFile(ctx, cwd, 'report-path', 'scriptkitty-report.json');
+  const repo = ctx.env['GITHUB_REPOSITORY'] ?? '';
+  const api = ctx.env['GITHUB_API_URL'] || 'https://api.github.com';
+  const eventPath = ctx.env['GITHUB_EVENT_PATH'];
+  if (eventPath === undefined || eventPath === '') throw new ActionError('GITHUB_EVENT_PATH is not set');
+  const event = JSON.parse(await readFile(eventPath, 'utf8')) as unknown;
+  const prInput = input(ctx, 'pr-number');
+  if (prInput !== '' && !/^[1-9][0-9]{0,9}$/.test(prInput)) throw new ActionError('pr-number must be a pull request number');
+  const opts = { api, repo, token, ...(ctx.fetch !== undefined ? { fetch: ctx.fetch } : {}) };
+
+  const pr = await resolvePullRequest({ ...opts, event, ...(prInput !== '' ? { prNumber: Number(prInput) } : {}) });
+  if (pr.kind === 'skip') {
+    command(ctx, 'notice', `scriptkitty: skipped, ${pr.reason}`);
+    return 0;
+  }
+  const runId = ctx.env['GITHUB_RUN_ID'] ?? '';
+  const server = ctx.env['GITHUB_SERVER_URL'] ?? '';
+  const targetUrl = /^[0-9]+$/.test(runId) && /^https:\/\/[^\s/]+$/.test(server) ? `${server}/${repo}/actions/runs/${runId}` : undefined;
+  const status = (v: Verdict): Promise<void> =>
+    postCommitStatus({ ...opts, sha: pr.headSha, ...v, ...(targetUrl !== undefined ? { targetUrl } : {}) });
+  const fail = async (msg: string, description: string): Promise<number> => {
+    ctx.stderr(`error: ${sanitizeText(msg, 1000)}\n`);
+    await status({ state: 'error', description }).catch((e: unknown) => apiError(ctx, e));
+    return 1;
+  };
+
+  try {
+    return await commentVerified(ctx, cwd, { ...opts, pr, reportFile, status, fail });
+  } catch (e) {
+    // the gate must not stay silent: anything unexpected after the pull request is known posts `error`
+    await status({ state: 'error', description: 'scriptkitty failed; see the workflow run' }).catch(() => undefined);
+    throw e;
+  }
+}
+
+async function commentVerified(
+  ctx: ActionContext,
+  cwd: string,
+  o: ApiOptions & {
+    pr: { number: number; headSha: string; baseSha: string };
+    reportFile: string;
+    status: (v: Verdict) => Promise<void>;
+    fail: (msg: string, description: string) => Promise<number>;
+  },
+): Promise<number> {
+  const { pr } = o;
+  const head = await gitHeadSha(cwd);
+  if (head !== pr.headSha) {
+    return o.fail(
+      `the checkout (${head ?? 'no commit'}) is not the pull request head ${pr.headSha}; check out github.event.workflow_run.head_sha`,
+      'the checkout is not the pull request head; see the workflow run',
+    );
+  }
+  const { code, report } = await check(ctx, cwd, { base: pr.baseSha, reportFile: o.reportFile });
+  await setOutput(ctx, 'exit-code', code);
+  if (report === undefined) return o.fail('scriptkitty could not analyse the pull request', 'scriptkitty could not analyse this pull request; see the workflow run');
+  await reportOutputs(ctx, report);
+  const v = verdict(ctx, code, report);
+  const body = commentBody(report, { pinFileChanged: await pinFileChanged(cwd, pr.baseSha), verdict: v, headSha: pr.headSha, baseSha: pr.baseSha });
+  await addSummary(ctx, body);
+  let posted = true;
+  await upsertPrComment({ ...o, pr: pr.number, body }).catch((e: unknown) => {
+    posted = false;
+    apiError(ctx, e);
+  });
+  await o.status(v).catch((e: unknown) => {
+    posted = false;
+    apiError(ctx, e);
+  });
+  return posted && code === 0 ? 0 : 1;
+}
+
+function apiError(ctx: ActionContext, e: unknown): void {
+  if (e instanceof GitHubApiError || e instanceof UsageError) ctx.stderr(`error: ${sanitizeText(e.message, 1000)}\n`);
+  else throw e;
+}
+
+/** Run the action; returns the process exit code (0 or 1). */
+export async function runAction(ctx: ActionContext): Promise<number> {
+  try {
+    const mode = input(ctx, 'mode') || 'analyze';
+    const cwd = path.resolve(ctx.env['GITHUB_WORKSPACE'] || process.cwd(), input(ctx, 'working-directory') || '.');
+    if (mode === 'analyze') return await analyze(ctx, cwd);
+    if (mode === 'comment') return await comment(ctx, cwd);
+    throw new ActionError('mode must be analyze or comment');
+  } catch (e) {
+    if (e instanceof ActionError || e instanceof UsageError || e instanceof GitHubApiError) {
+      ctx.stderr(`error: ${sanitizeText(e.message, 1000)}\n`);
+    } else if (e instanceof SyntaxError) {
+      ctx.stderr('error: the event payload is not valid JSON\n');
+    } else {
+      ctx.stderr('internal error\n');
+      if (ctx.env['SCRIPTKITTY_DEBUG'] === '1') ctx.stderr(`${sanitizeText(e instanceof Error ? (e.stack ?? e.message) : String(e), 4000)}\n`);
+    }
+    return 1;
+  }
+}
+
+const entry = process.argv[1];
+if (entry !== undefined && path.resolve(entry) === fileURLToPath(import.meta.url)) {
+  const env = { ...process.env };
+  // git subprocesses inherit process.env; the token stays out of it
+  delete process.env['INPUT_GITHUB-TOKEN'];
+  void runAction({
+    env,
+    stdout: (s) => process.stdout.write(s),
+    stderr: (s) => process.stderr.write(s),
+  }).then((code) => {
+    process.exitCode = code;
+  });
+}

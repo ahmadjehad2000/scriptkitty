@@ -12,7 +12,7 @@ import { randomBytes } from 'node:crypto';
 import { readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import { analyzeNames, runCheck, runInit, type Exists } from './core/engine.js';
-import { UsageError, type Analyzed } from './core/model.js';
+import { UsageError, type Analyzed, type Report } from './core/model.js';
 import {
   addPin,
   emptyPins,
@@ -56,6 +56,8 @@ export interface Io {
 export interface Deps {
   /** Registry client factory; defaults to createRegistryClient. */
   createClient?: (cfg: RegistryConfig, opts: ClientOptions) => RegistryClient;
+  /** Receives the report of a `check` before it is rendered (the GitHub Action builds its outputs from it). */
+  onReport?: (report: Report) => void;
 }
 
 export function defaultIo(): Io {
@@ -327,6 +329,7 @@ async function check(io: Io, a: Args, deps: Deps): Promise<number> {
     ...(lockfile !== undefined ? { lockfile } : {}),
     deep: bool(a, 'deep'),
   });
+  deps.onReport?.(report);
   const color = output === undefined && io.isTTY === true && !io.env['NO_COLOR'];
   const text =
     format === 'json'

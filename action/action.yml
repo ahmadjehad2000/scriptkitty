@@ -1,0 +1,52 @@
+name: scriptkitty
+description: Report new or changed npm install scripts in a pull request, from lockfiles and git only (never installs, never runs package code).
+author: ahmadjehad2000
+branding:
+  icon: shield
+  color: orange
+
+# Two stages (docs/github-action.md):
+#   mode: analyze  on: pull_request   SARIF + job summary; on a fork PR this runs the fork's copy of the workflow,
+#                                     so its result is not trusted
+#   mode: comment  on: workflow_run   analyses the verified PR head itself, upserts the PR comment and posts the
+#                                     `scriptkitty` commit status (the check branch protection must require)
+inputs:
+  mode:
+    description: analyze (stage 1, pull_request) or comment (stage 2, workflow_run).
+    default: analyze
+  base:
+    description: Base commit to compare against (analyze mode). Comment mode takes the base from the pull request via the API and ignores this.
+    default: ${{ github.event.pull_request.base.sha }}
+  fail-on:
+    description: Comma-separated finding kinds that fail the check (changed,new,unverifiable,pending,incomplete,any,none). Empty is report-only.
+    default: ''
+  registry:
+    description: Default registry URL, as `scriptkitty check --registry`.
+    default: ''
+  report-path:
+    description: JSON report file, resolved against RUNNER_TEMP; must be outside the checkout.
+    default: scriptkitty-report.json
+  sarif-path:
+    description: SARIF file (analyze mode), resolved against RUNNER_TEMP; must be outside the checkout.
+    default: scriptkitty.sarif
+  github-token:
+    description: Token for the PR comment and commit status (comment mode only; needs pull-requests write and statuses write).
+    default: ${{ github.token }}
+  pr-number:
+    description: Pull request number (comment mode). Default is the workflow_run payload, or for fork pull requests a lookup by head; always verified against the run's head SHA.
+    default: ''
+  working-directory:
+    description: Repository root to analyse, relative to GITHUB_WORKSPACE. SARIF locations are relative to it.
+    default: .
+
+outputs:
+  findings:
+    description: Number of findings.
+  high:
+    description: Number of high-severity findings (changed, new, unverifiable).
+  exit-code:
+    description: The check's exit code (0 ok, 1 policy failure, 2 usage or configuration error, 3 incomplete under fail-on).
+
+runs:
+  using: node24
+  main: dist/index.js

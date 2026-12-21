@@ -1,0 +1,65 @@
+name: action-e2e
+
+# The bundled action (uses: ./action) on the bump-adds-postinstall fixture: base and head committed into a temp git
+# repository, lockfiles pointed at a fake registry this job serves (test/e2e/action-fixture.ts).
+on:
+  push:
+  pull_request:
+
+permissions: {}
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Fixture repository and fake registry
+        id: fx
+        run: |
+          set -euo pipefail
+          npx tsc -p test/e2e/tsconfig.json
+          node build/e2e/test/e2e/action-fixture.js "$RUNNER_TEMP/fixture" "$RUNNER_TEMP/fixture-ready" > "$RUNNER_TEMP/fixture.log" 2>&1 &
+          for _ in $(seq 1 300); do [ -f "$RUNNER_TEMP/fixture-ready" ] && break; sleep 0.1; done
+          cat "$RUNNER_TEMP/fixture-ready" >> "$GITHUB_OUTPUT" || { cat "$RUNNER_TEMP/fixture.log"; exit 1; }
+      - id: sk
+        uses: ./action
+        with:
+          working-directory: ${{ runner.temp }}/fixture
+          base: ${{ steps.fx.outputs.base }}
+          registry: ${{ steps.fx.outputs.registry }}
+      - name: Report-only run found one high finding
+        env:
+          HIGH: ${{ steps.sk.outputs.high }}
+          CODE: ${{ steps.sk.outputs.exit-code }}
+        run: |
+          set -euo pipefail
+          test "$HIGH" = "1"
+          test "$CODE" = "0"
+          test -s "$RUNNER_TEMP/scriptkitty-report.json"
+          test -s "$RUNNER_TEMP/scriptkitty.sarif"
+          test -z "$(git -C "$RUNNER_TEMP/fixture" status --porcelain)"
+      - id: sk-fail
+        uses: ./action
+        continue-on-error: true
+        with:
+          working-directory: ${{ runner.temp }}/fixture
+          base: ${{ steps.fx.outputs.base }}
+          registry: ${{ steps.fx.outputs.registry }}
+          fail-on: changed,new
+      - name: fail-on failed the step
+        env:
+          OUTCOME: ${{ steps.sk-fail.outcome }}
+          CODE: ${{ steps.sk-fail.outputs.exit-code }}
+        run: |
+          set -euo pipefail
+          test "$OUTCOME" = "failure"
+          test "$CODE" = "1"

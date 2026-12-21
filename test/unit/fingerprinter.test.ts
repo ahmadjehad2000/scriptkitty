@@ -237,6 +237,14 @@ describe('analyzePackage', () => {
           expect(res.scripted).not.toBe(false);
         });
 
+        it('R47: an algorithm only the lockfile SRI carries is not vouched for by the manifest', async () => {
+          const A = await start([cl()]);
+          const d = A.dist(N, '1.0.0');
+          const res = await analyzePackage(unk({ resolved: d.tarball, integrity: `${d.integrity} sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=` }), client(A));
+          expect(res.manifestMismatch).toBe(true);
+          expect(paths(A).some(isTarball)).toBe(true);
+        });
+
         it('manifest without dist.integrity does not vouch for the locked tarball', async () => {
           const A = await start([cl({ omitManifestIntegrity: true })]);
           const B = await start([ev]);

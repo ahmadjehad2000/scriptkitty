@@ -146,19 +146,15 @@ function sriMap(sri: string): Map<string, string> | undefined {
   return out.size === 0 ? undefined : out;
 }
 
-/** R46: the lockfile SRI and the manifest's agree on every shared algorithm, with at least one shared. */
+/** R46/R47: every algorithm in the lockfile SRI is also in the manifest's, with an equal digest. */
 function integritiesAgree(lock: string, manifest: string): boolean {
   const l = sriMap(lock);
   const m = sriMap(manifest);
   if (l === undefined || m === undefined) return false;
-  let shared = 0;
   for (const [algo, digest] of l) {
-    const other = m.get(algo);
-    if (other === undefined) continue;
-    if (other !== digest) return false;
-    shared++;
+    if (m.get(algo) !== digest) return false;
   }
-  return shared > 0;
+  return true;
 }
 
 function urlPath(u: string | undefined): string | undefined {

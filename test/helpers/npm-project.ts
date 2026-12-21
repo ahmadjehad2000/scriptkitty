@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 /**
  * Builds a small npm project (package.json files, package-lock.json v3, optional pin file) from
  * scenario dependencies, the way npm would lay it out: root deps hoisted first, then workspace deps
@@ -148,7 +149,15 @@ export function memReader(files: Files): { read: ReadFile; exists: (rel: string)
     return seen.size === 0 ? undefined : [...seen].map(([name, kind]) => ({ name, kind }));
   };
   return {
-    read: Object.assign(async (rel: string) => (has(rel) ? files[rel] : undefined), { list }),
+    read: Object.assign(async (rel: string) => (has(rel) ? files[rel] : undefined), {
+      list,
+      // the file's bytes are its UTF-8 encoding
+      digest: async (rel: string) => {
+        if (!has(rel)) return undefined;
+        const bytes = Buffer.from(files[rel]!, 'utf8');
+        return { sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.length };
+      },
+    }),
     exists: async (rel) => has(rel),
   };
 }

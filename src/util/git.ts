@@ -10,8 +10,9 @@
  * with `cat-file blob` (no textconv), after a size check against the same limit as fsReader.
  */
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { UsageError } from '../core/model.js';
-import { checkRel, MAX_FILE_BYTES, type DirEntry, type ReadFile } from './fsread.js';
+import { checkRel, MAX_FILE_BYTES, type DigestFile, type DirEntry, type ReadFile } from './fsread.js';
 import { quoteClip } from './lines.js';
 
 export interface GitReader {
@@ -108,7 +109,7 @@ export function gitReader(cwd: string, ref: string): GitReader {
     return out.length === 0 ? undefined : out;
   }
 
-  async function read(rel: string): Promise<string | undefined> {
+  async function readBytes(rel: string): Promise<Buffer | undefined> {
     const e = await entry(rel);
     if (e === undefined || e.type !== 'blob') return undefined;
     if (e.mode === '120000') throw new UsageError(`cannot read ${quoteClip(rel)} at base ref: symbolic link`);
@@ -117,11 +118,17 @@ export function gitReader(cwd: string, ref: string): GitReader {
     const r = await git(cwd, ['cat-file', 'blob', e.oid]);
     if (r.code !== 0) throw new UsageError(`cannot read ${quoteClip(rel)} at base ref: ${firstLine(r.stderr)}`);
     if (r.stdout.length > MAX_FILE_BYTES) throw new UsageError(`file too large: ${quoteClip(rel)}`);
-    return r.stdout.toString('utf8');
+    return r.stdout;
   }
 
+  const read = async (rel: string): Promise<string | undefined> => (await readBytes(rel))?.toString('utf8');
+  const digest: DigestFile = async (rel) => {
+    const b = await readBytes(rel);
+    return b === undefined ? undefined : { sha256: createHash('sha256').update(b).digest('hex'), size: b.length };
+  };
+
   return {
-    read: Object.assign(read, { list }),
+    read: Object.assign(read, { list, digest }),
     async exists(rel) {
       // A symlink is not a file read() would return, so it does not exist either.
       const e = await entry(rel);

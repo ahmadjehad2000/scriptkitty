@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import { constants, type Dirent } from 'node:fs';
 import * as path from 'node:path';
@@ -16,8 +17,17 @@ export interface DirEntry {
  */
 export type ListDir = (relDir: string) => Promise<DirEntry[] | undefined>;
 
-/** Read a file of a tree; `list`, when the tree can be listed, names a directory's entries. */
-export type ReadFile = ((relPath: string) => Promise<string | undefined>) & { list?: ListDir };
+/**
+ * R67c: the SHA-256 and size of a file's raw bytes (what `read` decodes as UTF-8, before any decoding), or
+ * undefined when there is no regular file there. Same path and size rules as reading.
+ */
+export type DigestFile = (relPath: string) => Promise<{ sha256: string; size: number } | undefined>;
+
+/**
+ * Read a file of a tree; `list`, when the tree can be listed, names a directory's entries; `digest`, when the
+ * tree can hash files, gives their raw bytes' SHA-256.
+ */
+export type ReadFile = ((relPath: string) => Promise<string | undefined>) & { list?: ListDir; digest?: DigestFile };
 
 export const MAX_FILE_BYTES = 50 * 1024 * 1024;
 
@@ -96,7 +106,7 @@ export function fsReader(root: string, opts: { maxBytes?: number } = {}): ReadFi
     }
     return ents.map((d) => ({ name: d.name, kind: d.isDirectory() ? 'dir' : d.isFile() ? 'file' : 'other' }));
   };
-  const read = async (relPath: string): Promise<string | undefined> => {
+  const readBytes = async (relPath: string): Promise<Buffer | undefined> => {
     const real = await resolveInside(rootAbs, rootReal, relPath);
     if (real === undefined) return undefined;
     // Open the resolved path without following a final-component symlink, then stat and read the
@@ -124,10 +134,15 @@ export function fsReader(root: string, opts: { maxBytes?: number } = {}): ReadFi
         n += bytesRead;
       }
       if (n > maxBytes) throw new UsageError(`file too large: ${quoteClip(relPath)}`);
-      return buf.toString('utf8', 0, n);
+      return buf.subarray(0, n);
     } finally {
       await fh.close();
     }
   };
-  return Object.assign(read, { list });
+  const read = async (relPath: string): Promise<string | undefined> => (await readBytes(relPath))?.toString('utf8');
+  const digest: DigestFile = async (relPath) => {
+    const b = await readBytes(relPath);
+    return b === undefined ? undefined : { sha256: createHash('sha256').update(b).digest('hex'), size: b.length };
+  };
+  return Object.assign(read, { list, digest });
 }

@@ -194,3 +194,29 @@ describe('gitReader', () => {
     expect(e.message).toContain('too large');
   }, 30_000);
 });
+
+describe('R67c: digest hashes the raw bytes (fsReader and gitReader alike)', () => {
+  it('two files that decode to the same string have different digests', async () => {
+    const { createHash } = await import('node:crypto');
+    const { fsReader } = await import('../../src/util/fsread.js');
+    const dir = join(tmp, 'bytes');
+    mkdirSync(dir);
+    git(dir, 'init', '-q');
+    git(dir, 'config', 'user.name', 'kitty-fixture');
+    git(dir, 'config', 'user.email', 'kitty-fixture@example.invalid');
+    // 0x80 and 0x81 are both invalid UTF-8: `read` decodes either to U+FFFD
+    const a = Buffer.from([0x50, 0x4b, 0x80, 0x00]);
+    const b = Buffer.from([0x50, 0x4b, 0x81, 0x00]);
+    writeFileSync(join(dir, 'a.zip'), a);
+    writeFileSync(join(dir, 'b.zip'), b);
+    git(dir, 'add', '.');
+    git(dir, 'commit', '-q', '-m', 'bytes');
+    const sha = (x: Buffer) => createHash('sha256').update(x).digest('hex');
+    for (const r of [fsReader(dir), gitReader(dir, 'HEAD').read]) {
+      expect(await r('a.zip')).toBe(await r('b.zip'));
+      expect(await r.digest!('a.zip')).toEqual({ sha256: sha(a), size: 4 });
+      expect(await r.digest!('b.zip')).toEqual({ sha256: sha(b), size: 4 });
+      expect(await r.digest!('missing.zip')).toBeUndefined();
+    }
+  });
+});

@@ -42,7 +42,7 @@ jobs:
       - name: Unit suite on the Bun runtime
         env:
           SCRIPTKITTY_REQUIRE_BUN: '1'
-        run: bun x --bun vitest run --exclude test/unit/lockfile-yarn-classic.test.ts --exclude test/fuzz/yarn-classic.diff.fuzz.test.ts
+        run: bun x --bun vitest run --exclude test/unit/lockfile-yarn-classic.test.ts --exclude test/fuzz/yarn-classic.diff.fuzz.test.ts --exclude test/unit/yarn1-resolved.diff.test.ts
       - name: Fixture repository and fake registry
         run: |
           set -euo pipefail

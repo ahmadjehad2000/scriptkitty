@@ -228,7 +228,7 @@ describe('runtimes.yml', () => {
     const suite = bun.steps.find((s) => s.run?.startsWith('bun x --bun vitest run') === true);
     expect(suite?.env).toEqual({ SCRIPTKITTY_REQUIRE_BUN: '1' });
     // the Yarn 1 oracle is Yarn's own code, which runs on Node (on Bun its url.parse routes hosts differently)
-    expect(suite?.run).toBe('bun x --bun vitest run --exclude test/unit/lockfile-yarn-classic.test.ts --exclude test/fuzz/yarn-classic.diff.fuzz.test.ts');
+    expect(suite?.run).toBe('bun x --bun vitest run --exclude test/unit/lockfile-yarn-classic.test.ts --exclude test/fuzz/yarn-classic.diff.fuzz.test.ts --exclude test/unit/yarn1-resolved.diff.test.ts');
     expect(r).toContain('bun --no-env-file --config=/dev/null "$GITHUB_WORKSPACE/bin/scriptkitty.js" check');
     expect(r).toContain('npm run compile -- --target=bun-linux-x64');
   });

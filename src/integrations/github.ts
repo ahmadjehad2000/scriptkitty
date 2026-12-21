@@ -97,6 +97,16 @@ async function findPaged(o: ApiOptions, route: string, path: string, query: Reco
   return undefined;
 }
 
+/** Every item of all pages (bounded by MAX_PAGES) that `keep` accepts. */
+async function collectPaged(o: ApiOptions, route: string, path: string, query: Record<string, string>, keep: (x: unknown) => boolean): Promise<unknown[]> {
+  const out: unknown[] = [];
+  await findPaged(o, route, path, query, (x) => {
+    if (keep(x)) out.push(x);
+    return false;
+  });
+  return out;
+}
+
 /**
  * Create or update the pull request's scriptkitty comment: the first comment whose body starts with the marker and
  * that a bot (the workflow's GITHUB_TOKEN identity) wrote. A marker comment written by a user is left alone.
@@ -129,15 +139,31 @@ export async function postCommitStatus(
   });
 }
 
-export type PrResolution = { kind: 'ok'; number: number; headSha: string; baseSha: string } | { kind: 'skip'; reason: string };
+/** At most this many pull requests sharing one head commit are analysed; more → an `error` status. */
+export const MAX_PULLS = 10;
+
+export interface VerifiedPull {
+  number: number;
+  baseSha: string;
+  /** The base branch name (data from the API; sanitize before display). */
+  baseRef: string;
+}
+
+export type PrResolution =
+  | { kind: 'ok'; headSha: string; pulls: VerifiedPull[] }
+  | { kind: 'too-many'; headSha: string }
+  | { kind: 'skip'; reason: string };
 
 const posInt = (x: unknown): x is number => typeof x === 'number' && Number.isSafeInteger(x) && x > 0;
 
 /**
- * The open pull request the `workflow_run` event belongs to, verified via the API: it targets `repo`, and its head
- * is still the run's head SHA (otherwise the pull request was updated and a newer run will check it: skip).
- * Candidates: `prNumber` if given, else the payload's `pull_requests` (same-repository branches), else (fork pull
- * requests, where GitHub leaves that list empty) the open pull requests from the run's head repository and branch.
+ * Every open pull request in `repo` whose head is the run's head SHA, each verified via the API (R89). A commit
+ * status belongs to the commit, not to one pull request, so all pull requests sharing the head are found and the
+ * caller analyses each distinct base. Candidates, deduplicated: the `prNumber` input, the payload's `pull_requests`
+ * (same-repository branches; GitHub leaves it empty for forks), and every open pull request of the repository
+ * whose head SHA is the run's (this also finds the same commit pushed from other forks or branches). A candidate is
+ * verified when it is open, targets `repo`, and its head is still the run's head SHA; one whose head moved is passed
+ * over. The "updated since" skip is returned only when no candidate verifies. Stops at MAX_PULLS + 1 verified.
  */
 export async function resolvePullRequest(o: ApiOptions & { event: unknown; prNumber?: number }): Promise<PrResolution> {
   const run = isObj(o.event) ? o.event['workflow_run'] : undefined;
@@ -148,23 +174,16 @@ export async function resolvePullRequest(o: ApiOptions & { event: unknown; prNum
   const headSha = run['head_sha'];
   if (typeof headSha !== 'string' || !OID_RE.test(headSha)) throw new UsageError('workflow_run.head_sha is not a commit SHA');
 
-  let candidates: number[] = [];
-  if (o.prNumber !== undefined) candidates = [o.prNumber];
-  else {
-    const prs = Array.isArray(run['pull_requests']) ? run['pull_requests'] : [];
-    candidates = prs.map((p) => (isObj(p) ? p['number'] : undefined)).filter(posInt);
-  }
-  if (candidates.length === 0 && o.prNumber === undefined) {
-    const repo = run['head_repository'];
-    const owner = isObj(repo) && isObj(repo['owner']) ? repo['owner']['login'] : undefined;
-    const branch = run['head_branch'];
-    if (typeof owner === 'string' && owner !== '' && typeof branch === 'string' && branch !== '') {
-      const hit = await findPaged(o, 'list pulls', '/pulls', { state: 'open', head: `${owner}:${branch}` }, (p) => isObj(p) && isObj(p['head']) && p['head']['sha'] === headSha);
-      if (isObj(hit) && posInt(hit['number'])) candidates = [hit['number']];
-    }
-  }
+  const candidates = new Set<number>();
+  if (o.prNumber !== undefined) candidates.add(o.prNumber);
+  const prs = Array.isArray(run['pull_requests']) ? run['pull_requests'] : [];
+  for (const p of prs) if (isObj(p) && posInt(p['number'])) candidates.add(p['number']);
+  const hits = await collectPaged(o, 'list pulls', '/pulls', { state: 'open' }, (p) => isObj(p) && isObj(p['head']) && p['head']['sha'] === headSha);
+  for (const h of hits) if (isObj(h) && posInt(h['number'])) candidates.add(h['number']);
 
-  for (const n of candidates) {
+  const pulls: VerifiedPull[] = [];
+  let moved: string | undefined;
+  for (const n of [...candidates].sort((a, b) => a - b)) {
     const pr = await request(o, 'GET', 'get pull', `/pulls/${n}`);
     if (!isObj(pr) || !isObj(pr['head']) || !isObj(pr['base'])) throw new GitHubApiError('GitHub API GET get pull returned an unexpected body', 200);
     const baseRepo = isObj(pr['base']['repo']) ? pr['base']['repo']['full_name'] : undefined;
@@ -173,13 +192,17 @@ export async function resolvePullRequest(o: ApiOptions & { event: unknown; prNum
     const prHead = pr['head']['sha'];
     if (prHead !== headSha) {
       const now = typeof prHead === 'string' && OID_RE.test(prHead) ? ` (its head is now ${prHead.slice(0, 12)})` : '';
-      return { kind: 'skip', reason: `pull request #${n} was updated since this run${now}; the run for the new head checks it` };
+      moved ??= `pull request #${n} was updated since this run${now}; the run for the new head checks it`;
+      continue;
     }
     const baseSha = pr['base']['sha'];
+    const baseRef = pr['base']['ref'];
     if (typeof baseSha !== 'string' || !OID_RE.test(baseSha)) throw new GitHubApiError('GitHub API GET get pull returned no base SHA', 200);
-    return { kind: 'ok', number: n, headSha, baseSha };
+    pulls.push({ number: n, baseSha, baseRef: typeof baseRef === 'string' ? baseRef : '' });
+    if (pulls.length > MAX_PULLS) return { kind: 'too-many', headSha };
   }
-  return { kind: 'skip', reason: `no open pull request in ${o.repo} has head ${headSha.slice(0, 12)}` };
+  if (pulls.length > 0) return { kind: 'ok', headSha, pulls };
+  return { kind: 'skip', reason: moved ?? `no open pull request in ${o.repo} has head ${headSha.slice(0, 12)}` };
 }
 
 /**

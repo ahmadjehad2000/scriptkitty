@@ -11,6 +11,8 @@ export interface FakePull {
   baseRepo: string;
   /** `owner:branch` of the head. */
   headLabel: string;
+  /** Base branch name (default `main`). */
+  baseRef?: string;
 }
 
 export interface FakeComment {
@@ -66,7 +68,7 @@ export function fakeGitHub(o: { repo: string; token: string; pulls?: FakePull[];
     number: p.number,
     state: p.state,
     head: { sha: p.headSha, label: p.headLabel },
-    base: { sha: p.baseSha, repo: { full_name: p.baseRepo } },
+    base: { sha: p.baseSha, ref: p.baseRef ?? 'main', repo: { full_name: p.baseRepo } },
   });
 
   gh.fetch = (async (input: string | URL | Request, init?: RequestInit) => {

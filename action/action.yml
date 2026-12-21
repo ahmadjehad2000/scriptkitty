@@ -33,7 +33,7 @@ inputs:
     description: Token for the PR comment and commit status (comment mode only; needs pull-requests write and statuses write).
     default: ${{ github.token }}
   pr-number:
-    description: Pull request number (comment mode). Default is the workflow_run payload, or for fork pull requests a lookup by head; always verified against the run's head SHA.
+    description: Extra pull request to consider (comment mode). Every open pull request whose head is the run's head SHA is found anyway, and each is verified against it.
     default: ''
   working-directory:
     description: Repository root to analyse, relative to GITHUB_WORKSPACE. SARIF locations are relative to it.

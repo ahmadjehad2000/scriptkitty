@@ -51,7 +51,7 @@ function write(dir: string, files: Files): void {
  * bump-adds-postinstall as a repository with two commits, base then head (the head checked out), lockfiles pointed
  * at a live fake registry. `head` adds or replaces head files before the head commit.
  */
-async function repo(o: { head?: Files } = {}) {
+async function repo(o: { head?: Files; next?: boolean } = {}) {
   const r = await startFakeRegistry(SCENARIOS['bump-adds-postinstall'].registry);
   open.push(r);
   const dir = newDir('repo');
@@ -69,10 +69,20 @@ async function repo(o: { head?: Files } = {}) {
   git('add', '.');
   git('commit', '-q', '-m', 'base');
   const base = git('rev-parse', 'HEAD');
+  // `next`: a second base branch that already carries the head's lockfile (so the head is clean against it)
+  let next = '';
+  if (o.next === true) {
+    git('checkout', '-q', '-b', 'next');
+    write(dir, await side('head'));
+    git('add', '.');
+    git('commit', '-q', '-m', 'next');
+    next = git('rev-parse', 'HEAD');
+    git('checkout', '-q', '-');
+  }
   write(dir, { ...(await side('head')), ...o.head });
   git('add', '.');
   git('commit', '-q', '-m', 'head');
-  return { r, dir, base, head: git('rev-parse', 'HEAD'), git };
+  return { r, dir, base, next, head: git('rev-parse', 'HEAD'), git };
 }
 
 interface Run {
@@ -191,8 +201,16 @@ describe('action: comment mode (stage 2)', () => {
     return p;
   }
 
-  async function stage2(o: { head?: Files; pull?: (shas: { base: string; head: string }) => Partial<FakePull>; prs?: number[]; failOn?: string; before?: (dir: string, temp: string) => void }) {
-    const x = await repo(o.head !== undefined ? { head: o.head } : {});
+  async function stage2(o: {
+    head?: Files;
+    next?: boolean;
+    pull?: (shas: { base: string; head: string }) => Partial<FakePull>;
+    /** Further pull requests with the same head. */
+    more?: (shas: { base: string; head: string; next: string }) => FakePull[];
+    prs?: number[];
+    failOn?: string;
+  }) {
+    const x = await repo({ ...(o.head !== undefined ? { head: o.head } : {}), ...(o.next === true ? { next: true } : {}) });
     const gh: FakeGitHub = fakeGitHub({
       repo: REPO,
       token: TOKEN,
@@ -206,6 +224,7 @@ describe('action: comment mode (stage 2)', () => {
           headLabel: 'kitty-fork:feature',
           ...o.pull?.({ base: x.base, head: x.head }),
         },
+        ...(o.more?.({ base: x.base, head: x.head, next: x.next }) ?? []),
       ],
     });
     const res = await act({
@@ -229,6 +248,52 @@ describe('action: comment mode (stage 2)', () => {
     expect(res.outputs).toMatchObject({ findings: '1', high: '1', 'exit-code': '1' });
     expect(res.code).toBe(1);
     for (const s of [res.out, res.err, res.summary, comments[0]!.body]) expect(s).not.toContain(TOKEN);
+  });
+
+  it('I1: pull requests sharing the head with different bases get their own comments and ONE worst-verdict status', async () => {
+    const { gh, res, head, r } = await stage2({
+      prs: [7],
+      next: true,
+      more: ({ head: h, next }) => [{ number: 8, state: 'open', headSha: h, baseSha: next, baseRef: 'next', baseRepo: REPO, headLabel: 'second-fork:feat' }],
+    });
+    // #7 (against main) is dirty, #8 (against next) is clean: the gate takes the worst and names the deciding base
+    expect(gh.statuses).toHaveLength(1);
+    expect(gh.statuses[0]).toMatchObject({ sha: head, state: 'failure' });
+    expect(gh.statuses[0]!.description).toMatch(/^base main: /);
+    expect(gh.statuses[0]!.description.length).toBeLessThanOrEqual(140);
+    const body = (n: number): string => gh.comments.filter((c) => c.pr === n).map((c) => c.body).join('');
+    expect(gh.comments.map((c) => c.pr).sort()).toEqual([7, 8]);
+    expect(body(7)).toContain('NEW_SCRIPTED');
+    expect(body(7)).toContain('scriptkitty status: failure');
+    expect(body(8)).not.toContain('NEW_SCRIPTED');
+    expect(body(8)).toContain('scriptkitty status: success');
+    // one analysis per distinct base, each with its own report file
+    expect(res.outputs['exit-code']).toBe('1');
+    expect(res.code).toBe(1);
+    expect(r.requests.length).toBeGreaterThan(0);
+  });
+
+  it('M3: a first candidate whose head moved is passed over and the second one is analysed', async () => {
+    const { gh } = await stage2({
+      prs: [3, 7],
+      more: ({ base }) => [{ number: 3, state: 'open', headSha: 'e'.repeat(40), baseSha: base, baseRepo: REPO, headLabel: 'kitty-fork:old' }],
+    });
+    expect(gh.comments.map((c) => c.pr)).toEqual([7]);
+    expect(gh.statuses.map((s) => s.state)).toEqual(['failure']);
+  });
+
+  it('more than 10 pull requests sharing the head: an error status and no analysis', async () => {
+    const { gh, res, r } = await stage2({
+      prs: [7],
+      more: ({ base, head: h }) =>
+        Array.from({ length: 10 }, (_, i) => ({ number: 100 + i, state: 'open' as const, headSha: h, baseSha: base, baseRepo: REPO, headLabel: `fork${i}:feat` })),
+    });
+    expect(res.code).toBe(1);
+    expect(gh.statuses).toHaveLength(1);
+    expect(gh.statuses[0]).toMatchObject({ state: 'error' });
+    expect(gh.statuses[0]!.description).toMatch(/more than 10/);
+    expect(gh.comments).toHaveLength(0);
+    expect(r.requests).toHaveLength(0);
   });
 
   it('report-only (no fail-on) posts success', async () => {

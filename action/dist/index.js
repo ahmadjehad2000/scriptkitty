@@ -12167,6 +12167,14 @@ async function findPaged(o, route, path, query, stop) {
   }
   return;
 }
+async function collectPaged(o, route, path, query, keep) {
+  let out = [];
+  return await findPaged(o, route, path, query, (x) => {
+    if (keep(x))
+      out.push(x);
+    return !1;
+  }), out;
+}
 async function upsertPrComment(o) {
   let ours = (c) => isObj6(c) && typeof c.body === "string" && c.body.startsWith(COMMENT_MARKER) && isObj6(c.user) && c.user.type === "Bot", found = await findPaged(o, "list comments", `/issues/${o.pr}/comments`, {}, ours), id = isObj6(found) ? found.id : void 0;
   if (typeof id === "number" && Number.isSafeInteger(id))
@@ -12183,7 +12191,7 @@ async function postCommitStatus(o) {
     ...o.targetUrl !== void 0 ? { target_url: o.targetUrl } : {}
   });
 }
-var posInt = (x) => typeof x === "number" && Number.isSafeInteger(x) && x > 0;
+var MAX_PULLS = 10, posInt = (x) => typeof x === "number" && Number.isSafeInteger(x) && x > 0;
 async function resolvePullRequest(o) {
   let run = isObj6(o.event) ? o.event.workflow_run : void 0;
   if (!isObj6(run))
@@ -12193,20 +12201,19 @@ async function resolvePullRequest(o) {
   let headSha = run.head_sha;
   if (typeof headSha !== "string" || !OID_RE2.test(headSha))
     throw new UsageError("workflow_run.head_sha is not a commit SHA");
-  let candidates = [];
+  let candidates = /* @__PURE__ */ new Set;
   if (o.prNumber !== void 0)
-    candidates = [o.prNumber];
-  else
-    candidates = (Array.isArray(run.pull_requests) ? run.pull_requests : []).map((p) => isObj6(p) ? p.number : void 0).filter(posInt);
-  if (candidates.length === 0 && o.prNumber === void 0) {
-    let repo = run.head_repository, owner = isObj6(repo) && isObj6(repo.owner) ? repo.owner.login : void 0, branch = run.head_branch;
-    if (typeof owner === "string" && owner !== "" && typeof branch === "string" && branch !== "") {
-      let hit = await findPaged(o, "list pulls", "/pulls", { state: "open", head: `${owner}:${branch}` }, (p) => isObj6(p) && isObj6(p.head) && p.head.sha === headSha);
-      if (isObj6(hit) && posInt(hit.number))
-        candidates = [hit.number];
-    }
-  }
-  for (let n of candidates) {
+    candidates.add(o.prNumber);
+  let prs = Array.isArray(run.pull_requests) ? run.pull_requests : [];
+  for (let p of prs)
+    if (isObj6(p) && posInt(p.number))
+      candidates.add(p.number);
+  let hits = await collectPaged(o, "list pulls", "/pulls", { state: "open" }, (p) => isObj6(p) && isObj6(p.head) && p.head.sha === headSha);
+  for (let h of hits)
+    if (isObj6(h) && posInt(h.number))
+      candidates.add(h.number);
+  let pulls = [], moved;
+  for (let n of [...candidates].sort((a, b) => a - b)) {
     let pr = await request(o, "GET", "get pull", `/pulls/${n}`);
     if (!isObj6(pr) || !isObj6(pr.head) || !isObj6(pr.base))
       throw new GitHubApiError("GitHub API GET get pull returned an unexpected body", 200);
@@ -12218,14 +12225,18 @@ async function resolvePullRequest(o) {
     let prHead = pr.head.sha;
     if (prHead !== headSha) {
       let now = typeof prHead === "string" && OID_RE2.test(prHead) ? ` (its head is now ${prHead.slice(0, 12)})` : "";
-      return { kind: "skip", reason: `pull request #${n} was updated since this run${now}; the run for the new head checks it` };
+      moved ??= `pull request #${n} was updated since this run${now}; the run for the new head checks it`;
+      continue;
     }
-    let baseSha = pr.base.sha;
+    let baseSha = pr.base.sha, baseRef = pr.base.ref;
     if (typeof baseSha !== "string" || !OID_RE2.test(baseSha))
       throw new GitHubApiError("GitHub API GET get pull returned no base SHA", 200);
-    return { kind: "ok", number: n, headSha, baseSha };
+    if (pulls.push({ number: n, baseSha, baseRef: typeof baseRef === "string" ? baseRef : "" }), pulls.length > MAX_PULLS)
+      return { kind: "too-many", headSha };
   }
-  return { kind: "skip", reason: `no open pull request in ${o.repo} has head ${headSha.slice(0, 12)}` };
+  if (pulls.length > 0)
+    return { kind: "ok", headSha, pulls };
+  return { kind: "skip", reason: moved ?? `no open pull request in ${o.repo} has head ${headSha.slice(0, 12)}` };
 }
 async function pinFileChanged(cwd, base) {
   let [before, after] = await Promise.all([gitReader(cwd, base).read(PIN_FILENAME), fsReader(cwd)(PIN_FILENAME)]);
@@ -12321,7 +12332,7 @@ async function analyze(ctx, cwd) {
   let pinChanged = base !== "" ? await pinFileChanged(cwd, base) : !1;
   return await addSummary(ctx, renderMarkdown(report, { pinFileChanged: pinChanged })), code === 0 ? 0 : 1;
 }
-function verdict(ctx, code, r) {
+function verdictFor(ctx, code, r) {
   let raw = input(ctx, "fail-on"), failOn = parseFailOn(raw === "" ? void 0 : raw), n = (k, what) => `${k} ${what}${k === 1 ? "" : "s"}`;
   if (code === 1)
     return { state: "failure", description: `${n(r.findings.filter((f) => failOn.has(f.kind)).length, "finding")} match fail-on (${raw})` };
@@ -12343,35 +12354,67 @@ async function comment(ctx, cwd) {
   let event = JSON.parse(await readFile3(eventPath, "utf8")), prInput = input(ctx, "pr-number");
   if (prInput !== "" && !/^[1-9][0-9]{0,9}$/.test(prInput))
     throw new ActionError("pr-number must be a pull request number");
-  let opts = { api, repo, token, ...ctx.fetch !== void 0 ? { fetch: ctx.fetch } : {} }, pr = await resolvePullRequest({ ...opts, event, ...prInput !== "" ? { prNumber: Number(prInput) } : {} });
-  if (pr.kind === "skip")
-    return command(ctx, "notice", `scriptkitty: skipped, ${pr.reason}`), 0;
-  let runId = ctx.env.GITHUB_RUN_ID ?? "", server = ctx.env.GITHUB_SERVER_URL ?? "", targetUrl = /^[0-9]+$/.test(runId) && /^https:\/\/[^\s/]+$/.test(server) ? `${server}/${repo}/actions/runs/${runId}` : void 0, status = (v) => postCommitStatus({ ...opts, sha: pr.headSha, ...v, ...targetUrl !== void 0 ? { targetUrl } : {} }), fail = async (msg, description) => (ctx.stderr(`error: ${sanitizeText(msg, 1000)}
+  let opts = { api, repo, token, ...ctx.fetch !== void 0 ? { fetch: ctx.fetch } : {} }, res = await resolvePullRequest({ ...opts, event, ...prInput !== "" ? { prNumber: Number(prInput) } : {} });
+  if (res.kind === "skip")
+    return command(ctx, "notice", `scriptkitty: skipped, ${res.reason}`), 0;
+  let runId = ctx.env.GITHUB_RUN_ID ?? "", server = ctx.env.GITHUB_SERVER_URL ?? "", targetUrl = /^[0-9]+$/.test(runId) && /^https:\/\/[^\s/]+$/.test(server) ? `${server}/${repo}/actions/runs/${runId}` : void 0, status = (v) => postCommitStatus({ ...opts, sha: res.headSha, ...v, ...targetUrl !== void 0 ? { targetUrl } : {} }), fail = async (msg, description) => (ctx.stderr(`error: ${sanitizeText(msg, 1000)}
 `), await status({ state: "error", description }).catch((e) => apiError(ctx, e)), 1);
+  if (res.kind === "too-many")
+    return fail(`more than ${MAX_PULLS} open pull requests have head ${res.headSha}; scriptkitty checks at most ${MAX_PULLS}`, `more than ${MAX_PULLS} open pull requests share this head commit; scriptkitty checks at most ${MAX_PULLS}`);
   try {
-    return await commentVerified(ctx, cwd, { ...opts, pr, reportFile, status, fail });
+    return await commentVerified(ctx, cwd, { ...opts, headSha: res.headSha, pulls: res.pulls, reportFile, status, fail });
   } catch (e) {
     throw await status({ state: "error", description: "scriptkitty failed; see the workflow run" }).catch(() => {
       return;
     }), e;
   }
 }
+var SEVERITY_ORDER = { error: 3, failure: 2, success: 1, pending: 0 };
+function perBase(file, baseSha) {
+  let ext = path8.extname(file);
+  return `${file.slice(0, file.length - ext.length)}-${baseSha.slice(0, 12)}${ext}`;
+}
 async function commentVerified(ctx, cwd, o) {
-  let { pr } = o, head = await gitHeadSha(cwd);
-  if (head !== pr.headSha)
-    return o.fail(`the checkout (${head ?? "no commit"}) is not the pull request head ${pr.headSha}; check out github.event.workflow_run.head_sha`, "the checkout is not the pull request head; see the workflow run");
-  let { code, report } = await check2(ctx, cwd, { base: pr.baseSha, reportFile: o.reportFile });
-  if (await setOutput(ctx, "exit-code", code), report === void 0)
-    return o.fail("scriptkitty could not analyse the pull request", "scriptkitty could not analyse this pull request; see the workflow run");
-  await reportOutputs(ctx, report);
-  let v = verdict(ctx, code, report), body = commentBody(report, { pinFileChanged: await pinFileChanged(cwd, pr.baseSha), verdict: v, headSha: pr.headSha, baseSha: pr.baseSha });
-  await addSummary(ctx, body);
-  let posted = !0;
-  return await upsertPrComment({ ...o, pr: pr.number, body }).catch((e) => {
+  let head = await gitHeadSha(cwd);
+  if (head !== o.headSha)
+    return o.fail(`the checkout (${head ?? "no commit"}) is not the pull request head ${o.headSha}; check out github.event.workflow_run.head_sha`, "the checkout is not the pull request head; see the workflow run");
+  let bases = /* @__PURE__ */ new Map;
+  for (let p of o.pulls)
+    if (!bases.has(p.baseSha))
+      bases.set(p.baseSha, p.baseRef);
+  let results = /* @__PURE__ */ new Map;
+  for (let [baseSha, baseRef] of bases) {
+    let reportFile = bases.size === 1 ? o.reportFile : perBase(o.reportFile, baseSha), { code, report } = await check2(ctx, cwd, { base: baseSha, reportFile });
+    if (report === void 0) {
+      ctx.stderr(`error: scriptkitty could not analyse the pull request against base ${sanitizeText(baseSha)}
+`);
+      let verdict = { state: "error", description: "scriptkitty could not analyse this pull request; see the workflow run" };
+      results.set(baseSha, { baseSha, baseRef, code, verdict });
+      continue;
+    }
+    let verdict = verdictFor(ctx, code, report), body = commentBody(report, { pinFileChanged: await pinFileChanged(cwd, baseSha), verdict, headSha: o.headSha, baseSha });
+    await addSummary(ctx, body), results.set(baseSha, { baseSha, baseRef, code, verdict, report, body });
+  }
+  let worst;
+  for (let r of results.values())
+    if (worst === void 0 || SEVERITY_ORDER[r.verdict.state] > SEVERITY_ORDER[worst.verdict.state])
+      worst = r;
+  let decided = worst;
+  if (await setOutput(ctx, "exit-code", decided.code), decided.report !== void 0)
+    await reportOutputs(ctx, decided.report);
+  let posted = decided.body !== void 0;
+  for (let p of o.pulls) {
+    let body = results.get(p.baseSha).body;
+    if (body === void 0)
+      continue;
+    await upsertPrComment({ ...o, pr: p.number, body }).catch((e) => {
+      posted = !1, apiError(ctx, e);
+    });
+  }
+  let description = bases.size > 1 ? `base ${sanitizeText(decided.baseRef || decided.baseSha.slice(0, 12), 40)}: ${decided.verdict.description}` : decided.verdict.description;
+  return await o.status({ state: decided.verdict.state, description }).catch((e) => {
     posted = !1, apiError(ctx, e);
-  }), await o.status(v).catch((e) => {
-    posted = !1, apiError(ctx, e);
-  }), posted && code === 0 ? 0 : 1;
+  }), posted && decided.code === 0 ? 0 : 1;
 }
 function apiError(ctx, e) {
   if (e instanceof GitHubApiError || e instanceof UsageError)

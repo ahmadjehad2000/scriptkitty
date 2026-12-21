@@ -33,18 +33,25 @@ fork never gets one:
   processing the pull request head there hands that token to the attacker. scriptkitty never uses it.
 - **`workflow_run`** (stage 2) runs the workflow file from the default branch, with a token that can write. The
   pull request cannot change that file. So stage 2 does the authoritative work itself:
-  1. It resolves the pull request from the `workflow_run` payload. Fork pull requests have no `pull_requests`
-     entry there, so it looks them up by head repository and branch. It then checks via the API that the pull
-     request is open, targets this repository, and still has the run's head SHA. If the pull request was updated
-     since, stage 2 skips with a notice, and the run for the new head checks it.
+  1. It finds every open pull request in this repository whose head is the run's head commit. It takes them from
+     the `workflow_run` payload, from the `pr-number` input, and from a scan of the open pull requests. The scan
+     catches fork pull requests, which have no `pull_requests` entry in the payload, and the same commit opened
+     from another fork or branch. Each one is checked via the API: it must be open, target this repository, and
+     still have that head. A pull request that was updated since is passed over, because the run for its new head
+     checks it. If none qualifies, stage 2 skips with a notice. If more than 10 share the head, it posts an
+     `error` status and analyses nothing.
   2. It checks that the checkout is exactly that head commit. The checkout is data only: `persist-credentials:
      false`, no install, no scripts.
-  3. It runs `scriptkitty check --base <pull request base SHA>` from the repository root. The registry
-     configuration (`.npmrc`, `.yarnrc.yml`) is read from the base commit, not from the pull request.
+  3. It runs `scriptkitty check --base <base SHA>` from the repository root, once for each distinct base. The
+     registry configuration (`.npmrc`, `.yarnrc.yml`) is read from the base commit, not from the pull request.
   4. It works out itself whether `scriptkitty.lock.json` changed. Nothing is read from stage 1's artifact.
-  5. It creates or updates one marker comment (`<!-- scriptkitty -->`) on the pull request.
-  6. It posts the commit status `scriptkitty` on the head SHA: `success`, or `failure` per `fail-on`. If
-     the analysis cannot run, it posts `error`.
+  5. It creates or updates one marker comment (`<!-- scriptkitty -->`) on each pull request, showing the result
+     for that pull request's own base.
+  6. It posts one commit status `scriptkitty` on the head commit. A status belongs to the commit, not to a pull
+     request, so it takes the worst result over all the bases: `error` (an analysis could not run), then
+     `failure` (per `fail-on`), then `success`. When the pull requests have different bases, the description
+     names the base branch that decided it. Without this, opening a second pull request with the same commit
+     against a cleaner branch could turn the gate green for the first one.
 
 If a pull request deletes or renames stage 1, stage 2 never runs. No `scriptkitty` status is posted, so the
 required check stays pending and the pull request cannot merge. The gate fails closed.
@@ -198,7 +205,7 @@ The stage 2 job has `contents: read` to check out the head, `pull-requests: writ
 | `report-path` | `scriptkitty-report.json` | JSON report, under `$RUNNER_TEMP`. |
 | `sarif-path` | `scriptkitty.sarif` | SARIF (analyze), under `$RUNNER_TEMP`. |
 | `github-token` | `github.token` | Comment mode: posts the comment and the status. |
-| `pr-number` | from the event | Comment mode override. It is still checked against the run's head SHA. |
+| `pr-number` | empty | Comment mode: an extra pull request to consider. Every open pull request with the run's head is found anyway, and each is verified. |
 | `working-directory` | `.` | Repository root to analyse, relative to the workspace. |
 
 ## Outputs

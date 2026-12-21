@@ -5,6 +5,7 @@ import {
   commentBody,
   GitHubApiError,
   MAX_COMMENT_CHARS,
+  MAX_PULLS,
   postCommitStatus,
   resolvePullRequest,
   upsertPrComment,
@@ -136,10 +137,16 @@ describe('resolvePullRequest', () => {
     ...(prNumber !== undefined ? { prNumber } : {}),
   });
 
+  const ok = (...pulls: [number, string, string?][]) => ({
+    kind: 'ok',
+    headSha: HEAD,
+    pulls: pulls.map(([number, baseSha, baseRef]) => ({ number, baseSha, baseRef: baseRef ?? 'main' })),
+  });
+
   it('takes the number from the payload and verifies the head sha via the API', async () => {
     const gh = fakeGitHub({ repo: REPO, token: TOKEN, pulls: [pull()] });
-    expect(await resolvePullRequest(opts(gh, runEvent(HEAD, [7])))).toEqual({ kind: 'ok', number: 7, headSha: HEAD, baseSha: BASE });
-    expect(gh.calls.map((c) => `${c.method} ${c.path}`)).toEqual([`GET /repos/${REPO}/pulls/7`]);
+    expect(await resolvePullRequest(opts(gh, runEvent(HEAD, [7])))).toEqual(ok([7, BASE]));
+    expect(gh.calls.map((c) => `${c.method} ${c.path}`)).toEqual([`GET /repos/${REPO}/pulls`, `GET /repos/${REPO}/pulls/7`]);
   });
 
   it('skips when the pull request was updated since the run (head sha mismatch)', async () => {
@@ -149,11 +156,37 @@ describe('resolvePullRequest', () => {
     expect(res.kind === 'skip' && res.reason).toMatch(/updated since/);
   });
 
-  it('finds a fork pull request (empty pull_requests) by head label and sha', async () => {
+  it('M3: passes over a candidate whose head moved and verifies the next one', async () => {
     const gh = fakeGitHub({ repo: REPO, token: TOKEN, pulls: [pull({ number: 3, headSha: NEWER }), pull({ number: 9 })] });
-    expect(await resolvePullRequest(opts(gh, runEvent(HEAD)))).toEqual({ kind: 'ok', number: 9, headSha: HEAD, baseSha: BASE });
+    expect(await resolvePullRequest(opts(gh, runEvent(HEAD, [3, 9])))).toEqual(ok([9, BASE]));
+    expect(gh.calls.filter((c) => /\/pulls\/\d+$/.test(c.path)).map((c) => c.path)).toEqual([`/repos/${REPO}/pulls/3`, `/repos/${REPO}/pulls/9`]);
+  });
+
+  it('finds a fork pull request (empty pull_requests) among the open pull requests by head sha', async () => {
+    const gh = fakeGitHub({ repo: REPO, token: TOKEN, pulls: [pull({ number: 3, headSha: NEWER }), pull({ number: 9 })] });
+    expect(await resolvePullRequest(opts(gh, runEvent(HEAD)))).toEqual(ok([9, BASE]));
     const list = gh.calls.find((c) => c.path === `/repos/${REPO}/pulls`)!;
-    expect(list.query).toMatchObject({ state: 'open', head: 'kitty-fork:feature', per_page: '100' });
+    expect(list.query).toMatchObject({ state: 'open', per_page: '100', page: '1' });
+  });
+
+  it('I1: returns every open pull request sharing the head, from any fork, each with its own base', async () => {
+    const OTHER = 'd'.repeat(40);
+    const gh = fakeGitHub({
+      repo: REPO,
+      token: TOKEN,
+      pulls: [pull({ number: 7 }), pull({ number: 8, baseSha: OTHER, baseRef: 'next', headLabel: 'second-fork:feat' })],
+    });
+    // the run belongs to #7 only; #8 (the same commit from another fork) is found too
+    expect(await resolvePullRequest(opts(gh, runEvent(HEAD, [7])))).toEqual(ok([7, BASE], [8, OTHER, 'next']));
+  });
+
+  it(`caps the set at ${MAX_PULLS} pull requests`, async () => {
+    const many = (n: number) => Array.from({ length: n }, (_, i) => pull({ number: i + 1 }));
+    const gh10 = fakeGitHub({ repo: REPO, token: TOKEN, pulls: many(MAX_PULLS) });
+    const res10 = await resolvePullRequest(opts(gh10, runEvent(HEAD)));
+    expect(res10.kind === 'ok' && res10.pulls).toHaveLength(MAX_PULLS);
+    const gh11 = fakeGitHub({ repo: REPO, token: TOKEN, pulls: many(MAX_PULLS + 1) });
+    expect(await resolvePullRequest(opts(gh11, runEvent(HEAD)))).toEqual({ kind: 'too-many', headSha: HEAD });
   });
 
   it('skips a closed pull request and one that targets another repository', async () => {

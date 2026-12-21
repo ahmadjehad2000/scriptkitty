@@ -5,11 +5,12 @@
  * root), the JSON report and SARIF written under RUNNER_TEMP, the markdown report appended to the job summary.
  * On a fork pull request this stage runs the fork's own copy of the workflow, so nothing it produces is trusted.
  *
- * mode: comment (stage 2, `on: workflow_run`, the base branch's workflow definition; R86): resolves the pull request
- * from the event payload and verifies via the API that its head is still the run's head SHA (otherwise skips), checks
- * that the checkout is that commit, runs `check --base <PR base sha>` itself, computes whether the pin file changed,
- * upserts the marker comment and posts the `scriptkitty` commit status on the head SHA: the merge gate. Any
- * stage-1 artifact is ignored.
+ * mode: comment (stage 2, `on: workflow_run`, the base branch's workflow definition; R86, R89): finds every open
+ * pull request of the repository whose head is still the run's head SHA (verified via the API; none → skip, more
+ * than MAX_PULLS → `error` status), checks that the checkout is that commit, runs `check --base <base sha>` itself
+ * once per distinct base, computes whether the pin file changed, upserts each pull request's marker comment with the
+ * result for its own base, and posts ONE `scriptkitty` commit status on the head SHA with the worst verdict
+ * (error > failure > success): the merge gate. Any stage-1 artifact is ignored.
  *
  * Inputs come from INPUT_* variables; nothing from the event is interpolated into a shell. Both modes write
  * `exit-code`, `findings` and `high` to GITHUB_OUTPUT. The step fails when the check's exit code is not 0.
@@ -29,8 +30,10 @@ import {
   postCommitStatus,
   resolvePullRequest,
   upsertPrComment,
+  MAX_PULLS,
   type ApiOptions,
   type Verdict,
+  type VerifiedPull,
 } from '../../src/integrations/github.js';
 import { renderMarkdown } from '../../src/report/markdown.js';
 import { renderSarif } from '../../src/report/sarif.js';
@@ -127,7 +130,7 @@ async function analyze(ctx: ActionContext, cwd: string): Promise<number> {
   return code === 0 ? 0 : 1;
 }
 
-function verdict(ctx: ActionContext, code: number, r: Report): Verdict {
+function verdictFor(ctx: ActionContext, code: number, r: Report): Verdict {
   const raw = input(ctx, 'fail-on');
   const failOn = parseFailOn(raw === '' ? undefined : raw);
   const n = (k: number, what: string): string => `${k} ${what}${k === 1 ? '' : 's'}`;
@@ -153,66 +156,113 @@ async function comment(ctx: ActionContext, cwd: string): Promise<number> {
   if (prInput !== '' && !/^[1-9][0-9]{0,9}$/.test(prInput)) throw new ActionError('pr-number must be a pull request number');
   const opts = { api, repo, token, ...(ctx.fetch !== undefined ? { fetch: ctx.fetch } : {}) };
 
-  const pr = await resolvePullRequest({ ...opts, event, ...(prInput !== '' ? { prNumber: Number(prInput) } : {}) });
-  if (pr.kind === 'skip') {
-    command(ctx, 'notice', `scriptkitty: skipped, ${pr.reason}`);
+  const res = await resolvePullRequest({ ...opts, event, ...(prInput !== '' ? { prNumber: Number(prInput) } : {}) });
+  if (res.kind === 'skip') {
+    command(ctx, 'notice', `scriptkitty: skipped, ${res.reason}`);
     return 0;
   }
   const runId = ctx.env['GITHUB_RUN_ID'] ?? '';
   const server = ctx.env['GITHUB_SERVER_URL'] ?? '';
   const targetUrl = /^[0-9]+$/.test(runId) && /^https:\/\/[^\s/]+$/.test(server) ? `${server}/${repo}/actions/runs/${runId}` : undefined;
   const status = (v: Verdict): Promise<void> =>
-    postCommitStatus({ ...opts, sha: pr.headSha, ...v, ...(targetUrl !== undefined ? { targetUrl } : {}) });
+    postCommitStatus({ ...opts, sha: res.headSha, ...v, ...(targetUrl !== undefined ? { targetUrl } : {}) });
   const fail = async (msg: string, description: string): Promise<number> => {
     ctx.stderr(`error: ${sanitizeText(msg, 1000)}\n`);
     await status({ state: 'error', description }).catch((e: unknown) => apiError(ctx, e));
     return 1;
   };
+  if (res.kind === 'too-many') {
+    return fail(
+      `more than ${MAX_PULLS} open pull requests have head ${res.headSha}; scriptkitty checks at most ${MAX_PULLS}`,
+      `more than ${MAX_PULLS} open pull requests share this head commit; scriptkitty checks at most ${MAX_PULLS}`,
+    );
+  }
 
   try {
-    return await commentVerified(ctx, cwd, { ...opts, pr, reportFile, status, fail });
+    return await commentVerified(ctx, cwd, { ...opts, headSha: res.headSha, pulls: res.pulls, reportFile, status, fail });
   } catch (e) {
-    // the gate must not stay silent: anything unexpected after the pull request is known posts `error`
+    // the gate must not stay silent: anything unexpected after the pull requests are known posts `error`
     await status({ state: 'error', description: 'scriptkitty failed; see the workflow run' }).catch(() => undefined);
     throw e;
   }
+}
+
+/** The result of one base: its exit code, verdict and (unless the analysis failed) report and comment body. */
+interface BaseResult {
+  baseSha: string;
+  baseRef: string;
+  code: number;
+  verdict: Verdict;
+  report?: Report;
+  body?: string;
+}
+
+const SEVERITY_ORDER: Record<string, number> = { error: 3, failure: 2, success: 1, pending: 0 };
+
+/** `name.ext` → `name-<base12>.ext`, one report file per base when several are analysed. */
+function perBase(file: string, baseSha: string): string {
+  const ext = path.extname(file);
+  return `${file.slice(0, file.length - ext.length)}-${baseSha.slice(0, 12)}${ext}`;
 }
 
 async function commentVerified(
   ctx: ActionContext,
   cwd: string,
   o: ApiOptions & {
-    pr: { number: number; headSha: string; baseSha: string };
+    headSha: string;
+    pulls: VerifiedPull[];
     reportFile: string;
     status: (v: Verdict) => Promise<void>;
     fail: (msg: string, description: string) => Promise<number>;
   },
 ): Promise<number> {
-  const { pr } = o;
   const head = await gitHeadSha(cwd);
-  if (head !== pr.headSha) {
+  if (head !== o.headSha) {
     return o.fail(
-      `the checkout (${head ?? 'no commit'}) is not the pull request head ${pr.headSha}; check out github.event.workflow_run.head_sha`,
+      `the checkout (${head ?? 'no commit'}) is not the pull request head ${o.headSha}; check out github.event.workflow_run.head_sha`,
       'the checkout is not the pull request head; see the workflow run',
     );
   }
-  const { code, report } = await check(ctx, cwd, { base: pr.baseSha, reportFile: o.reportFile });
-  await setOutput(ctx, 'exit-code', code);
-  if (report === undefined) return o.fail('scriptkitty could not analyse the pull request', 'scriptkitty could not analyse this pull request; see the workflow run');
-  await reportOutputs(ctx, report);
-  const v = verdict(ctx, code, report);
-  const body = commentBody(report, { pinFileChanged: await pinFileChanged(cwd, pr.baseSha), verdict: v, headSha: pr.headSha, baseSha: pr.baseSha });
-  await addSummary(ctx, body);
-  let posted = true;
-  await upsertPrComment({ ...o, pr: pr.number, body }).catch((e: unknown) => {
+  // R89: one analysis per distinct base; each pull request gets the result for its own base
+  const bases = new Map<string, string>();
+  for (const p of o.pulls) if (!bases.has(p.baseSha)) bases.set(p.baseSha, p.baseRef);
+  const results = new Map<string, BaseResult>();
+  for (const [baseSha, baseRef] of bases) {
+    const reportFile = bases.size === 1 ? o.reportFile : perBase(o.reportFile, baseSha);
+    const { code, report } = await check(ctx, cwd, { base: baseSha, reportFile });
+    if (report === undefined) {
+      ctx.stderr(`error: scriptkitty could not analyse the pull request against base ${sanitizeText(baseSha)}\n`);
+      const verdict: Verdict = { state: 'error', description: 'scriptkitty could not analyse this pull request; see the workflow run' };
+      results.set(baseSha, { baseSha, baseRef, code, verdict });
+      continue;
+    }
+    const verdict = verdictFor(ctx, code, report);
+    const body = commentBody(report, { pinFileChanged: await pinFileChanged(cwd, baseSha), verdict, headSha: o.headSha, baseSha });
+    await addSummary(ctx, body);
+    results.set(baseSha, { baseSha, baseRef, code, verdict, report, body });
+  }
+  // the gate: the worst verdict over all bases (error > failure > success); the first base wins ties
+  let worst: BaseResult | undefined;
+  for (const r of results.values()) if (worst === undefined || SEVERITY_ORDER[r.verdict.state]! > SEVERITY_ORDER[worst.verdict.state]!) worst = r;
+  const decided = worst!;
+  await setOutput(ctx, 'exit-code', decided.code);
+  if (decided.report !== undefined) await reportOutputs(ctx, decided.report);
+
+  let posted = decided.body !== undefined;
+  for (const p of o.pulls) {
+    const body = results.get(p.baseSha)!.body;
+    if (body === undefined) continue;
+    await upsertPrComment({ ...o, pr: p.number, body }).catch((e: unknown) => {
+      posted = false;
+      apiError(ctx, e);
+    });
+  }
+  const description = bases.size > 1 ? `base ${sanitizeText(decided.baseRef || decided.baseSha.slice(0, 12), 40)}: ${decided.verdict.description}` : decided.verdict.description;
+  await o.status({ state: decided.verdict.state, description }).catch((e: unknown) => {
     posted = false;
     apiError(ctx, e);
   });
-  await o.status(v).catch((e: unknown) => {
-    posted = false;
-    apiError(ctx, e);
-  });
-  return posted && code === 0 ? 0 : 1;
+  return posted && decided.code === 0 ? 0 : 1;
 }
 
 function apiError(ctx: ActionContext, e: unknown): void {

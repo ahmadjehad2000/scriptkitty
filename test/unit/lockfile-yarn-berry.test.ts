@@ -22,6 +22,7 @@ import { regenerateBerryLockfile } from '../fixtures/yarn-berry/regen.js';
 import { berryBuildAllowed, berryConfigFor, berryFetcher, berryModule, berryRead, structUtils } from '../helpers/berry-oracle.js';
 import { memReader } from '../helpers/npm-project.js';
 import { fsExists, fsReader } from '../../src/util/fsread.js';
+import { submoduleRepo } from '../helpers/git-submodule.js';
 import { gitHeadReader, gitReader } from '../../src/util/git.js';
 
 const fixture = (f: string): string => readFileSync(new URL(`../fixtures/yarn-berry/adapter/${f}`, import.meta.url), 'utf8');
@@ -1007,6 +1008,37 @@ describe('yarn berry: the registry Yarn fetches from (R57) and what it verifies 
       expect(brief(await check(ynm, ynm))).toEqual([['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/too many files/)]]);
     } finally {
       BERRY_COMPARE_LIMITS.files = saved;
+      await good.close();
+    }
+  });
+
+  it('R78b (findings r2 N1): a .yarn/cache that is a real git submodule compares by its commit', async () => {
+    const good = await startFakeRegistry(GOOD);
+    const repo = submoduleRepo();
+    try {
+      const z = zeroInstall(good.url);
+      const { [ZIP]: zip, ...rest } = z;
+      repo.put({ 'package.json': PJ, ...rest });
+      const empty = repo.commit('no cache');
+      repo.addSubmodule('.yarn/cache', { [ZIP.slice('.yarn/cache/'.length)]: zip! });
+      const base = repo.commit('base');
+      const run = async (baseSha: string): Promise<Report> => {
+        const b = gitReader(repo.dir, baseSha);
+        const head = await gitHeadReader(repo.dir);
+        return runCheck({ head: fsReader(repo.dir), headExists: fsExists(repo.dir), headCommitted: head!.read, base: b.read, baseExists: b.exists, client: await clientFor(fsReader(repo.dir)) });
+      };
+      const flagged = [['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/"\.yarn\/cache" is a git submodule/)]];
+      expect((await run(base)).findings).toEqual([]);
+      expect(brief(await run(empty)), 'added').toEqual(flagged);
+      repo.bumpSubmodule('.yarn/cache', { [ZIP.slice('.yarn/cache/'.length)]: 'PK evil bytes' });
+      const bumped = repo.commit('bump');
+      expect(brief(await run(base)), 'bumped').toEqual(flagged);
+      expect((await run(bumped)).findings).toEqual([]);
+      repo.removeSubmodule('.yarn/cache');
+      repo.commit('remove');
+      expect(brief(await run(base)), 'removed').toEqual(flagged);
+    } finally {
+      repo.close();
       await good.close();
     }
   });

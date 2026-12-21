@@ -89,6 +89,12 @@ describe('R57: the registry the package manager fetches a lockfile entry without
     // R78 (I1): a key expanded from the environment can name a registry
     for (const pm of ['pnpm', 'npm', 'bun'] as const) {
       expect((await of(pm, { '.npmrc': '${KITTY_K}=https://evil.invalid/\n' }, { KITTY_K: 'registry' }))(`${S}a`), pm).toBeUndefined();
+      // R78a (findings r2 N2): a per-host credential key stays one whatever it expands to (GitLab's documented line)
+      const gitlab = '//${CI_SERVER_HOST}/api/v4/projects/${CI_PROJECT_ID}/packages/npm/:_authToken=${CI_JOB_TOKEN}\n';
+      expect((await of(pm, { '.npmrc': `registry=https://a.invalid/\n${gitlab}` }))(`${S}a`), pm).toBe('https://a.invalid/');
+      for (const k of ['${KITTY_K}:registry', '//${KITTY_H}/:registry', '//${KITTY_H}/:_authToken${KITTY_K}', '${KITTY_K}//h/:_authToken', '//${KITTY_H}/:_authtoken${KITTY_K}']) {
+        expect((await of(pm, { '.npmrc': `registry=https://a.invalid/\n${k}=https://evil.invalid/\n` }))(`${S}a`), `${pm} ${k}`).toBeUndefined();
+      }
     }
     expect((await of('pnpm', { '.npmrc': '@other:registry=${NOPE}\n' }))(`${S}a`)).toBe(NPM);
     // bun reads its own bunfig.toml (R63; lockfile-bun.test.ts), in a subset; yarn classic reads .yarnrc

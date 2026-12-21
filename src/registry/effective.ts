@@ -182,6 +182,26 @@ function iniKey(raw: string): string {
  * The registry keys of one .npmrc (ini) layer. Lines npm's ini parser could read otherwise (a section, a value
  * with `;`, `#` or a backslash, a key spelled `Registry`) make the whole layer unknown (undefined).
  */
+/**
+ * R78/R78a: npm, pnpm and Bun expand ${VAR} in .npmrc keys, so such a key can become any key (a registry, a
+ * cache or modules dir). A per-host credential key (`//…` ending in a literal credential suffix, such as GitLab's
+ * documented `//${CI_SERVER_HOST}/…/:_authToken`) stays a credential key whatever it expands to: exempt.
+ */
+const CREDENTIAL_KEY = /^\/\/.*:(?:_authToken|_auth|username|_password|email|certfile|keyfile)$/;
+const envExpandedKey = (key: string): boolean => key.includes('${') && !CREDENTIAL_KEY.test(key);
+
+/** The .npmrc keys as written (ini-decoded, case kept), for the R78 ${VAR} rule. */
+function npmrcRawKeys(text: string): string[] {
+  const out: string[] = [];
+  for (const line of text.split(/\r?\n|\r/)) {
+    const t = line.trim();
+    if (t === '' || t.startsWith('#') || t.startsWith(';') || t.startsWith('[')) continue;
+    const eq = t.indexOf('=');
+    out.push(iniKey(eq < 0 ? t : t.slice(0, eq)));
+  }
+  return out;
+}
+
 function npmrcLayer(text: string, env: Record<string, string | undefined>): NpmrcLayer | undefined {
   const out: NpmrcLayer = { scopes: new Map() };
   for (const line of text.split(/\r?\n|\r/)) {
@@ -192,8 +212,8 @@ function npmrcLayer(text: string, env: Record<string, string | undefined>): Npmr
     if (eq < 0 && /registry$/i.test(iniKey(t))) return undefined; // ini reads a bare key as `true`
     if (eq <= 0) continue;
     const key = t.slice(0, eq).trim();
-    // R78 (I1): npm, pnpm and Bun expand ${VAR} in keys too, so such a key can be a registry key
-    if (key.includes('${')) return undefined;
+    // R78 (I1), R78a: npm, pnpm and Bun expand ${VAR} in keys too, so such a key can be a registry key
+    if (envExpandedKey(iniKey(key))) return undefined;
     // NC1: the key npm/pnpm see (ini strips quotes, comments and a trailing []); any form of a registry key but
     // the canonical `registry` / `@scope:registry` makes the layer unknown
     if (!/registry$/i.test(iniKey(key))) continue;
@@ -451,7 +471,7 @@ export async function pmInstallRedirect(pm: PmId, read: ReadFile, machine: Machi
       return `${CACHE_REDIRECT_NOTE} (bunfig.toml sets a cache or global directory)`;
     }
     const npmrc = await read('.npmrc');
-    if (npmrc !== undefined && npmrcKeys(npmrc).some((k) => k.includes('cache') || k.includes('\\') || k.includes('${'))) {
+    if (npmrc !== undefined && (npmrcKeys(npmrc).some((k) => k.includes('cache') || k.includes('\\')) || npmrcRawKeys(npmrc).some(envExpandedKey))) {
       return `${CACHE_REDIRECT_NOTE} (.npmrc sets a cache directory, or a key read from the environment)`;
     }
     for (const { file, token } of await bunDotenvKeys(read, machine.env)) {
@@ -470,7 +490,7 @@ export async function pmInstallRedirect(pm: PmId, read: ReadFile, machine: Machi
     // R72: a modules dir in the tree is a node_modules pnpm reuses under another name
     if (keys.some((k) => k.includes('modulesdir'))) return `${CACHE_REDIRECT_NOTE} (.npmrc sets a pnpm modules directory)`;
     // R78 (I1): pnpm expands ${VAR} in keys (`${KITTY_K}=deps`, and ${GITHUB_HEAD_REF} is the PR's): any key
-    if (keys.some((k) => k.includes('${'))) return `${CACHE_REDIRECT_NOTE} (an .npmrc key is read from the environment)`;
+    if (npmrc !== undefined && npmrcRawKeys(npmrc).some(envExpandedKey)) return `${CACHE_REDIRECT_NOTE} (an .npmrc key is read from the environment)`;
     const ws = await read('pnpm-workspace.yaml');
     if (ws !== undefined) {
       // R69 (N1): the keys as pnpm decodes them ("store\u0044ir" is storeDir); YAML that fails strict parsing

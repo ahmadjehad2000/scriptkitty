@@ -12,7 +12,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { UsageError } from '../core/model.js';
-import { checkRel, MAX_FILE_BYTES, type DigestFile, type DirEntry, type LinkTarget, type ReadFile } from './fsread.js';
+import { checkRel, MAX_FILE_BYTES, type DigestFile, type DirEntry, type GitlinkOf, type LinkTarget, type ReadFile } from './fsread.js';
 import { quoteClip } from './lines.js';
 
 export interface GitReader {
@@ -146,8 +146,13 @@ export function gitReader(cwd: string, ref: string, what = 'base ref'): GitReade
     return r.stdout.toString('utf8');
   };
 
+  const gitlink: GitlinkOf = async (rel) => {
+    const e = await entry(rel);
+    return e !== undefined && e.type === 'commit' && e.mode === '160000' && OID_RE.test(e.oid) ? e.oid : undefined;
+  };
+
   return {
-    read: Object.assign(read, { list, digest, linkTarget }),
+    read: Object.assign(read, { list, digest, linkTarget, gitlink }),
     async exists(rel) {
       // A symlink is not a file read() would return, so it does not exist either.
       const e = await entry(rel);

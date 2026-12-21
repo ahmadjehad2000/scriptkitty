@@ -548,6 +548,14 @@ describe('pnpm: what the registry config can and cannot change (R57, R59)', () =
       for (const npmrc of ['${KITTY_K}=deps\n', 'modules-${KITTY_K}=deps\n']) {
         expect(await redirect({ '.npmrc': npmrc }), npmrc).toMatch(/\.npmrc key is read from the environment/);
       }
+      // R78a (findings r2 N2): GitLab's documented credential line is no redirect; any other suffix still is
+      for (const k of ['//${KITTY_H}/:_authToken', '//${KITTY_H}/:_auth', '//${KITTY_H}/:username', '//${KITTY_H}/:_password', '//${KITTY_H}/:email', '//${KITTY_H}/:certfile', '//${KITTY_H}/:keyfile']) {
+        expect(await redirect({ '.npmrc': `${k}=fake-token-x\n` }), k).toBeUndefined();
+      }
+      expect(await redirect({ '.npmrc': '//${CI_SERVER_HOST}/api/v4/projects/${CI_PROJECT_ID}/packages/npm/:_authToken=${CI_JOB_TOKEN}\n' })).toBeUndefined();
+      for (const k of ['//${KITTY_H}/:modules-dir', '//${KITTY_H}/:_authToken${KITTY_K}', '${KITTY_K}//h/:_authToken', '//${KITTY_H}/:x']) {
+        expect(await redirect({ '.npmrc': `${k}=deps\n` }), k).toMatch(/package-manager cache redirected into the repository/);
+      }
       // R69: YAML that fails strict parsing could hide one
       expect(await redirect({ 'pnpm-workspace.yaml': 'a: &x 1\nmodulesDir: *x\n' })).toMatch(/cannot read pnpm-workspace\.yaml/);
       expect(await redirect({ '.npmrc': 'registry=https://registry.npmjs.org/\n', 'pnpm-workspace.yaml': 'packages: []\n' })).toBeUndefined();

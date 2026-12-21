@@ -464,6 +464,12 @@ async function applyBerryCache(
   /** Every top-level entry of one install folder, head against base; removals from the base too. */
   const committed: string[] = [];
   const scan = async (folder: string, kind: 'cache' | 'unplugged', baseUsed: boolean): Promise<void> => {
+    const sub = await submoduleChange(read, baseRead, folder);
+    if (sub === 'same') return;
+    if (sub !== undefined) {
+      all ??= sub;
+      return;
+    }
     const head = await listNames(read, folder);
     if (head === 'unknown') {
       all ??= `cannot tell what Yarn installs from ${quoteClip(folder)} (it cannot be listed)`;
@@ -517,6 +523,26 @@ async function applyBerryCache(
     }
     return out;
   });
+}
+
+/**
+ * R78b: a scanned install folder that is itself a submodule (gitlink), or lies in one, is not in the tree git
+ * lists, but a clone with its submodules checks it out. The folder and each folder above it are looked up, head
+ * and base: the first gitlink found is the commit both must record. 'same' when they do (nothing committed in
+ * the tree changed there), a note when they differ or only one side has it, undefined when neither has one.
+ */
+async function submoduleChange(read: ReadFile, baseRead: ReadFile, folder: string): Promise<string | 'same' | undefined> {
+  const parts = folder.split('/');
+  for (let i = 1; i <= parts.length; i++) {
+    const d = parts.slice(0, i).join('/');
+    const h = await read.gitlink?.(d);
+    const b = await baseRead.gitlink?.(d);
+    if (h === undefined && b === undefined) continue;
+    if (h === b) return 'same';
+    const how = b === undefined ? 'added in the PR' : h === undefined ? 'removed in the PR' : 'moved to another commit';
+    return `${quoteClip(d)} is a git submodule ${how}: a checkout with its submodules installs what that commit holds`;
+  }
+  return undefined;
 }
 
 /**
@@ -656,7 +682,8 @@ async function packageDirs(read: ReadFile, lockfiles: { path: string }[], pkgs: 
       const ents = await listNames(read, d);
       if (ents === 'unknown') return `${quoteClip(d)} cannot be listed`;
       for (const e of ents) {
-        if (e.kind !== 'dir' || e.name === 'node_modules' || e.name.startsWith('.')) continue;
+        // R78b: a submodule is a folder in a checkout with its submodules
+        if ((e.kind !== 'dir' && e.gitlink === undefined) || e.name === 'node_modules' || e.name.startsWith('.')) continue;
         if (++visited > WORKSPACE_DIRS_LIMIT) return 'too many folders to look for workspaces in';
         const sub = d === '' ? e.name : `${d}/${e.name}`;
         found.push(sub);
@@ -840,6 +867,12 @@ async function applyCommittedNodeModules(
   }
   for (const t of trees) {
     if (all !== undefined) break;
+    const sub = await submoduleChange(read, baseRead, t.root);
+    if (sub === 'same') continue;
+    if (sub !== undefined) {
+      all = sub;
+      break;
+    }
     const here = await listNames(read, t.root);
     if (here === 'unknown') all = `cannot tell what is committed in ${quoteClip(t.root)} (it cannot be listed)`;
     if (here === 'unknown' || here.length === 0) continue; // none in the head: the package manager installs afresh

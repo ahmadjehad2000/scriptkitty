@@ -509,6 +509,8 @@ describe('bun: repository .env files (R68) and redirected caches (R67), as Bun 1
 
   it('R67 (C3): a cache or global dir set by the repository (bunfig, .npmrc, .env) redirects every bun entry', async () => {
     expect(await redirect({ ...bunfig, '.env': 'OTHER=1\n', '.npmrc': 'registry=https://n.invalid\n' })).toBeUndefined();
+    // R78a (findings r2 N2): GitLab's documented credential line is no redirect
+    expect(await redirect({ ...bunfig, '.npmrc': '//${CI_SERVER_HOST}/api/v4/projects/${CI_PROJECT_ID}/packages/npm/:_authToken=${CI_JOB_TOKEN}\n' })).toBeUndefined();
     const cases: Record<string, string>[] = [
       { 'bunfig.toml': '[install.cache]\ndir = ".kcache"\n' },
       { 'bunfig.toml': '[install]\ncache = "./kc"\n' },
@@ -519,6 +521,10 @@ describe('bun: repository .env files (R68) and redirected caches (R67), as Bun 1
       // R78 (I1): a key the package manager expands from the environment (${GITHUB_HEAD_REF} is the PR's) can be any key
       { '.npmrc': '${KITTY_K}=./kc\n' },
       { '.npmrc': 'x${KITTY_K}=./kc\n' },
+      // R78a: only a per-host credential suffix is exempt
+      { '.npmrc': '//${KITTY_H}/:x=./kc\n' },
+      { '.npmrc': '//${KITTY_H}/:_authToken${KITTY_K}=./kc\n' },
+      { '.npmrc': '${KITTY_K}//h/:_authToken=./kc\n' },
       { '.env': 'BUN_INSTALL_CACHE_DIR=.kcache\n' },
       { '.env.local': 'export BUN_INSTALL=./kb\n' },
       { '.env.production': 'BUN_INSTALL_GLOBAL_DIR=./kg\n' },

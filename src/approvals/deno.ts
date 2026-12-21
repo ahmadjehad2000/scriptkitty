@@ -64,7 +64,10 @@ function approvalsOf(doc: Record<string, unknown>, file: string): PmApproval[] {
 
 export const denoApprovals: ApprovalReader = {
   pm: 'deno',
-  // Deno reads allowScripts from the deno.json beside the deno.lock it uses (the root one when none is given)
+  // Deno reads allowScripts from the deno.json beside the deno.lock it uses (the root one when none is given).
+  // Limit (findings r2 m1): a PmApproval has no lockfile scope (name + pm + via) and the engine matches approvals
+  // by name, so with several deno.lock files a name allowed beside one counts as approved for all of them. The
+  // model is left as it is; `via` names the deno.json each approval came from.
   async read(read, lockfiles) {
     const locks = (lockfiles ?? []).filter((p) => path.posix.basename(p) === 'deno.lock');
     const dirs = [...new Set(locks.length === 0 ? [''] : locks.map((p) => path.posix.dirname(p)))];

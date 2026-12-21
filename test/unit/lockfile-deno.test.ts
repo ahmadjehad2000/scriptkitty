@@ -20,6 +20,7 @@ import { startFakeRegistry, type FakePkg } from '../fake-registry/server.js';
 import { DENO_FIXTURE_DIR, regenerateDenoFixture } from '../fixtures/deno/regen.js';
 import { memReader } from '../helpers/npm-project.js';
 import { fsExists, fsReader } from '../../src/util/fsread.js';
+import { submoduleRepo } from '../helpers/git-submodule.js';
 import { gitHeadReader, gitReader } from '../../src/util/git.js';
 
 const fixture = (f: string): string => readFileSync(`${DENO_FIXTURE_DIR}/${f}`, 'utf8');
@@ -499,6 +500,44 @@ describe('deno: runCheck end to end', () => {
       expect(bumped.map((f) => [f.name, f.detail])).toEqual([[`${S}plain`, expect.stringMatching(/node_modules\/\.deno\/@kitty-fixture\+plain@1\.0\.0/)]]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+      await r.close();
+    }
+  });
+
+  it('R78b (findings r2 N1, probe18 d2): a whole node_modules that is a real git submodule compares by its commit', async () => {
+    const r = await startFakeRegistry(GOOD, { registryLayout: true });
+    const repo = submoduleRepo();
+    try {
+      const NM = { '.deno/.initialized': '', [`.deno/${S.slice(0, -1)}+plain@1.0.0/node_modules/${S}plain/m.js`]: 'module.exports = 1;\n' };
+      repo.put({ 'deno.lock': denoLock(r), 'package.json': PJ, '.npmrc': `registry=${r.url}\n` });
+      const empty = repo.commit('no node_modules');
+      repo.addSubmodule('node_modules', NM);
+      const base = repo.commit('base');
+      const check = async (baseSha: string) => {
+        const b = gitReader(repo.dir, baseSha);
+        const head = await gitHeadReader(repo.dir);
+        return runCheck({ head: fsReader(repo.dir), headExists: fsExists(repo.dir), headCommitted: head!.read, base: b.read, baseExists: b.exists, client: await clientFor(fsReader(repo.dir)) });
+      };
+      const flagged = (rep: Awaited<ReturnType<typeof check>>) => rep.findings.filter((f) => f.kind === 'UNVERIFIABLE').map((f) => [f.name, f.detail]);
+      const all = [
+        [`${S}plain`, expect.stringMatching(/"node_modules" is a git submodule/)],
+        [`${S}sh`, expect.stringMatching(/"node_modules" is a git submodule/)],
+      ];
+      // the same submodule commit: nothing committed changed
+      expect(kinds(await check(base))).toEqual([['PENDING', `${S}sh`]]);
+      // added in the PR
+      expect(flagged(await check(empty))).toEqual(all);
+      // bumped to a commit with an edited m.js: Deno installs that checkout
+      repo.bumpSubmodule('node_modules', { [`.deno/${S.slice(0, -1)}+plain@1.0.0/node_modules/${S}plain/m.js`]: 'pwn();\n' });
+      const bumped = repo.commit('bump');
+      expect(flagged(await check(base))).toEqual(all);
+      expect(kinds(await check(bumped))).toEqual([['PENDING', `${S}sh`]]);
+      // removed in the PR
+      repo.removeSubmodule('node_modules');
+      repo.commit('remove');
+      expect(flagged(await check(base))).toEqual(all);
+    } finally {
+      repo.close();
       await r.close();
     }
   });

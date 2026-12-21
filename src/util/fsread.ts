@@ -33,11 +33,15 @@ export type DigestFile = (relPath: string) => Promise<{ sha256: string; size: nu
  */
 export type LinkTarget = (relPath: string) => Promise<string | undefined>;
 
+/** R78b: the commit a submodule (gitlink) at `relPath` records; undefined when there is none there. */
+export type GitlinkOf = (relPath: string) => Promise<string | undefined>;
+
 /**
  * Read a file of a tree; `list`, when the tree can be listed, names a directory's entries; `digest`, when the
- * tree can hash files, gives their raw bytes' SHA-256; `linkTarget`, when it can read links, a symlink's target.
+ * tree can hash files, gives their raw bytes' SHA-256; `linkTarget`, when it can read links, a symlink's target;
+ * `gitlink`, in a git tree, the commit a submodule at a path records.
  */
-export type ReadFile = ((relPath: string) => Promise<string | undefined>) & { list?: ListDir; digest?: DigestFile; linkTarget?: LinkTarget };
+export type ReadFile = ((relPath: string) => Promise<string | undefined>) & { list?: ListDir; digest?: DigestFile; linkTarget?: LinkTarget; gitlink?: GitlinkOf };
 
 export const MAX_FILE_BYTES = 50 * 1024 * 1024;
 

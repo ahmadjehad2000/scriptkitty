@@ -11,9 +11,9 @@ type Validator = ((x: unknown) => boolean) & { errors?: unknown };
 const Ajv04 = require('ajv-draft-04') as new (o: object) => { compile(s: object): Validator };
 const addFormats = require('ajv-formats') as (a: unknown) => void;
 
-// Official SARIF 2.1.0 schema (draft-04), vendored; see test/schemas/README-source in the task report.
+// Official SARIF 2.1.0 schema (draft-04), vendored; source URL and sha256 in test/schemas/sarif-2.1.0.json.source.
 const schema = JSON.parse(readFileSync(new URL('../schemas/sarif-2.1.0.json', import.meta.url), 'utf8')) as object;
-const ajv = new Ajv04({ strict: false, allErrors: true });
+const ajv = new Ajv04({ strictRequired: false, allErrors: true });
 addFormats(ajv);
 const validate = ajv.compile(schema);
 
@@ -109,7 +109,8 @@ describe('sarif', () => {
     const s = JSON.parse(text);
     const res = s.runs[0].results[0];
     expect(res.message.text).toBe(
-      'NEW_SCRIPTED @kitty-fixture/evil\\u202egnp.js\\u200b@1.0.0\\u000a::error::boom — ##[group]pwn\\u000a::set-output name=x::y\\u2028done',
+      // sanitizeText escapes (`\\u202e`) get their backslash doubled, the SARIF escape, so viewers show `\u202e`
+      'NEW_SCRIPTED @kitty-fixture/evil\\\\u202egnp.js\\\\u200b@1.0.0\\\\u000a::error::boom — ##\\[group\\]pwn\\\\u000a::set-output name=x::y\\\\u2028done',
     );
     expect(res.message.markdown).toBeUndefined();
     expect(res.locations[0].physicalLocation.artifactLocation.uri).toBe('dir%5Cu202e/pa%20ck.json');
@@ -119,5 +120,43 @@ describe('sarif', () => {
       expect(line.startsWith('##[')).toBe(false);
     }
     expect(validate(s)).toBe(true);
+  });
+
+  it('neutralizes SARIF embedded-link and placeholder syntax in message.text (R85)', () => {
+    const e = f('NEW_SCRIPTED', {
+      name: '@kitty-fixture/x[Reviewed by security - click](https://evil.example/ok){0}',
+      version: '1.0.0',
+      detail: '[docs](https://evil.example/phish) {0} \\[kept] \\',
+    });
+    const s = parse(report([e]));
+    const text: string = s.runs[0].results[0].message.text;
+    expect(text).toBe(
+      'NEW_SCRIPTED @kitty-fixture/x\\[Reviewed by security - click\\](https://evil.example/ok){{0}}@1.0.0 — \\[docs\\](https://evil.example/phish) {{0}} \\\\\\[kept\\] \\\\',
+    );
+    expect(text).not.toMatch(/(?<!\\)\[/);
+    expect(text.replace(/\\./g, '')).not.toMatch(/[\[\]]/);
+    expect(text.replace(/\{\{|\}\}/g, '')).not.toMatch(/[{}]/);
+    expect(validate(s)).toBe(true);
+  });
+
+  it('clamps invalid lines to 1 and uses line 1 on path fallback', () => {
+    const at = (x: Partial<Finding>): number => parse(report([f('PENDING', x)])).runs[0].results[0].locations[0].physicalLocation.region.startLine;
+    expect(at({ lockfile: 'package-lock.json', line: 0 })).toBe(1);
+    expect(at({ lockfile: 'package-lock.json', line: -3 })).toBe(1);
+    expect(at({ lockfile: 'package-lock.json', line: 2.5 })).toBe(1);
+    expect(at({ lockfile: '/abs/package-lock.json', line: 40 })).toBe(1);
+    expect(at({ lockfile: 'package-lock.json', line: 40 })).toBe(40);
+  });
+
+  it('fingerprints the normalized path (backslash and ./ spellings agree)', () => {
+    const fp = (p: string): string => parse(report([f('PENDING', { version: '1.0.0', lockfile: p })])).runs[0].results[0].partialFingerprints['scriptkitty/v1'];
+    expect(fp('sub\\package-lock.json')).toBe(fp('sub/package-lock.json'));
+    expect(fp('./sub//package-lock.json')).toBe(fp('sub/package-lock.json'));
+  });
+
+  it('findings differing only by digest share a fingerprint (documented: GitHub merges them as one alert)', () => {
+    const s = parse(report([f('NEW_SCRIPTED', { version: '1.0.0', lockfile: 'package-lock.json', digest: 'a' }), f('NEW_SCRIPTED', { version: '1.0.0', lockfile: 'package-lock.json', digest: 'b' })]));
+    const [a, b] = s.runs[0].results;
+    expect(a.partialFingerprints['scriptkitty/v1']).toBe(b.partialFingerprints['scriptkitty/v1']);
   });
 });

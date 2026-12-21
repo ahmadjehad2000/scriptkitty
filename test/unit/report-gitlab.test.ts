@@ -99,7 +99,7 @@ describe('gitlab code quality', () => {
     );
     const o = JSON.parse(text)[0];
     expect(o.description).toBe(
-      'NEW_SCRIPTED @kitty-fixture/evil\\u202egnp.js\\u200b@1.0.0\\u000a::error::boom: ##[group]pwn\\u000a::set-output name=x::y\\u2028done',
+      'NEW_SCRIPTED @kitty-fixture/evil\\u202egnp.js\\u200b@1.0.0\\u000a::error::boom: ##\\u005bgroup\\u005dpwn\\u000a::set-output name=x::y\\u2028done',
     );
     expect(o.location.path).toBe('dir\\u202e/pa ck.json');
     expect(text).not.toMatch(/[\u202e\u200b\u2028]/);
@@ -107,5 +107,19 @@ describe('gitlab code quality', () => {
       expect(line.startsWith('::')).toBe(false);
       expect(line.startsWith('##[')).toBe(false);
     }
+  });
+
+  it('defangs brackets and angle brackets in the description (R85)', () => {
+    const o = parse(report([f('NEW_SCRIPTED', { name: '@kitty-fixture/x[click](https://evil.example/ok)<img src=x>', version: '1.0.0', detail: '[a](b) <b>' })]))[0];
+    expect(o.description).toBe('NEW_SCRIPTED @kitty-fixture/x\\u005bclick\\u005d(https://evil.example/ok)\\u003cimg src=x\\u003e@1.0.0: \\u005ba\\u005d(b) \\u003cb\\u003e');
+    expect(o.description).not.toMatch(/[\[\]<>]/);
+  });
+
+  it('clamps invalid lines to 1 and fingerprints the normalized path', () => {
+    const o = parse(report([f('PENDING', { version: '1', lockfile: 'a\\package-lock.json', line: 0 }), f('PENDING', { version: '1', lockfile: 'a/package-lock.json', line: 4 })]));
+    expect(o[0].location.lines.begin).toBe(1);
+    expect(o[1].location.lines.begin).toBe(4);
+    expect(o[0].fingerprint).not.toBe(o[1].fingerprint); // same normalized key: second is disambiguated, never dropped
+    expect(o[0].fingerprint).toBe(sha256Hex('["PENDING","@kitty-fixture/a","1","a/package-lock.json"]'));
   });
 });

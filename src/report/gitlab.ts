@@ -1,6 +1,6 @@
 import type { Report } from '../core/model.js';
 import { SEVERITY } from '../core/model.js';
-import { findingFingerprint, findingLocation, findingSubject } from './location.js';
+import { defang, findingFingerprint, findingLocation, findingSubject } from './location.js';
 import { sanitizeText } from './sanitize.js';
 
 const LEVEL = { high: 'critical', warn: 'minor', info: 'info' } as const;
@@ -16,7 +16,7 @@ export function renderGitlab(r: Report): string {
     if (n > 0) fingerprint = findingFingerprint(f, n);
     const loc = findingLocation(f, r);
     return {
-      description: `${findingSubject(f)}: ${sanitizeText(f.detail)}`,
+      description: defang(`${findingSubject(f)}: ${sanitizeText(f.detail)}`),
       check_name: f.kind,
       fingerprint,
       severity: LEVEL[SEVERITY[f.kind]],

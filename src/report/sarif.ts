@@ -1,6 +1,6 @@
 import type { FindingKind, Report } from '../core/model.js';
 import { SEVERITY } from '../core/model.js';
-import { findingFingerprint, findingLocation, findingSubject } from './location.js';
+import { findingFingerprint, findingLocation, findingSubject, sarifText } from './location.js';
 import { sanitizeText } from './sanitize.js';
 
 const HELP_URI = 'https://github.com/ahmadjehad2000/scriptkitty#what-it-flags-on-every-pr';
@@ -28,7 +28,7 @@ export function renderSarif(r: Report): string {
       ruleId: f.kind,
       ruleIndex: KINDS.indexOf(f.kind),
       level: LEVEL[SEVERITY[f.kind]],
-      message: { text: `${findingSubject(f)} — ${sanitizeText(f.detail)}` },
+      message: { text: sarifText(`${findingSubject(f)} — ${sanitizeText(f.detail)}`) },
       locations: [{ physicalLocation: { artifactLocation: { uri }, region: { startLine: loc.line } } }],
       partialFingerprints: { 'scriptkitty/v1': findingFingerprint(f) },
     };

@@ -1,0 +1,33 @@
+{
+  "name": "scriptkitty",
+  "version": "0.1.0",
+  "description": "Guards against new or changed npm install scripts by pinning approvals to a content digest.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "scriptkitty": "bin/scriptkitty.js"
+  },
+  "files": [
+    "bin",
+    "dist",
+    "schema"
+  ],
+  "scripts": {
+    "build": "tsc -p .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "bundle:action": "bun build action/src/main.ts --target=node --outfile action/dist/index.js --minify-syntax"
+  },
+  "dependencies": {
+    "yaml": "2.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "fast-check": "5.0.1",
+    "typescript": "7.1.2",
+    "vitest": "5.1.2"
+  }
+}

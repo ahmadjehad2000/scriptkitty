@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -113,6 +113,38 @@ describe('gitReader', () => {
     expect(e.message).toContain('fetch-depth: 0');
     expect(e.message).toContain(first);
     await usageError(gitReader(clone, 'HEAD~1').read('package.json'));
+  });
+
+  it.skipIf(process.platform === 'win32')('a symlink at the ref: exists() is false and read() refuses', async () => {
+    const dir = join(tmp, 'links');
+    mkdirSync(dir);
+    git(dir, 'init', '-q');
+    git(dir, 'config', 'user.name', 'kitty-fixture');
+    git(dir, 'config', 'user.email', 'kitty-fixture@example.invalid');
+    writeFileSync(join(dir, 'real.json'), '{}\n');
+    symlinkSync('real.json', join(dir, 'package-lock.json'));
+    git(dir, 'add', '.');
+    git(dir, 'commit', '-q', '-m', 'links');
+    const g = gitReader(dir, 'HEAD');
+    expect(await g.exists('real.json')).toBe(true);
+    expect(await g.exists('package-lock.json')).toBe(false);
+    const e = await usageError(g.read('package-lock.json'));
+    expect(e.message).toContain('symbolic link');
+  });
+
+  it.skipIf(process.platform === 'win32')('git killed by a signal → UsageError', async () => {
+    const bin = join(tmp, 'fake-bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'git'), '#!/bin/sh\nkill -KILL $$\n');
+    chmodSync(join(bin, 'git'), 0o755);
+    const saved = process.env['PATH'];
+    process.env['PATH'] = bin;
+    try {
+      const e = await usageError(gitReader(repo, 'HEAD').read('package.json'));
+      expect(e.message).toContain('SIGKILL');
+    } finally {
+      process.env['PATH'] = saved;
+    }
   });
 
   it('outside a git repository → UsageError', async () => {

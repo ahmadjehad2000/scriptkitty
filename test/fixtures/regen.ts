@@ -35,9 +35,15 @@ export async function buildScenarioFixtures(name: ScenarioName): Promise<Record<
       const d = r.dist(n, v);
       return { tarball: FIXTURE_REGISTRY + d.tarball.slice(r.url.length), integrity: d.integrity };
     };
-    const side = (deps: typeof s.base): Files =>
-      npmProject({ ...common, deps, dist, ...(pinFile !== undefined ? { pinFile } : {}) });
-    return { base: side(s.base), head: side(s.head) };
+    const side = (deps: typeof s.base, allowScripts: string[] | undefined): Files =>
+      npmProject({
+        ...common,
+        deps,
+        dist,
+        ...(pinFile !== undefined ? { pinFile } : {}),
+        ...(allowScripts !== undefined ? { allowScripts } : {}),
+      });
+    return { base: side(s.base, s.allowScripts?.base), head: side(s.head, s.allowScripts?.head) };
   } finally {
     await r.close();
   }

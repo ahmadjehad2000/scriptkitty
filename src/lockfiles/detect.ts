@@ -1,5 +1,5 @@
 import type { ReadFile } from '../util/fsread.js';
-import { LockfileError, type LockfileAdapter } from './types.js';
+import { LockfileError, NoLockfileError, type LockfileAdapter } from './types.js';
 import { npmAdapter } from './npm.js';
 
 const adapters: LockfileAdapter[] = [];
@@ -7,6 +7,16 @@ const adapters: LockfileAdapter[] = [];
 /** Later tasks append adapters here. Idempotent. */
 export function registerAdapter(adapter: LockfileAdapter): void {
   if (!adapters.includes(adapter)) adapters.push(adapter);
+}
+
+/** Remove a registered adapter (tests use it to stand in for one). */
+export function unregisterAdapter(adapter: LockfileAdapter): void {
+  const i = adapters.indexOf(adapter);
+  if (i >= 0) adapters.splice(i, 1);
+}
+
+export function registeredAdapters(): readonly LockfileAdapter[] {
+  return [...adapters];
 }
 
 registerAdapter(npmAdapter);
@@ -40,6 +50,6 @@ export async function detectLockfiles(
     if (!adapter) throw new LockfileError(`unsupported lockfile format: ${JSON.stringify(name)}`);
     out.push({ path: name, adapter, content });
   }
-  if (out.length === 0) throw new LockfileError('no supported lockfile found');
+  if (out.length === 0) throw new NoLockfileError('no supported lockfile found');
   return out;
 }

@@ -16,7 +16,7 @@ import { quoteClip } from './lines.js';
 
 export interface GitReader {
   read: ReadFile;
-  /** Whether `rel` is a file (blob) at the ref. */
+  /** Whether `rel` is a regular file (non-symlink blob) at the ref. */
   exists(rel: string): Promise<boolean>;
 }
 
@@ -37,6 +37,8 @@ function git(cwd: string, args: string[]): Promise<Run> {
       if (err === null) return resolve({ code: 0, stdout, stderr: errText });
       const code = (err as NodeJS.ErrnoException).code as unknown;
       if (typeof code === 'number') return resolve({ code, stdout, stderr: errText });
+      const signal = (err as { signal?: unknown }).signal;
+      if (typeof signal === 'string') return reject(new UsageError(`git was terminated by ${signal}`));
       if (code === 'ENOENT') return reject(new UsageError(`cannot run git in ${quoteClip(cwd)}: ENOENT`));
       if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return reject(new UsageError('git output exceeded the size limit'));
       reject(err);
@@ -87,7 +89,9 @@ export function gitReader(cwd: string, ref: string): GitReader {
 
   return {
     async exists(rel) {
-      return (await entry(rel))?.type === 'blob';
+      // A symlink is not a file read() would return, so it does not exist either.
+      const e = await entry(rel);
+      return e !== undefined && e.type === 'blob' && e.mode !== '120000';
     },
     async read(rel) {
       const e = await entry(rel);

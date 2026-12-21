@@ -30,6 +30,8 @@ export interface Scenario {
   head: Dep[];
   /** `name@version` of base entries pinned in `scriptkitty.lock.json` (on both sides). */
   pins?: string[];
+  /** Names approved in the package manager's own config (npm: package.json#allowScripts), per side. */
+  allowScripts?: { base?: string[]; head?: string[] };
   expected: Pick<Finding, 'kind' | 'name' | 'version'>[];
 }
 
@@ -41,7 +43,8 @@ export type ScenarioName =
   | 'git-dep'
   | 'workspaces'
   | 'multiple-versions'
-  | 'unapproved-script-changed';
+  | 'unapproved-script-changed'
+  | 'self-approved-in-pr';
 
 const S = '@kitty-fixture/';
 const SHA_A = 'a'.repeat(40);
@@ -217,5 +220,22 @@ export const SCENARIOS: Record<ScenarioName, Scenario> = {
     base: [{ name: `${S}drifted`, version: '1.0.0' }],
     head: [{ name: `${S}drifted`, version: '1.0.1' }],
     expected: [{ kind: 'NEW_SCRIPTED', name: `${S}drifted`, version: '1.0.1' }],
+  },
+
+  // R36: a PR cannot approve its own new install script through the package manager's config;
+  // only approvals already present in the base count.
+  'self-approved-in-pr': {
+    registry: [
+      {
+        name: `${S}self-approved`,
+        version: '1.0.0',
+        scripts: { postinstall: 'node x.js' },
+        files: { 'x.js': 'console.log("x");\n' },
+      },
+    ],
+    base: [],
+    head: [{ name: `${S}self-approved`, version: '1.0.0' }],
+    allowScripts: { head: [`${S}self-approved`] },
+    expected: [{ kind: 'NEW_SCRIPTED', name: `${S}self-approved`, version: '1.0.0' }],
   },
 };

@@ -6,7 +6,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { runCheck, runInit, type CheckOptions } from '../../src/core/engine.js';
 import { UsageError, type ResolvedPackage } from '../../src/core/model.js';
 import { addPin, emptyPins, parsePins, serializePins } from '../../src/core/pins.js';
-import { registerAdapter } from '../../src/lockfiles/detect.js';
+import { registerAdapter, registeredAdapters, unregisterAdapter } from '../../src/lockfiles/detect.js';
+import { npmAdapter } from '../../src/lockfiles/npm.js';
+import type { LockfileAdapter } from '../../src/lockfiles/types.js';
 import { createRegistryClient, type RegistryClient } from '../../src/registry/client.js';
 import { loadRegistryConfig } from '../../src/registry/config.js';
 import { gitReader } from '../../src/util/git.js';
@@ -14,7 +16,7 @@ import { fsExists, fsReader } from '../../src/util/fsread.js';
 import { VERSION } from '../../src/version.js';
 import { startFakeRegistry, type FakePkg, type FakeRegistry } from '../fake-registry/server.js';
 import { readScenarioFixtures } from '../fixtures/regen.js';
-import { memReader, npmProject, pointAtRegistry, type Files } from '../helpers/npm-project.js';
+import { memReader, npmProject, pinFileFor, pointAtRegistry, type Files } from '../helpers/npm-project.js';
 import { SCENARIOS, type Dep, type ScenarioName } from '../scenarios.js';
 
 const open: FakeRegistry[] = [];
@@ -85,8 +87,8 @@ describe('runCheck: scenarios', () => {
     expect(report.schemaVersion).toBe(1);
     expect(report.tool).toEqual({ name: 'scriptkitty', version: VERSION });
     expect(report.lockfiles).toEqual([{ path: 'package-lock.json', pm: 'npm' }]);
-    // ws-dep, ws-native and the two workspace members; link entries are not dependencies.
-    expect(report.summary).toEqual({ deps: 4, scripted: 1, changed: 0, new: 1, unverifiable: 0, pending: 0, incomplete: 0 });
+    // ws-dep and ws-native; workspace members and their links are the project itself.
+    expect(report.summary).toEqual({ deps: 2, scripted: 1, changed: 0, new: 1, unverifiable: 0, pending: 0, incomplete: 0 });
   });
 
   it('Shai-Hulud detail names the changed digest against the pin', async () => {
@@ -184,14 +186,30 @@ describe('runCheck: approved only by the package manager', () => {
   });
 });
 
+/**
+ * Run `fn` with a test-only adapter for `pnpm-lock.yaml` whose content is a JSON ResolvedPackage[];
+ * any real adapter for that filename is set aside and restored afterwards.
+ */
+async function withFakePnpm<T>(fn: () => Promise<T>): Promise<T> {
+  const fake: LockfileAdapter = {
+    pm: 'pnpm',
+    filenames: ['pnpm-lock.yaml'],
+    parse: (content, path) => (JSON.parse(content) as ResolvedPackage[]).map((p) => ({ ...p, lockfile: path })),
+  };
+  const displaced = registeredAdapters().filter((a) => a.filenames.includes('pnpm-lock.yaml'));
+  displaced.forEach(unregisterAdapter);
+  registerAdapter(fake);
+  try {
+    return await fn();
+  } finally {
+    unregisterAdapter(fake);
+    displaced.forEach((a) => registerAdapter(a));
+  }
+}
+
 describe('runCheck: several lockfiles', () => {
-  it('analyses every detected lockfile and keeps each package attributed to its own', async () => {
+  it('analyses every detected lockfile and keeps each package attributed to its own', () => withFakePnpm(async () => {
     const extra: ResolvedPackage = { name: `${S}from-pnpm`, version: '1.0.0', source: 'tarball', resolved: 'https://example.invalid/x.tgz', hasInstallScript: 'unknown', lockfile: 'pnpm-lock.yaml' };
-    registerAdapter({
-      pm: 'pnpm',
-      filenames: ['pnpm-lock.yaml'],
-      parse: (content, path) => (JSON.parse(content) as ResolvedPackage[]).map((p) => ({ ...p, lockfile: path })),
-    });
     const { opts } = await scenario('bump-adds-postinstall');
     const files: Files = { 'package.json': (await opts.head('package.json'))!, 'package-lock.json': (await opts.head('package-lock.json'))!, 'pnpm-lock.yaml': JSON.stringify([extra]) };
     const head = project(files);
@@ -207,6 +225,97 @@ describe('runCheck: several lockfiles', () => {
     const only = await runCheck({ ...opts, head: head.read, headExists: head.exists, lockfile: 'pnpm-lock.yaml' });
     expect(only.lockfiles).toEqual([{ path: 'pnpm-lock.yaml', pm: 'pnpm' }]);
     expect(only.findings.map((f) => f.name)).toEqual([`${S}from-pnpm`]);
+  }));
+
+  // R39: base lockfiles are detected on the base itself; a PM switch does not make everything new.
+  async function drift() {
+    const { opts, r } = await scenario('unapproved-script-changed');
+    const asFake = async (read: CheckOptions['head']): Promise<Files> => {
+      const pkgs = npmAdapter.parse((await read('package-lock.json'))!, 'pnpm-lock.yaml');
+      return { 'package.json': (await read('package.json'))!, 'pnpm-lock.yaml': JSON.stringify(pkgs) };
+    };
+    return { opts, r, asFake };
+  }
+
+  it('base on another lockfile format (fake pnpm) → head npm still compares against it', () => withFakePnpm(async () => {
+    const { opts, asFake } = await drift();
+    const base = project(await asFake(opts.base!));
+    const report = await runCheck({ ...opts, base: base.read, baseExists: base.exists });
+    expect(report.findings).toMatchObject([{ kind: 'NEW_SCRIPTED', name: `${S}drifted`, detail: 'install code changed since base (not approved)' }]);
+    expect(report.lockfiles).toEqual([{ path: 'package-lock.json', pm: 'npm' }]);
+  }));
+
+  it('npm base → head with only a (fake) pnpm lockfile: base packages are still found', () => withFakePnpm(async () => {
+    const { opts, asFake } = await drift();
+    const head = project(await asFake(opts.head));
+    const report = await runCheck({ ...opts, head: head.read, headExists: head.exists });
+    expect(report.findings).toMatchObject([{ kind: 'NEW_SCRIPTED', name: `${S}drifted`, version: '1.0.1', lockfile: 'pnpm-lock.yaml', detail: 'install code changed since base (not approved)' }]);
+    // same install code as base → PENDING, not a flood of NEW_SCRIPTED
+    const same = project(await asFake(opts.base!));
+    const quiet = await runCheck({ ...opts, head: same.read, headExists: same.exists });
+    expect(brief(quiet.findings)).toEqual([{ kind: 'PENDING', name: `${S}drifted`, version: '1.0.0' }]);
+  }));
+
+  it('a base lockfile that fails to parse is a loud error naming the base', async () => {
+    const { opts } = await drift();
+    const bad = project({ 'package-lock.json': '{' });
+    await expect(runCheck({ ...opts, base: bad.read, baseExists: bad.exists })).rejects.toThrow(/^base ref: /);
+  });
+});
+
+describe('runCheck: pinned or approved names are always fingerprinted (R37)', () => {
+  const reg: FakePkg[] = [
+    { name: `${S}p`, version: '1.0.0', scripts: { postinstall: 'node a.js' }, files: { 'a.js': 'a' } },
+    { name: `${S}p`, version: '1.1.0', scripts: { postinstall: 'node a.js' }, files: { 'a.js': 'CHANGED' } },
+  ];
+  /** Head lockfile claims p@1.1.0 has no install script. */
+  async function lying(o: { pin?: boolean; allow?: boolean; extraPin?: string }) {
+    const r = await start(reg);
+    const c = client(r);
+    const dist = (n: string, v: string) => r.dist(n, v);
+    const allowScripts = o.allow === true ? [`${S}p`] : undefined;
+    const b = npmProject({ registry: reg, deps: [{ name: `${S}p`, version: '1.0.0' }], dist, ...(allowScripts ? { allowScripts } : {}) });
+    let pins = o.pin === true ? parsePins(await pinFileFor(b, [`${S}p@1.0.0`], c)) : emptyPins();
+    if (o.extraPin !== undefined) {
+      pins = addPin(pins, { pkg: { name: o.extraPin, version: '1.0.0', source: 'git', commit: '1'.repeat(40), hasInstallScript: false, lockfile: 'package-lock.json' }, scripted: 'unknown' }, new Date('2026-12-21T00:00:00.000Z'));
+    }
+    const pinFile = serializePins(pins);
+    const h = npmProject({ registry: reg, deps: [{ name: `${S}p`, version: '1.1.0' }], pinFile, dist, ...(allowScripts ? { allowScripts } : {}) });
+    h['package-lock.json'] = h['package-lock.json']!.replace('"hasInstallScript": true', '"hasInstallScript": false');
+    const base = project({ ...b, 'scriptkitty.lock.json': pinFile });
+    const head = project(h);
+    return runCheck({ head: head.read, headExists: head.exists, base: base.read, baseExists: base.exists, client: c });
+  }
+
+  it('pinned name, head lockfile says script-free → CHANGED_APPROVED without --deep, no false STALE_PIN', async () => {
+    const report = await lying({ pin: true, extraPin: `${S}gone` });
+    expect(brief(report.findings)).toEqual([
+      { kind: 'CHANGED_APPROVED', name: `${S}p`, version: '1.1.0' },
+      { kind: 'STALE_PIN', name: `${S}gone`, version: undefined },
+    ]);
+  });
+
+  it('PM-approved name, head lockfile says script-free → CHANGED_APPROVED without --deep', async () => {
+    const report = await lying({ allow: true });
+    expect(brief(report.findings)).toEqual([{ kind: 'CHANGED_APPROVED', name: `${S}p`, version: '1.1.0' }]);
+  });
+});
+
+describe('runCheck: only approvals already in the base count (R36)', () => {
+  it('an approval the PR removes no longer counts either', async () => {
+    const s = SCENARIOS['bump-no-change'];
+    const r = await start(s.registry);
+    const dist = (n: string, v: string) => r.dist(n, v);
+    const base = project(npmProject({ registry: s.registry, deps: s.base, allowScripts: [`${S}no-change`], dist }));
+    const head = project(npmProject({ registry: s.registry, deps: s.head, dist }));
+    const report = await runCheck({ head: head.read, headExists: head.exists, base: base.read, baseExists: base.exists, client: client(r) });
+    expect(brief(report.findings)).toEqual([{ kind: 'PENDING', name: `${S}no-change`, version: '1.0.1' }]);
+  });
+
+  it('without a base, head approvals count', async () => {
+    const { opts } = await scenario('self-approved-in-pr');
+    const { base: _b, baseExists: _e, ...headOnly } = opts;
+    expect(brief((await runCheck(headOnly)).findings)).toEqual([{ kind: 'PM_APPROVED_UNPINNED', name: `${S}self-approved`, version: '1.0.0' }]);
   });
 });
 
@@ -306,6 +415,16 @@ describe('runInit', () => {
     expect(twice.pending.length).toBe(once.pending.length);
     // the pins round-trip through the strict parser
     expect(parsePins(serializePins(twice.pins))).toEqual(twice.pins);
+  });
+
+  it('R38: never adds a digest for a name the input pin file already pins', async () => {
+    const r0 = await start(reg);
+    const oldPins = await pinFileFor(npmProject({ registry: reg, deps: [{ name: `${S}approved`, version: '1.0.0' }], dist: (n, v) => r0.dist(n, v) }), [`${S}approved@1.0.0`], client(r0));
+    const { r, head } = await setup(oldPins);
+    const { pins, pending } = await runInit({ head: head.read, headExists: head.exists, client: client(r), now: NOW });
+    expect(serializePins({ ...pins, sources: emptyPins().sources })).toBe(serializePins({ ...parsePins(oldPins), sources: emptyPins().sources }));
+    expect(pending.map((a) => `${a.pkg.name}@${a.pkg.version}`)).toContain(`${S}approved@2.0.0`);
+    expect(pending.map((a) => `${a.pkg.name}@${a.pkg.version}`)).not.toContain(`${S}approved@1.0.0`);
   });
 
   it('never replaces an existing source pin for another ref', async () => {

@@ -271,6 +271,7 @@ describe('analyzePackage', () => {
               return { name: N, version: '1.0.0', dist: { integrity: d.integrity } } as never;
             },
             tarball: client(A).tarball,
+            registryFor: client(A).registryFor,
           };
           const res = await analyzePackage(unk({ resolved: d.tarball, integrity: d.integrity }), stub);
           expect(res.manifestMismatch).toBe(true);

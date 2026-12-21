@@ -73,7 +73,8 @@ export function diff(input: DiffInput): Finding[] {
     if (pkg.source !== 'registry') {
       if (!isSourcePinned(pins, pkg)) {
         const why = has(pins.sources, pkg.name) ? 'pinned ref differs' : 'not pinned';
-        add(a, 'UNVERIFIABLE', `${pkg.source} dependency: ${why}${shadowNote(a)}`);
+        const reg = pkg.registryNote === undefined ? '' : `; ${pkg.registryNote}`;
+        add(a, 'UNVERIFIABLE', `${pkg.source} dependency: ${why}${shadowNote(a)}${reg}`);
       }
       continue;
     }

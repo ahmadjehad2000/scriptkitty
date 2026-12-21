@@ -15,6 +15,11 @@ import { LockfileError, type LockfileAdapter } from './types.js';
 //   descriptor WITHOUT checking that the descriptor could produce it, and fetches it with the first fetcher
 //   whose `supports()` accepts the reference (MultiFetcher order below). So the locator, not the key and not
 //   `checksum` (a hash of Yarn's zip cache, never an SRI), decides what is fetched.
+// - `checksum` is what Yarn verifies the fetched archive against (prefixed with `__metadata.cacheKey` when it
+//   has no '/'): R58 carries it as `contentId`, which source pins bind.
+// - An `npm:<version>` locator has no URL: NpmSemverFetcher builds one from the registry in .yarnrc.yml. That
+//   registry, and whether an `__archiveUrl` lies under it, is the engine's R57 step (registry/effective.ts):
+//   this adapter classifies by layout only.
 // - `linkType` (lockfile value, upper-cased) decides building: extractBuildRequest skips every non-HARD package
 //   ("Soft links don't support build scripts"). link:, portal: and workspace: are written `soft`, all else `hard`.
 // - The lockfile carries no build signal (generateLockfile writes version, resolution, dependencies,
@@ -154,7 +159,12 @@ function npmReference(ref: string): { version: string; archiveUrl?: string } | u
   if (!SEMVER.test(version) || !params.startsWith('__archiveUrl=')) return undefined;
   const raw = params.slice('__archiveUrl='.length);
   if (!QS_VALUE.test(raw)) return undefined;
-  const url = decodeURIComponent(raw);
+  let url: string;
+  try {
+    url = decodeURIComponent(raw);
+  } catch {
+    return undefined; // I2: a malformed escape (URIError) is a refusal, never a crash
+  }
   if (!/^https?:\/\/[^/?#]/.test(url)) return undefined;
   return { version, archiveUrl: url };
 }
@@ -313,7 +323,7 @@ export const yarnBerryAdapter: LockfileAdapter = {
       };
       const resolution = str('resolution', true)!;
       const version = str('version', true)!;
-      str('checksum', false);
+      const checksum = str('checksum', false);
       str('languageName', false);
       str('conditions', false);
       const linkType = str('linkType', true)!;
@@ -359,9 +369,11 @@ export const yarnBerryAdapter: LockfileAdapter = {
         hasInstallScript: 'unknown',
         lockfile: lockfilePath,
       };
-      if (family === 'patch') pkg.resolved = resolution;
+      if (family === 'patch' && classified.builtin !== true) pkg.resolved = resolution;
       else if (classified.resolved !== undefined) pkg.resolved = classified.resolved;
       if (classified.commit !== undefined) pkg.commit = classified.commit;
+      // R58: Project.setupResolutions prefixes a checksum without '/' with the lockfile's cacheKey
+      if (checksum !== undefined) pkg.contentId = ck !== undefined && !checksum.includes('/') ? `${ck}/${checksum}` : checksum;
       const line = lines.get(key);
       if (line !== undefined) pkg.line = line;
       out.push(pkg);
@@ -383,8 +395,13 @@ interface Classified {
   version: string;
   resolved?: string;
   commit?: string;
+  /** R56a: a patch whose every layer applies only Yarn-builtin patches; classified as its base locator. */
+  builtin?: true;
   bases: { resolution: string; pkg: Omit<ResolvedPackage, 'lockfile'> }[];
 }
+
+/** patchUtils' builtin form, checked on a path's part after its last '!' (vLe/E_t in Yarn 4.19.0). */
+const BUILTIN_PATCH = /^builtin<[^>]+>$/;
 
 /** What Yarn fetches for `name@ref` (family already routed), as a ResolvedPackage source. */
 function classify(name: string, ref: string, version: string, family: Family, bad: (w: string) => LockfileError, depth = 0): Classified {
@@ -413,12 +430,14 @@ function classify(name: string, ref: string, version: string, family: Family, ba
       if (n === undefined) throw bad(`has an npm resolution Yarn would not fetch as written: ${quoteClip(ref)}`);
       if (n.version !== version) throw bad(`has a "version" that differs from its npm resolution`);
       if (n.archiveUrl === undefined) return { source: 'registry', version: n.version, bases: [] };
-      // NpmHttpFetcher downloads __archiveUrl itself (R44: registry only when it has the registry layout)
+      // NpmHttpFetcher downloads __archiveUrl itself (R44: registry only when it has the registry layout; C2: the
+      // engine keeps it registry only when it lies under the registry both Yarn and scriptkitty use)
       return { source: registryLayout(n.archiveUrl, name, n.version) ? 'registry' : 'tarball', version: n.version, resolved: n.archiveUrl, bases: [] };
     }
     case 'patch': {
       // patch:<source locator, URI-encoded>#<patch paths>::<params>; PatchFetcher fetches the source with the
-      // normal fetchers, then applies repo-local (or Yarn-builtin) patches: unverifiable as a whole.
+      // normal fetchers, then applies repo-local patches (unverifiable as a whole) or, R56a, only patches
+      // built into the Yarn release in use (the base locator itself).
       const body = ref.slice('patch:'.length);
       const end = body.search(/#|::/);
       let source: string;
@@ -428,6 +447,15 @@ function classify(name: string, ref: string, version: string, family: Family, ba
         throw bad('has a patch resolution with an invalid source');
       }
       if (end < 0 || body[end] !== '#') throw bad('has a patch resolution without patch paths');
+      // structUtils.parseRange: the selector runs to the first '::' and is URI-decoded; patchUtils splits it on '&'
+      const selEnd = body.indexOf('::', end + 1);
+      let selector: string;
+      try {
+        selector = decodeURIComponent(selEnd < 0 ? body.slice(end + 1) : body.slice(end + 1, selEnd));
+      } catch {
+        throw bad('has a patch resolution with invalid patch paths');
+      }
+      const builtin = selector.split('&').every((p) => BUILTIN_PATCH.test(p.slice(p.lastIndexOf('!') + 1)));
       const sm = STRICT_LOCATOR.exec(source);
       const sname = sm === null ? undefined : identOf(sm);
       if (sm === null || sname === undefined || sm[3] === 'unknown' || depth >= MAX_PATCH_DEPTH) {
@@ -437,8 +465,10 @@ function classify(name: string, ref: string, version: string, family: Family, ba
       const sfam = berryLocatorKind(sref);
       if (sfam === undefined || SOFT.has(sfam)) throw bad(`has a patch resolution with an unsupported source ${quoteClip(source)}`);
       const base = classify(sname, sref, version, sfam, bad, depth + 1);
+      // R56a: builtin only if every path of this layer is, every patch layer below is, and it patches itself
+      if (builtin && sname === name && (sfam !== 'patch' || base.builtin === true)) return { ...base, builtin: true };
       const basePkg: Omit<ResolvedPackage, 'lockfile'> = { name: sname, version: base.version, source: base.source, hasInstallScript: 'unknown' };
-      if (sfam === 'patch') basePkg.resolved = source;
+      if (sfam === 'patch' && base.builtin !== true) basePkg.resolved = source;
       else if (base.resolved !== undefined) basePkg.resolved = base.resolved;
       if (base.commit !== undefined) basePkg.commit = base.commit;
       return { source: 'file', version, bases: [{ resolution: source, pkg: basePkg }, ...base.bases] };

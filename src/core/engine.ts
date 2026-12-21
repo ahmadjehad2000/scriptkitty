@@ -21,6 +21,7 @@ import { readApprovals } from '../approvals/index.js';
 import { BinaryLockfileError, detectLockfiles } from '../lockfiles/detect.js';
 import { LockfileError, NoLockfileError, type LockfileAdapter } from '../lockfiles/types.js';
 import type { RegistryClient } from '../registry/client.js';
+import { pmRegistryFor, pmTarballUrl, sameRegistry, underRegistry, type MachineRegistryConfig, type RegistryOf } from '../registry/effective.js';
 import type { DirEntry, ReadFile } from '../util/fsread.js';
 import { quoteClip } from '../util/lines.js';
 import { VERSION } from '../version.js';
@@ -50,6 +51,8 @@ export interface CheckOptions {
   lockfile?: string;
   /** Download every registry tarball, ignoring lockfile and manifest script hints. */
   deep?: boolean;
+  /** R57: env and user config the package managers read too (default: none). */
+  machine?: MachineRegistryConfig;
 }
 
 export interface InitOptions {
@@ -58,6 +61,7 @@ export interface InitOptions {
   client: RegistryClient;
   now: Date;
   deep?: boolean;
+  machine?: MachineRegistryConfig;
 }
 
 interface HeadState {
@@ -69,7 +73,7 @@ interface HeadState {
 
 const has = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
 
-async function loadHead(o: { head: ReadFile; headExists: Exists; lockfile?: string }): Promise<HeadState> {
+async function loadHead(o: { head: ReadFile; headExists: Exists; lockfile?: string; client: RegistryClient; machine?: MachineRegistryConfig }): Promise<HeadState> {
   let found = await detectLockfiles(o.head, o.headExists);
   if (o.lockfile !== undefined) {
     const want = o.lockfile;
@@ -79,9 +83,15 @@ async function loadHead(o: { head: ReadFile; headExists: Exists; lockfile?: stri
       throw new UsageError(`lockfile ${quoteClip(want)} not found; detected: ${all.map((p) => quoteClip(p)).join(', ')}`);
     }
   }
-  const pkgs = await resolveLocalShadows(
-    found.flatMap((l) => l.adapter.parse(l.content, l.path)),
+  const pkgs = await resolveEffectiveRegistries(
+    await resolveLocalShadows(
+      found.flatMap((l) => l.adapter.parse(l.content, l.path)),
+      o.head,
+    ),
+    found,
     o.head,
+    o.client,
+    o.machine,
   );
   const approvals = await readApprovals(pmsOf(found), o.head);
   const pinText = await o.head(PIN_FILENAME);
@@ -97,7 +107,8 @@ async function loadHead(o: { head: ReadFile; headExists: Exists; lockfile?: stri
  * strip is an index loop, never a backtracking regex.
  */
 function fold(s: string): string {
-  const t = s.normalize('NFC').toUpperCase().toLowerCase().replace(/\p{Default_Ignorable_Code_Point}/gu, '');
+  // M1: default-ignorables go first, so one between a base and its combining mark cannot block NFC composition
+  const t = s.replace(/\p{Default_Ignorable_Code_Point}/gu, '').normalize('NFC').toUpperCase().toLowerCase().normalize('NFC');
   let e = t.length;
   while (e > 0 && (t[e - 1] === '.' || t[e - 1] === ' ')) e--;
   return t.slice(0, e);
@@ -194,6 +205,62 @@ async function resolveLocalShadows(pkgs: ResolvedPackage[], read: ReadFile): Pro
       };
       if (pkg.line !== undefined) file.line = pkg.line;
       return file;
+    }),
+  );
+}
+
+/**
+ * R57: what the package manager fetches for a registry entry, against what scriptkitty fetches. Head entries only,
+ * with the head tree's config (the install under review runs with it):
+ * - no lockfile URL: the package manager's registry for the name (registry/effective.ts) must be the one
+ *   scriptkitty fetches from (`client.registryFor`); otherwise, or when it cannot be told, the entry becomes a
+ *   `tarball` whose `resolved` is the package manager's URL (no fetch; UNVERIFIABLE unless source-pinned);
+ * - a lockfile URL without an SRI `integrity` (C2: Yarn Berry `__archiveUrl`, verified by nothing scriptkitty
+ *   can check): registry only when the URL lies under the registry both use; otherwise `tarball`.
+ * A URL with an SRI integrity is fetched by both and content-checked by both: unchanged.
+ * Exported for the differential tests; `read` is the tree whose config the package manager reads.
+ */
+export async function resolveEffectiveRegistries(
+  pkgs: ResolvedPackage[],
+  lockfiles: { path: string; adapter: LockfileAdapter }[],
+  read: ReadFile,
+  client: RegistryClient,
+  machine: MachineRegistryConfig | undefined,
+): Promise<ResolvedPackage[]> {
+  const pmOf = new Map(lockfiles.map((l) => [l.path, l.adapter.pm] as const));
+  const lookups = new Map<PmId, Promise<RegistryOf>>();
+  const lookup = (pm: PmId): Promise<RegistryOf> => {
+    let l = lookups.get(pm);
+    if (l === undefined) {
+      l = pmRegistryFor(pm, read, machine);
+      lookups.set(pm, l);
+    }
+    return l;
+  };
+  return Promise.all(
+    pkgs.map(async (pkg) => {
+      if (pkg.source !== 'registry') return pkg;
+      const pm = pmOf.get(pkg.lockfile);
+      if (pm === undefined || (pkg.resolved !== undefined && pkg.integrity !== undefined)) return pkg;
+      const ours = client.registryFor(pkg.name);
+      const theirs = (await lookup(pm))(pkg.name);
+      let note: string;
+      let resolved = pkg.resolved;
+      if (pkg.resolved === undefined) {
+        if (theirs !== undefined && sameRegistry(theirs, ours)) return pkg;
+        if (theirs !== undefined) resolved = pmTarballUrl(pm, theirs, pkg.name, pkg.version);
+        note =
+          theirs === undefined
+            ? `cannot tell which registry ${pm} fetches it from`
+            : `${pm} fetches it from ${quoteClip(theirs)}, not from the registry scriptkitty checks (${quoteClip(ours)})`;
+      } else {
+        if (theirs !== undefined && underRegistry(pkg.resolved, theirs, ours)) return pkg;
+        note = `its lockfile URL is not under the registry both ${pm} and scriptkitty use`;
+      }
+      const out: ResolvedPackage = { ...pkg, source: 'tarball', registryNote: note };
+      if (resolved === undefined) delete out.resolved;
+      else out.resolved = resolved;
+      return out;
     }),
   );
 }
@@ -331,6 +398,7 @@ export interface AnalyzeNamesOptions {
   headExists: Exists;
   client: RegistryClient;
   names: readonly string[];
+  machine?: MachineRegistryConfig;
 }
 
 /**

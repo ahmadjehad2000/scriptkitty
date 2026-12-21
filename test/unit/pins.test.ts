@@ -172,6 +172,36 @@ describe('pins', () => {
     expect(() => addPin(emptyPins(), analyzed(pkg({ source: 'file' })), NOW)).toThrow(UsageError);
   });
 
+  it('R58: a source pin binds the content id (Berry cacheKey/checksum) as well as the ref', () => {
+    const t = pkg({ source: 'tarball', resolved: 'https://cdn.invalid/t.tgz', contentId: '10c0/aaaa' });
+    const p = addPin(emptyPins(), analyzed(t), NOW);
+    expect(p.sources[t.name]).toEqual({ source: 'tarball', ref: 'https://cdn.invalid/t.tgz', contentId: '10c0/aaaa' });
+    expect(isSourcePinned(p, t)).toBe(true);
+    // same URL, other content (the checksum Yarn verifies against): not pinned
+    expect(isSourcePinned(p, { ...t, contentId: '10c0/bbbb' })).toBe(false);
+    expect(isSourcePinned(p, { ...t, contentId: '10c1/aaaa' })).toBe(false);
+    const plain = { ...t };
+    delete plain.contentId;
+    expect(isSourcePinned(p, plain)).toBe(false);
+    // a pin made without a content id does not cover an entry that has one
+    const old = addPin(emptyPins(), analyzed(plain), NOW);
+    expect(old.sources[t.name]).toEqual({ source: 'tarball', ref: 'https://cdn.invalid/t.tgz' });
+    expect(isSourcePinned(old, plain)).toBe(true);
+    expect(isSourcePinned(old, t)).toBe(false);
+    // git and patch (file) entries too
+    const g = pkg({ source: 'git', commit: 'c'.repeat(40), contentId: '10c0/cccc' });
+    const gp = addPin(emptyPins(), analyzed(g), NOW);
+    expect(isSourcePinned(gp, g)).toBe(true);
+    expect(isSourcePinned(gp, { ...g, contentId: '10c0/dddd' })).toBe(false);
+    const f = pkg({ source: 'file', resolved: '@kitty-fixture/a@patch:x', contentId: '10c0/eeee' });
+    expect(isSourcePinned(addPin(emptyPins(), analyzed(f), NOW), { ...f, contentId: '10c0/ffff' })).toBe(false);
+    // round trip through the pin file
+    const text = serializePins(p);
+    expect(text).toContain('"contentId": "10c0/aaaa"');
+    expect(parsePins(text)).toEqual(p);
+    expect(serializePins(parsePins(text))).toBe(text);
+  });
+
   it('a new commit for the same git dep overwrites the source pin via addPin', () => {
     const g = pkg({ source: 'git', commit: 'a'.repeat(40) });
     const p = addPin(addPin(emptyPins(), analyzed(g), NOW), analyzed({ ...g, commit: 'b'.repeat(40) }), NOW);
@@ -233,6 +263,16 @@ describe('parsePins validation', () => {
     bad((o) => (o.extra = 1), /\$\["extra"\]/);
     bad((o) => (o.registry['@kitty-fixture/a'][0].extra = 1), /registry\["@kitty-fixture\/a"\]\[0\]\["extra"\]/);
     bad((o) => (o.sources.g.extra = 1), /sources\["g"\]\["extra"\]/);
+  });
+
+  it('contentId (R58): optional string, no control characters, bounded', () => {
+    const ok = base();
+    (ok['sources'] as any).g.contentId = '10c0/abc';
+    expect(parsePins(JSON.stringify(ok)).sources['g']).toEqual({ source: 'git', ref: 'abc', contentId: '10c0/abc' });
+    bad((o) => (o.sources.g.contentId = 1), /sources\["g"\]\.contentId/);
+    bad((o) => (o.sources.g.contentId = ''), /contentId: must not be empty/);
+    bad((o) => (o.sources.g.contentId = 'a\nb'), /contentId: contains control/);
+    bad((o) => (o.sources.g.contentId = 'a'.repeat(2001)), /contentId: longer than/);
   });
 
   it('rejects bad digests', () => {

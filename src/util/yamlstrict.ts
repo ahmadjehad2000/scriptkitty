@@ -26,6 +26,11 @@ export interface StrictYamlOptions {
   yarnSubset?: boolean;
   /** With `yarnSubset`: also accept block sequences (`stringifySyml` writes arrays as `- item` lines, e.g. in .yarnrc.yml). */
   sequences?: boolean;
+  /**
+   * With `yarnSubset`: also accept single-line single-quoted scalars (hand-written .yarnrc.yml files use them);
+   * js-yaml and `yaml` agree on those: the text between the quotes, `''` read as `'`.
+   */
+  singleQuotes?: boolean;
 }
 
 // R29: codes only. Raw characters Yarn never writes and YAML parsers disagree about (lone CR, NEL, LS, PS, C0/C1).
@@ -34,7 +39,7 @@ const SUBSET_BAD_CHAR = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\ufeff\
 const SUBSET_DOC_MARKER = /^(?:---|\.\.\.)/m;
 
 /** Throws unless `n` is a scalar Yarn's `stringifySyml` could have written, exactly as `yaml` read it. */
-function checkSubsetScalar(n: Scalar, text: string): void {
+function checkSubsetScalar(n: Scalar, text: string, singleQuotes = false): void {
   const r = n.range;
   if (r === undefined || r === null) throw new StrictYamlError('invalid YAML (SUBSET_SCALAR)');
   const raw = text.slice(r[0], r[1]);
@@ -49,6 +54,9 @@ function checkSubsetScalar(n: Scalar, text: string): void {
       throw new StrictYamlError('invalid YAML (SUBSET_QUOTED)');
     }
     if (typeof v !== 'string' || v !== n.value) throw new StrictYamlError('invalid YAML (SUBSET_QUOTED)');
+  } else if (singleQuotes && n.type === Scalar.QUOTE_SINGLE) {
+    const ok = raw.length >= 2 && raw.startsWith("'") && raw.endsWith("'") && /^(?:[^']|'')*$/.test(raw.slice(1, -1));
+    if (!ok || raw.slice(1, -1).replaceAll("''", "'") !== n.value) throw new StrictYamlError('invalid YAML (SUBSET_QUOTED)');
   } else {
     throw new StrictYamlError('invalid YAML (SUBSET_SCALAR_STYLE)');
   }
@@ -80,7 +88,7 @@ export function parseStrictYaml(content: string, opts: StrictYamlOptions = {}): 
     // explicit tags (!!set, !!omap, !!binary, !!str 1 ...) change the JS value shape or key identity
     if ((n as { tag?: string }).tag !== undefined) throw new StrictYamlError('invalid YAML (TAG)');
     if (subset && (n as { anchor?: string }).anchor !== undefined) throw new StrictYamlError('invalid YAML (SUBSET_ANCHOR)');
-    if (subset && isScalar(n)) checkSubsetScalar(n, text);
+    if (subset && isScalar(n)) checkSubsetScalar(n, text, opts.singleQuotes === true);
     if (isMap(n)) {
       if (subset && n.flow === true) throw new StrictYamlError('invalid YAML (SUBSET_FLOW)');
       const keys = new Set<string>();
@@ -89,7 +97,7 @@ export function parseStrictYaml(content: string, opts: StrictYamlOptions = {}): 
         if (!isScalar(k)) throw new StrictYamlError('invalid YAML (NON_SCALAR_KEY)');
         if (subset) {
           if (k.anchor !== undefined) throw new StrictYamlError('invalid YAML (SUBSET_ANCHOR)');
-          checkSubsetScalar(k, text);
+          checkSubsetScalar(k, text, opts.singleQuotes === true);
           // `key:` with nothing after it: js-yaml reads null, `yaml` (failsafe) an empty string
           if (item.value === null || item.value === undefined) throw new StrictYamlError('invalid YAML (SUBSET_EMPTY)');
         }

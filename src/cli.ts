@@ -31,7 +31,8 @@ import { detectLockfiles } from './lockfiles/detect.js';
 import { LockfileError } from './lockfiles/types.js';
 import { defaultCacheDir, createFsCache } from './registry/cache.js';
 import { createRegistryClient, type ClientOptions, type RegistryClient } from './registry/client.js';
-import { loadRegistryConfigFromDisk, type RegistryConfig } from './registry/config.js';
+import { loadRegistryConfigFromDisk, readUserNpmrc, type RegistryConfig } from './registry/config.js';
+import type { MachineRegistryConfig } from './registry/effective.js';
 import { renderJson } from './report/json.js';
 import { sanitizeText } from './report/sanitize.js';
 import { guardLine, renderText } from './report/text.js';
@@ -194,6 +195,12 @@ function emit(write: (s: string) => void, lines: string[]): void {
   if (lines.length > 0) write(lines.map(guardLine).join('\n') + '\n');
 }
 
+/** R57: the env and user npm config the package managers read as well (never the tree under review). */
+async function machineConfig(io: Io): Promise<MachineRegistryConfig> {
+  const userNpmrc = await readUserNpmrc(io.cwd, io.env);
+  return { env: io.env, ...(userNpmrc !== undefined ? { userNpmrc } : {}) };
+}
+
 async function makeClient(io: Io, a: Args, projectRead: ReadFile, deps: Deps): Promise<RegistryClient> {
   const override = str(a, 'registry');
   const cfg = await loadRegistryConfigFromDisk({ cwd: io.cwd, env: io.env, projectRead, ...(override !== undefined ? { override } : {}) });
@@ -308,6 +315,7 @@ async function check(io: Io, a: Args, deps: Deps): Promise<number> {
     head,
     headExists,
     client,
+    machine: await machineConfig(io),
     ...(base !== undefined ? { base: base.read, baseExists: base.exists } : {}),
     ...(lockfile !== undefined ? { lockfile } : {}),
     deep: bool(a, 'deep'),
@@ -327,7 +335,7 @@ const where = (a: Analyzed): string => `${t(a.pkg.lockfile)}${a.pkg.line !== und
 async function init(io: Io, a: Args, deps: Deps): Promise<number> {
   const head = fsReader(io.cwd);
   const client = await makeClient(io, a, head, deps);
-  const { pins, pending } = await runInit({ head, headExists: fsExists(io.cwd), client, now: new Date(), deep: bool(a, 'deep') });
+  const { pins, pending } = await runInit({ head, headExists: fsExists(io.cwd), client, now: new Date(), deep: bool(a, 'deep'), machine: await machineConfig(io) });
   await writePins(io, pins);
   const nReg = Object.values(pins.registry).reduce((n, l) => n + l.length, 0);
   const nSrc = Object.keys(pins.sources).length;
@@ -350,7 +358,7 @@ async function approve(io: Io, a: Args, deps: Deps): Promise<number> {
   const note = str(a, 'note');
   const head = fsReader(io.cwd);
   const client = await makeClient(io, a, head, deps);
-  const { analyzed, pins } = await analyzeNames({ head, headExists: fsExists(io.cwd), client, names });
+  const { analyzed, pins } = await analyzeNames({ head, headExists: fsExists(io.cwd), client, names, machine: await machineConfig(io) });
   const now = new Date();
   let next = pins;
   const done: Analyzed[] = [];
@@ -448,7 +456,7 @@ async function explain(io: Io, a: Args, deps: Deps): Promise<number> {
   const name = a.positionals[0]!;
   const head = fsReader(io.cwd);
   const client = await makeClient(io, a, head, deps);
-  const { analyzed, pins } = await analyzeNames({ head, headExists: fsExists(io.cwd), client, names: [name] });
+  const { analyzed, pins } = await analyzeNames({ head, headExists: fsExists(io.cwd), client, names: [name], machine: await machineConfig(io) });
   if (analyzed.length === 0) throw noMatch('not in the lockfile', name);
   emit(io.stdout, analyzed.flatMap((x) => explainEntry(x, pins)));
   return 0;

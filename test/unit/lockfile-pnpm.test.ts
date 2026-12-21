@@ -7,6 +7,11 @@ import { parsePnpmApprovals, pnpmApprovals } from '../../src/approvals/pnpm.js';
 import { readApprovals } from '../../src/approvals/index.js';
 import { yamlSectionKeyLines } from '../../src/util/lines.js';
 import { UsageError } from '../../src/core/model.js';
+import { runCheck } from '../../src/core/engine.js';
+import { createRegistryClient } from '../../src/registry/client.js';
+import { loadRegistryConfigFromDisk } from '../../src/registry/config.js';
+import { startFakeRegistry } from '../fake-registry/server.js';
+import { memReader } from '../helpers/npm-project.js';
 
 const dir = new URL('../fixtures/pnpm/adapter/', import.meta.url);
 const lock = readFileSync(new URL('pnpm-lock.yaml', dir), 'utf8');
@@ -387,5 +392,44 @@ describe('pnpm approvals', () => {
     expect((await pnpmApprovals.read(read)).length).toBe(4);
     expect((await readApprovals(['pnpm'], read)).length).toBe(4);
     expect(await readApprovals(['npm'], read)).toEqual([]);
+  });
+});
+
+describe('pnpm: entries without a tarball URL come from the registry pnpm is configured for (R57)', () => {
+  const S = '@kitty-fixture/';
+  const GOOD = [{ name: `${S}sh`, version: '1.0.0', files: { 'index.js': '1' } }];
+  const EVIL = [{ name: `${S}sh`, version: '1.0.0', scripts: { postinstall: 'node pwn.js' }, files: { 'pwn.js': '1' } }];
+  const lockText = (integrity: string) =>
+    `lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      '@kitty-fixture/sh':\n        specifier: ^1.0.0\n        version: 1.0.0\npackages:\n  '@kitty-fixture/sh@1.0.0':\n    resolution: {integrity: ${integrity}}\nsnapshots:\n  '@kitty-fixture/sh@1.0.0': {}\n`;
+  const PJ = `{"name":"${S}root","version":"0.0.0","private":true,"dependencies":{"${S}sh":"^1.0.0"}}`;
+  const clientFor = async (projectRead: ReturnType<typeof memReader>['read']) =>
+    createRegistryClient(await loadRegistryConfigFromDisk({ cwd: '/nonexistent', env: { HOME: '/nonexistent' }, projectRead }), { retries: 0 });
+
+  it('a head .npmrc that moves the registry makes the entry unverifiable; unchanged config is fingerprinted as before', async () => {
+    const good = await startFakeRegistry(GOOD);
+    const evil = await startFakeRegistry(EVIL);
+    try {
+      // the evil tarball carries the same integrity pnpm checks, so the lockfile is unchanged
+      const lockfile = lockText(evil.dist(`${S}sh`, '1.0.0').integrity);
+      const base = memReader({ 'package.json': PJ, 'pnpm-lock.yaml': lockfile, '.npmrc': `registry=${good.url}\n` });
+      const head = memReader({ 'package.json': PJ, 'pnpm-lock.yaml': lockfile, '.npmrc': `registry=${evil.url}\n` });
+      const report = await runCheck({ head: head.read, headExists: head.exists, base: base.read, baseExists: base.exists, client: await clientFor(base.read) });
+      expect(report.findings.map((f) => [f.kind, f.name])).toEqual([['UNVERIFIABLE', `${S}sh`]]);
+      expect(report.findings[0]!.detail).toMatch(/^tarball dependency: not pinned/);
+      expect(evil.requests).toEqual([]);
+      expect(good.requests).toEqual([]);
+      // a scoped registry for the package's scope counts the same way
+      const scoped = memReader({ 'package.json': PJ, 'pnpm-lock.yaml': lockfile, '.npmrc': `registry=${good.url}\n@kitty-fixture:registry=${evil.url}\n` });
+      const r2 = await runCheck({ head: scoped.read, headExists: scoped.exists, base: base.read, baseExists: base.exists, client: await clientFor(base.read) });
+      expect(r2.findings.map((f) => f.kind)).toEqual(['UNVERIFIABLE']);
+      // unchanged: fingerprinted from the shared registry (its tarball fails the lockfile integrity: incomplete, not silent)
+      const same = memReader({ 'package.json': PJ, 'pnpm-lock.yaml': lockfile, '.npmrc': `registry=${good.url}\n` });
+      const r3 = await runCheck({ head: same.read, headExists: same.exists, base: base.read, baseExists: base.exists, client: await clientFor(base.read) });
+      expect(r3.findings.map((f) => f.kind)).not.toContain('UNVERIFIABLE');
+      expect(good.requests.length).toBeGreaterThan(0);
+    } finally {
+      await good.close();
+      await evil.close();
+    }
   });
 });

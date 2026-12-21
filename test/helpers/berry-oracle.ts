@@ -66,6 +66,8 @@ export interface BerryRead {
   /** key descriptor (`name@range`, after Yarn's own normalization) -> locator */
   resolutions: Map<string, string>;
   lockfileVersion: unknown;
+  /** locator -> the checksum Yarn stores and verifies (cacheKey-prefixed as Project.setupResolutions does) */
+  checksums: Map<string, string>;
 }
 
 let configuration: Mod | undefined;
@@ -119,7 +121,9 @@ export async function berryRead(text: string): Promise<BerryRead> {
     for (const [dh, lh] of project['storedResolutions'] as Map<string, string>) {
       resolutions.set(su['stringifyDescriptor'](descs.get(dh)), byHash.get(lh)!);
     }
-    return { packages, resolutions, lockfileVersion: project['lockfileLastVersion'] };
+    const checksums = new Map<string, string>();
+    for (const [lh, c] of project['storedChecksums'] as Map<string, string>) checksums.set(byHash.get(lh)!, c);
+    return { packages, resolutions, lockfileVersion: project['lockfileLastVersion'], checksums };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -184,4 +188,63 @@ export function berryBuildAllowed(rootManifest: string, enableScripts: boolean, 
   const configuration = { get: (k: string) => (k === 'enableScripts' ? enableScripts : undefined) };
   const req = berryModule('@yarnpkg/plugin-pnp')['jsInstallUtils'].extractBuildRequest(pkg, fetched, meta, { configuration });
   return req !== null && req.skipped === false;
+}
+
+/**
+ * Yarn's own configuration for a project whose only rc file is `rcText` (Configuration.find on a temp dir, as
+ * `yarn install` loads it; YARN_* variables in `env` apply as Yarn applies them). Throws when Yarn throws.
+ */
+export async function berryConfigFor(rcText: string, env: Record<string, string> = {}): Promise<Mod> {
+  const core = mod('@yarnpkg/core');
+  const fslib = mod('@yarnpkg/fslib');
+  const dir = mkdtempSync(join(tmpdir(), 'kitty-berry-rc-'));
+  const saved = { ...process.env };
+  try {
+    writeFileSync(join(dir, '.yarnrc.yml'), rcText);
+    writeFileSync(join(dir, 'package.json'), '{}');
+    for (const k of Object.keys(process.env)) if (k.toLowerCase().startsWith('yarn_')) delete process.env[k];
+    Object.assign(process.env, env, { YARN_IGNORE_PATH: '1' });
+    const cwd = fslib['npath'].toPortablePath(dir);
+    return (await core['Configuration'].find(cwd, load(), { strict: false })) as Mod;
+  } finally {
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * The URL Yarn downloads for a registry-fetched locator: NpmSemverFetcher (`<scope registry><locator url>`, its
+ * registry from npmConfigUtils), NpmHttpFetcher (`__archiveUrl`), and for a PatchFetcher locator the URL of its
+ * source; `{ builtinOnly }` says whether every patch path, as patchUtils parses them, is a Yarn builtin.
+ */
+export function berryFetchUrl(conf: Mod, locator: string): { fetcher: string; url?: string; builtinOnly: boolean } {
+  const npm = mod('@yarnpkg/plugin-npm');
+  const patch = mod('@yarnpkg/plugin-patch')['patchUtils'];
+  const su = structUtils();
+  let loc = su['parseLocator'](locator, true);
+  let builtinOnly = true;
+  let layers = 0;
+  while (patch['isPatchLocator'](loc)) {
+    const { patchPaths, sourceLocator } = patch['parseLocator'](loc);
+    // patchUtils' visitor (vLe): the part after the last '!' matched against /^builtin<([^>]+)>$/
+    if (!(patchPaths as string[]).every((p) => /^builtin<([^>]+)>$/.test(p.slice(p.lastIndexOf('!') + 1)))) builtinOnly = false;
+    loc = sourceLocator;
+    if (++layers > 8) break;
+  }
+  const fetchers = conf['makeFetcher']().fetchers as Mod[];
+  const f = fetchers.find((x) => x['supports'](loc, {}));
+  const fetcher = f === undefined ? 'none' : className(f.constructor);
+  if (fetcher === 'NpmSemverFetcher') {
+    const reg = npm['npmConfigUtils'].getScopeRegistry(loc.scope, { configuration: conf }) as string;
+    return { fetcher, url: `${reg}${npm['NpmSemverFetcher'].getLocatorUrl(loc)}`, builtinOnly };
+  }
+  if (fetcher === 'NpmHttpFetcher') return { fetcher, url: su['parseRange'](loc.reference).params.__archiveUrl, builtinOnly };
+  return { fetcher, builtinOnly };
+}
+
+/** The bundle still carries the patch-path visitor the builtin rule (R56a) mirrors. */
+export function berryPatchVisitorUnchanged(): boolean {
+  const src = readFileSync(cliPath, 'utf8');
+  return src.includes('=/^builtin<([^>]+)>$/;') && src.includes('let n=a.lastIndexOf("!");n!==-1&&(a=a.slice(n+1));let c=a.match(E_t);return c!==null?s(c[1]):a.startsWith("~/")?r(a.slice(2))');
 }

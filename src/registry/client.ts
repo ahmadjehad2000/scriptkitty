@@ -25,6 +25,8 @@ export interface RegistryClient {
   manifest(name: string, version: string): Promise<Manifest>;
   /** `name` selects the registry whose origin may receive credentials; `url` may come from an untrusted lockfile. */
   tarball(name: string, url: string, integrity: string | undefined): Promise<Uint8Array>;
+  /** The registry (base URL, trailing slash) manifests for `name` come from (R57 compares it to the PM's). */
+  registryFor(name: string): string;
 }
 
 export interface ClientOptions {
@@ -288,6 +290,7 @@ export function createRegistryClient(cfg: RegistryConfig, opts: ClientOptions = 
   }
 
   return {
+    registryFor: (name) => cfg.registryFor(name),
     /**
      * The result is a download-gating hint (does this package have a tarball, and
      * where), NOT trusted script data: the manifest is not integrity-verified.

@@ -483,6 +483,9 @@ describe('runCheck: yarn classic local shadows are found as macOS and Windows fi
     ['late\u017ft', 'LATEST/package.json'],
     ['latest', 'lat\u200best/package.json'],
     ['la\u00adtest', 'latest/package.json'],
+    // M1: a default-ignorable between a base and its combining mark must not block NFC composition
+    ['cafe\u200d\u0301', 'caf\u00e9/package.json'],
+    ['caf\u00e9', 'cafe\u034f\u0301/package.json'],
   ];
   for (const [range, file] of FOLDED) {
     it(`B2: head: ${JSON.stringify(range)} is shadowed by ${JSON.stringify(file)}`, async () => {

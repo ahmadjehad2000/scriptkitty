@@ -1,21 +1,41 @@
 import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { parseYarnBerryApprovals } from '../../src/approvals/yarn.js';
+import { resolveEffectiveRegistries } from '../../src/core/engine.js';
 import type { ResolvedPackage } from '../../src/core/model.js';
 import { LockfileError } from '../../src/lockfiles/types.js';
 import { berryDescriptorKinds, berryIsGitUrl, berryLocatorKind, yarnBerryAdapter } from '../../src/lockfiles/yarn-berry.js';
+import type { RegistryClient } from '../../src/registry/client.js';
+import { pmRegistryFor } from '../../src/registry/effective.js';
 import { parseStrictYaml } from '../../src/util/yamlstrict.js';
-import { BERRY_LEGACY_V1, berryFetcher, berryModule, berryParseSyml, berryRead, berryResolver, structUtils } from '../helpers/berry-oracle.js';
+import {
+  BERRY_LEGACY_V1,
+  berryConfigFor,
+  berryFetcher,
+  berryFetchUrl,
+  berryModule,
+  berryParseSyml,
+  berryPatchVisitorUnchanged,
+  berryRead,
+  berryResolver,
+  structUtils,
+} from '../helpers/berry-oracle.js';
+import { memReader } from '../helpers/npm-project.js';
 
 // Differential oracle: Yarn 4.19.0's own code (@yarnpkg/cli-dist). Whenever the adapter accepts a yarn.lock,
 // Yarn reads it with js-yaml (never its legacy parser), to the same entries, and fetches each entry's locator
 // with the fetcher the adapter's classification stands for; each key descriptor is one Yarn resolves there.
+// I3: after the engine's R57 step (with a .yarnrc.yml Yarn itself loads, and scriptkitty's registry), every
+// entry left as `registry` is one Yarn downloads from under scriptkitty's registry, a reclassified one carries
+// the URL Yarn downloads, and the content id is the checksum Yarn stores and verifies (R58).
 
 const S = '@kitty-fixture/';
 const SHA = '0123456789abcdef0123456789abcdef01234567';
 const FETCHERS: Record<ResolvedPackage['source'], string[]> = {
-  registry: ['NpmSemverFetcher', 'NpmHttpFetcher'],
-  tarball: ['NpmHttpFetcher', 'TarballHttpFetcher'],
+  // PatchFetcher: only a builtin-only patch (R56a), checked below
+  registry: ['NpmSemverFetcher', 'NpmHttpFetcher', 'PatchFetcher'],
+  // R57 reclassifies registry entries Yarn fetches from elsewhere
+  tarball: ['NpmHttpFetcher', 'TarballHttpFetcher', 'NpmSemverFetcher', 'PatchFetcher'],
   git: ['GitFetcher'],
   file: ['FileFetcher', 'TarballFileFetcher', 'ExecFetcher', 'PatchFetcher'],
   link: ['LinkFetcher', 'PortalFetcher'],
@@ -44,7 +64,7 @@ const KIND_RESOLVERS: Record<string, string[]> = {
   patch: ['PatchResolver'],
 };
 
-const name = fc.constantFrom(`${S}x`, `${S}y`, 'kitty-fixture-z', `${S}X`);
+const name = fc.constantFrom(`${S}x`, `${S}y`, `${S}z`, `${S}X`);
 const enc = (s: string): string => encodeURIComponent(s);
 const reference = fc.oneof(
   fc.constantFrom(
@@ -74,15 +94,19 @@ const reference = fc.oneof(
     'http://h.invalid/x.tar.gz',
     'https://h.invalid/x.zip',
     'file:./a',
-    'file:./a.tgz::locator=r%40workspace%3A.',
-    'file:./a#./a::hash=1&locator=r%40workspace%3A.',
+    'file:./a.tgz::locator=%40kitty-fixture%2Froot%40workspace%3A.',
+    'file:./a#./a::hash=1&locator=%40kitty-fixture%2Froot%40workspace%3A.',
     'exec:./g.js#./g.js::hash=1',
-    'link:./l::locator=r%40workspace%3A.',
-    'portal:./p::locator=r%40workspace%3A.',
+    'link:./l::locator=%40kitty-fixture%2Froot%40workspace%3A.',
+    'portal:./p::locator=%40kitty-fixture%2Froot%40workspace%3A.',
     'workspace:.',
     'workspace:packages/x',
     `patch:${S}x@npm%3A1.0.0#./p.patch::version=1.0.0&hash=1`,
     `patch:${S}x@npm%3A1.0.0#optional!builtin<compat/x>::version=1.0.0&hash=1`,
+    `patch:${S}x@npm%3A1.0.0#optional!builtin<compat/x>&./p.patch::version=1.0.0&hash=1`,
+    `patch:${S}x@npm%3A1.0.0#optional!builtin%3Ccompat/x%3E%26./p.patch::version=1.0.0&hash=1`,
+    `patch:${S}x@npm%3A1.0.0#~builtin<compat/x>::version=1.0.0&hash=1`,
+    `npm:1.0.0::__archiveUrl=${enc(`https://s.invalid/${S}x/-/x-1.0.0.tgz`)}`,
     `patch:${S}x@npm%3A1.0.0`,
     'jsr:1.0.0',
     'virtual:abc#npm:1.0.0',
@@ -130,7 +154,7 @@ const TEMPLATES: [string, string, string, string, string][] = [
   ['npm:^1.0.0', 'npm:1.0.0', '1.0.0', 'hard', ''],
   ['npm:1.0.0-beta.1', 'npm:1.0.0-beta.1', '1.0.0-beta.1', 'hard', ''],
   ['npm:latest', 'npm:2.0.0', '2.0.0', 'hard', ''],
-  ['npm:>= 1.0.0 < 2', `npm:1.0.0::__archiveUrl=${enc(`https://r.invalid/@kitty-fixture/NAME/-/NAME-1.0.0.tgz`)}`, '1.0.0', 'hard', ''],
+  ['npm:>= 1.0.0 < 2', 'npm:1.0.0::__archiveUrl=ENC(https://r.invalid/NAME/-/BASE-1.0.0.tgz)', '1.0.0', 'hard', ''],
   ['npm:^1.0.0', `npm:1.0.0::__archiveUrl=${enc('https://cdn.invalid/x.tgz')}`, '1.0.0', 'hard', ''],
   [`npm:${S}y@^1.0.0`, 'npm:1.0.0', '1.0.0', 'hard', `${S}y`],
   ['github:o/r', `https://github.com/o/r.git#commit=${SHA}`, '1.0.0', 'hard', ''],
@@ -147,6 +171,10 @@ const TEMPLATES: [string, string, string, string, string][] = [
   ['npm:^1.0.0', 'workspace:packages/x', '0.0.0-use.local', 'soft', ''],
   [`patch:NAME@npm%3A^1.0.0#./p.patch${LOC}`, `patch:NAME@npm%3A1.0.0#./p.patch::version=1.0.0&hash=1&${LOC.slice(2)}`, '1.0.0', 'hard', ''],
   ['patch:NAME@npm%3A^1.0.0#optional!builtin<compat/x>', 'patch:NAME@npm%3A1.0.0#optional!builtin<compat/x>::version=1.0.0&hash=1', '1.0.0', 'hard', ''],
+  ['patch:NAME@npm%3A^1.0.0#optional!builtin<compat/x>', 'patch:NAME@npm%3A1.0.0#optional!builtin%3Ccompat/x%3E%26./p.patch::version=1.0.0&hash=1', '1.0.0', 'hard', ''],
+  ['patch:NAME@npm%3A^1.0.0#~builtin<compat/x>', 'patch:NAME@npm%3A1.0.0#~builtin<compat/x>::version=1.0.0&hash=1', '1.0.0', 'hard', ''],
+  ['npm:^1.0.0', 'npm:1.0.0::__archiveUrl=ENC(https://s.invalid/NAME/-/BASE-1.0.0.tgz)', '1.0.0', 'hard', ''],
+  ['npm:^1.0.0', 'npm:1.0.0::__archiveUrl=ENC(https://registry.npmjs.org/NAME/-/BASE-1.0.0.tgz)', '1.0.0', 'hard', ''],
 ];
 const perturb = fc.oneof(
   { weight: 4, arbitrary: fc.constant<{ f: 'none' }>({ f: 'none' }) },
@@ -160,14 +188,19 @@ const entry = fc.record({
   t: fc.nat({ max: TEMPLATES.length - 1 }),
   twoKeys: fc.boolean(),
   p: perturb,
-  extra: fc.constantFrom('', '', '  checksum: 10c0/abc\n', '  dependencies:\n    a: "npm:^1.0.0"\n', '  conditions: os=darwin\n', '  bin:\n    k: ./k.js\n', '  scripts:\n    a: b\n'),
+  extra: fc.constantFrom('', '', '  checksum: 10c0/abc\n', '  checksum: abc\n', '  dependencies:\n    "@kitty-fixture/a": "npm:^1.0.0"\n', '  conditions: os=darwin\n', '  bin:\n    k: ./k.js\n', '  scripts:\n    a: b\n'),
 });
 type Gen = { t: number; twoKeys: boolean; p: { f: string; v?: string }; extra: string };
 /** Entry i of a lockfile: template t, named `@kitty-fixture/e<i>`, with at most one perturbed field. */
 function build(i: number, g: Gen): { keys: [string, string][]; resName: string; ref: string; version: string; linkType: string; extra: string } {
   const [r, ref, version, linkType, rn] = TEMPLATES[g.t]!;
   const n = `${S}e${i}`;
-  const sub = (x: string): string => x.replaceAll('NAME', n).replaceAll('@kitty-fixture/NAME', n);
+  // NAME: the entry's name; BASE: its unscoped part; ENC(u): u URI-encoded (after substitution)
+  const sub = (x: string): string =>
+    x
+      .replaceAll('NAME', n)
+      .replaceAll('BASE', `e${i}`)
+      .replace(/ENC\(([^)]*)\)/g, (_m, u: string) => enc(u));
   const e = { keys: [[n, sub(r)]] as [string, string][], resName: rn === '' ? n : rn, ref: sub(ref), version, linkType, extra: g.extra };
   if (g.twoKeys && r.startsWith('npm:') && !r.includes('@')) e.keys.push([n, 'npm:^1.0.0-0']);
   if (g.p.f === 'ref') e.ref = g.p.v!;
@@ -188,30 +221,86 @@ const render = (m: string, es: { keys: [string, string][]; resName: string; ref:
     )
     .join('\n');
 
-/** The checks for one accepted text, against Yarn's own reading. */
-async function agree(text: string, pkgs: ResolvedPackage[]): Promise<void> {
+// .yarnrc.yml files Yarn loads itself, and the registry scriptkitty fetches from (its own config)
+const RCS: [string, Record<string, string>][] = [
+  ['enableTelemetry: false\n', {}],
+  ['npmRegistryServer: "https://r.invalid"\n', {}],
+  ["npmRegistryServer: 'https://r.invalid/'\nnpmScopes:\n  kitty-fixture:\n    npmRegistryServer: https://s.invalid\n", {}],
+  ['npmRegistryServer: "https://s.invalid"\n', { YARN_NPM_REGISTRY_SERVER: 'https://r.invalid' }],
+];
+const OURS = ['https://registry.npmjs.org/', 'https://registry.yarnpkg.com/', 'https://r.invalid/', 'https://s.invalid/', 'https://cdn.invalid/'];
+const DEFAULTS = ['https://registry.npmjs.org/', 'https://registry.yarnpkg.com/'];
+const confs = new Map<number, Promise<Record<string, any>>>(); // eslint-disable-line @typescript-eslint/no-explicit-any
+const confOf = (i: number) => {
+  let c = confs.get(i);
+  if (c === undefined) {
+    c = berryConfigFor(RCS[i]![0], RCS[i]![1]);
+    confs.set(i, c);
+  }
+  return c;
+};
+/** Independent of src: is `url` under scriptkitty's registry (registry.yarnpkg.com mirroring npm when it is the default)? */
+const underOurs = (url: string, ours: string): boolean => {
+  const u = new URL(url);
+  const at = `${u.origin}${u.pathname}`;
+  return at.startsWith(ours) || (DEFAULTS.includes(ours) && DEFAULTS.some((d) => at.startsWith(d)));
+};
+const noNetwork = (ours: string): RegistryClient => ({
+  registryFor: () => ours,
+  manifest: () => Promise.reject(new Error('no network')),
+  tarball: () => Promise.reject(new Error('no network')),
+});
+/** The adapter, then the engine's R57 step with the head .yarnrc.yml RCS[rc] and scriptkitty's registry `ours`. */
+async function classify(text: string, rc: number, ours: string): Promise<ResolvedPackage[]> {
+  const pkgs = yarnBerryAdapter.parse(text, 'yarn.lock');
+  const read = memReader({ '.yarnrc.yml': RCS[rc]![0] }).read;
+  return resolveEffectiveRegistries(pkgs, [{ path: 'yarn.lock', adapter: yarnBerryAdapter }], read, noNetwork(ours), { env: RCS[rc]![1] });
+}
+
+/** The checks for one accepted text, against Yarn's own reading, configuration and fetchers. */
+async function agree(text: string, pkgs: ResolvedPackage[], rc = 0, ours = OURS[0]!): Promise<void> {
   expect(BERRY_LEGACY_V1.test(text)).toBe(false);
-  const ours = parseStrictYaml(text, { failsafe: true, yarnSubset: true });
-  expect(berryParseSyml(text)).toEqual(ours);
+  const parsed = parseStrictYaml(text, { failsafe: true, yarnSubset: true });
+  expect(berryParseSyml(text)).toEqual(parsed);
   const y = await berryRead(text);
+  const conf = await confOf(rc);
   const yPkgs = [...y.packages.entries()];
   const su = structUtils();
   for (let i = 0; i < yPkgs.length; i++) {
     const [loc, yp] = yPkgs[i]!;
     const p = pkgs[i]!;
-    const why = `${loc} -> ${JSON.stringify(p)}`;
+    const why = `${loc} -> ${JSON.stringify(p)} (rc ${rc}, ours ${ours})`;
     expect(p.name, why).toBe(yp.name);
     const fetcher = await berryFetcher(loc);
     expect(FETCHERS[p.source], `${why} fetched by ${fetcher}`).toContain(fetcher);
     // Yarn builds only HARD packages; the adapter skips only link/workspace entries
     expect(yp.linkType === 'HARD', why).toBe(p.source !== 'link' && p.source !== 'workspace');
-    if (fetcher === 'NpmSemverFetcher') {
-      const npm = berryModule('@yarnpkg/plugin-npm');
-      const url = npm['NpmSemverFetcher'].getLocatorUrl(su['parseLocator'](loc, true)) as string;
-      expect(url, why).toMatch(new RegExp(`-${p.version.replace(/[.+]/g, '\\$&')}\\.tgz$`));
-      expect(p.resolved).toBeUndefined();
+    // R58: the content id is the checksum Yarn verifies
+    expect(p.contentId, why).toBe(y.checksums.get(loc));
+    const f = berryFetchUrl(conf, loc);
+    if (fetcher === 'PatchFetcher') {
+      // R56a: the entry is its base only when Yarn's own patch paths are all builtin, at every layer, on itself
+      const src = berryModule('@yarnpkg/plugin-patch')['patchUtils'].parseLocator(su['parseLocator'](loc, true)).sourceLocator;
+      const self = su['stringifyIdent'](src) === yp.name;
+      expect(p.source !== 'file', why).toBe(f.builtinOnly && self && f.fetcher !== 'none' && ['NpmSemverFetcher', 'NpmHttpFetcher'].includes(f.fetcher));
+      if (p.source === 'file') {
+        const base = su['stringifyLocator'](src) as string;
+        // the unpatched package is analysed: as its own entry, or appended
+        expect(y.packages.has(base) || pkgs.slice(yPkgs.length).some((b) => b.name === su['stringifyIdent'](src)), why).toBe(true);
+      }
     }
-    if (fetcher === 'NpmHttpFetcher') expect(p.resolved, why).toBe(su['parseRange'](yp.reference).params.__archiveUrl);
+    // I3: a registry entry is one Yarn downloads from under scriptkitty's registry
+    if (p.source === 'registry') {
+      expect(['NpmSemverFetcher', 'NpmHttpFetcher'], why).toContain(f.fetcher);
+      expect(underOurs(f.url!, ours), `${why}: Yarn fetches ${f.url}`).toBe(true);
+    }
+    if (f.fetcher === 'NpmSemverFetcher' && p.source !== 'file') {
+      expect(f.url, why).toMatch(new RegExp(`-${p.version.replace(/[.+]/g, '\\$&')}\\.tgz$`));
+      // reclassified by R57 (Yarn's registry is another one): the URL Yarn downloads, whenever scriptkitty can tell it
+      if (p.source === 'registry') expect(p.resolved, why).toBeUndefined();
+      else if (!p.registryNote!.startsWith('cannot tell')) expect(p.resolved, why).toBe(f.url);
+    }
+    if (f.fetcher === 'NpmHttpFetcher' && p.source !== 'file') expect(p.resolved, why).toBe(f.url);
     if (fetcher === 'TarballHttpFetcher') expect(p.resolved, why).toBe(yp.reference);
     if (p.commit !== undefined) {
       const split = berryModule('@yarnpkg/plugin-git')['gitUtils'].splitRepoUrl(yp.reference);
@@ -219,12 +308,6 @@ async function agree(text: string, pkgs: ResolvedPackage[]): Promise<void> {
       expect(split.extra, why).toEqual({});
       const gh = berryModule('@yarnpkg/plugin-github')['githubUtils'];
       if (gh.isGithubUrl(yp.reference)) expect(gh.parseGithubUrl(yp.reference).treeish, why).toBe(p.commit);
-    }
-    if (fetcher === 'PatchFetcher') {
-      const src = berryModule('@yarnpkg/plugin-patch')['patchUtils'].parseLocator(su['parseLocator'](loc, true)).sourceLocator;
-      const base = su['stringifyLocator'](src) as string;
-      // the unpatched package is analysed: as its own entry, or appended
-      expect(y.packages.has(base) || pkgs.slice(yPkgs.length).some((b) => b.name === su['stringifyIdent'](src)), why).toBe(true);
     }
   }
   // every key descriptor Yarn stores resolves to that entry, and a resolver takes it
@@ -240,23 +323,23 @@ describe('yarn berry adapter vs Yarn 4.19.0 (differential)', () => {
     let accepted = 0;
     let refused = 0;
     await fc.assert(
-      fc.asyncProperty(meta, fc.array(entry, { minLength: 1, maxLength: 4 }), async (m, gs) => {
+      fc.asyncProperty(meta, fc.array(entry, { minLength: 1, maxLength: 4 }), fc.nat({ max: RCS.length - 1 }), fc.constantFrom(...OURS), async (m, gs, rc, ours) => {
         const text = render(m, gs.map((g, i) => build(i, g)));
         let pkgs: ResolvedPackage[];
         try {
-          pkgs = yarnBerryAdapter.parse(text, 'yarn.lock');
+          pkgs = await classify(text, rc, ours);
         } catch (e) {
           expect(e).toBeInstanceOf(LockfileError);
           refused++;
           return;
         }
         accepted++;
-        for (const p of pkgs) sources.add(`${p.source}${p.commit !== undefined ? '+commit' : ''}`);
-        await agree(text, pkgs);
+        for (const p of pkgs) sources.add(`${p.source}${p.commit !== undefined ? '+commit' : ''}${p.registryNote !== undefined ? '+R57' : ''}`);
+        await agree(text, pkgs, rc, ours);
       }),
       { numRuns: 1500 },
     );
-    expect([...sources].sort()).toEqual(['file', 'git', 'git+commit', 'link', 'registry', 'tarball', 'workspace']);
+    expect([...sources].sort()).toEqual(['file', 'git', 'git+commit', 'link', 'registry', 'tarball', 'tarball+R57', 'workspace']);
     expect(accepted).toBeGreaterThan(100);
     expect(refused).toBeGreaterThan(100);
   }, 120_000);
@@ -264,7 +347,7 @@ describe('yarn berry adapter vs Yarn 4.19.0 (differential)', () => {
   it('mutated text: whatever the adapter still accepts, Yarn reads identically', async () => {
     const base = render('__metadata:\n  version: 8\n  cacheKey: 10c0\n', [
       { keys: [[`${S}x`, 'npm:^1.0.0']], resName: `${S}x`, ref: 'npm:1.0.0', version: '1.0.0', linkType: 'hard', extra: '  checksum: 10c0/abc\n' },
-      { keys: [[`${S}l`, 'link:./l']], resName: `${S}l`, ref: 'link:./l::locator=r%40workspace%3A.', version: '0.0.0-use.local', linkType: 'soft', extra: '' },
+      { keys: [[`${S}l`, 'link:./l']], resName: `${S}l`, ref: 'link:./l::locator=%40kitty-fixture%2Froot%40workspace%3A.', version: '0.0.0-use.local', linkType: 'soft', extra: '' },
       { keys: [[`${S}g`, 'github:o/r']], resName: `${S}g`, ref: `https://github.com/o/r.git#commit=${SHA}`, version: '1.0.0', linkType: 'hard', extra: '' },
     ]);
     const tok = fc.constantFrom(' ', '  ', '\n', '\r\n', '\r', '\t', '"', "'", ':', '#', '-', '?', '&a', '*a', '!', '|', '>', '{', '}', '[', ']', ',', '@', '%', '\\', '\u2028', '\u0085', '\ufeff', '---', '...', 'a', '1', 'soft', 'hard', 'npm:', 'link:', 'file:');
@@ -274,7 +357,7 @@ describe('yarn berry adapter vs Yarn 4.19.0 (differential)', () => {
         const text = base.slice(0, at) + ins + base.slice(at + del);
         let pkgs: ResolvedPackage[];
         try {
-          pkgs = yarnBerryAdapter.parse(text, 'yarn.lock');
+          pkgs = await classify(text, 0, OURS[0]!);
         } catch (e) {
           expect(e).toBeInstanceOf(LockfileError);
           return;
@@ -348,6 +431,39 @@ describe('yarn berry adapter vs Yarn 4.19.0 (differential)', () => {
       { numRuns: 3000 },
     );
     expect(approved).toBeGreaterThan(100);
+  });
+
+  it('R57: the registry scriptkitty computes from .yarnrc.yml, when it can tell, is the one Yarn fetches from', async () => {
+    const bases = [
+      'npmRegistryServer: "https://r.invalid/a"\nnpmScopes:\n  kitty-fixture:\n    npmRegistryServer: "https://s.invalid"\n  other:\n    npmAlwaysAuth: "true"\n',
+      "npmRegistryServer: 'https://r.invalid'\nnpmScopes:\n  other:\n    npmRegistryServer: https://s.invalid/b/\n",
+    ];
+    const tok = fc.constantFrom(' ', '  ', '\n', '\t', '"', "'", "''", ':', '#', '-', '?', '&a', '*a', '!!str', '|', '>', '{', '}', '[', ']', ',', '${R}', '${R:-https://e.invalid}', 'onConflict: reset', 'value', 'kitty-fixture', 'npmRegistryServer', 'npmScopes', 'https://e.invalid', '/', '---', '\r', '\ufeff', '\u2028');
+    const envs: Record<string, string>[] = [{}, { YARN_NPM_REGISTRY_SERVER: 'https://env.invalid/x' }, { yarn_npm_registry_server: 'https://env.invalid' }, { R: 'https://e2.invalid' }];
+    let told = 0;
+    await fc.assert(
+      fc.asyncProperty(fc.nat({ max: bases.length - 1 }), fc.nat({ max: 120 }), fc.nat({ max: 3 }), tok, fc.nat({ max: envs.length - 1 }), async (b, at, del, ins, e) => {
+        const base = bases[b]!;
+        const rc = base.slice(0, Math.min(at, base.length)) + ins + base.slice(Math.min(at, base.length) + del);
+        const ours = (await pmRegistryFor('yarn-berry', memReader({ '.yarnrc.yml': rc }).read, { env: envs[e]! }))(`${S}x`);
+        if (ours === undefined) return;
+        let conf: Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+        try {
+          conf = await berryConfigFor(rc, envs[e]);
+        } catch {
+          return; // Yarn refuses to start: nothing is installed
+        }
+        told++;
+        const yarn = berryModule('@yarnpkg/plugin-npm')['npmConfigUtils'].getScopeRegistry('kitty-fixture', { configuration: conf }) as string;
+        expect(ours, JSON.stringify({ rc, env: envs[e] })).toBe(`${yarn}/`);
+      }),
+      { numRuns: 400 },
+    );
+    expect(told).toBeGreaterThan(100);
+  }, 120_000);
+
+  it('R56a: the patch-path visitor scriptkitty mirrors is still the one in the bundle', () => {
+    expect(berryPatchVisitorUnchanged()).toBe(true);
   });
 
   it('berryIsGitUrl (linear) is gitUtils.isGitUrl', async () => {

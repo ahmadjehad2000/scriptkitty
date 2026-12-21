@@ -18,6 +18,16 @@ export interface ResolvedPackage {
    * shadowing directories here) or drops the field.
    */
   localShadow?: string[];
+  /**
+   * R58: the content the package manager itself verifies, when the lockfile records one that is not an SRI
+   * `integrity` (Yarn Berry: `<cacheKey>/<checksum>`). Source pins bind it as well as the ref.
+   */
+  contentId?: string;
+  /**
+   * R57: why the engine reclassified a registry entry as `tarball` (the package manager fetches it from a
+   * registry other than the one scriptkitty checks, or one it cannot tell). Shown in the finding.
+   */
+  registryNote?: string;
 }
 
 export type ScriptName = 'preinstall' | 'install' | 'postinstall';

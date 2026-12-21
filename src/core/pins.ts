@@ -15,6 +15,8 @@ export interface SourcePin {
   source: Source;
   /** Commit SHA, integrity, or resolved URL. */
   ref: string;
+  /** R58: the package manager's own content id (Yarn Berry `<cacheKey>/<checksum>`), when the entry has one. */
+  contentId?: string;
 }
 
 export interface PinFile {
@@ -151,14 +153,22 @@ export function parsePins(text: string): PinFile {
     if (nWhy) throw new PinFileError(`${path}: package name ${nWhy}`);
     const s = src[name];
     if (!isPlainObject(s)) throw new PinFileError(`${path}: expected an object`);
-    checkKeys(s, ['source', 'ref'], path);
+    checkKeys(s, ['source', 'ref', 'contentId'], path);
     if (typeof s['source'] !== 'string' || !SOURCE_KINDS.has(s['source'])) {
       throw new PinFileError(`${path}.source: expected one of ${[...SOURCE_KINDS].join(', ')}`);
     }
     if (typeof s['ref'] !== 'string') throw new PinFileError(`${path}.ref: expected a string`);
     const rWhy = checkText(s['ref'], MAX_REF);
     if (rWhy) throw new PinFileError(`${path}.ref: ${rWhy}`);
-    out.sources[name] = { source: s['source'] as Source, ref: s['ref'] };
+    const pin: SourcePin = { source: s['source'] as Source, ref: s['ref'] };
+    const cid = s['contentId'];
+    if (cid !== undefined) {
+      if (typeof cid !== 'string') throw new PinFileError(`${path}.contentId: expected a string`);
+      const cWhy = checkText(cid, MAX_REF);
+      if (cWhy) throw new PinFileError(`${path}.contentId: ${cWhy}`);
+      pin.contentId = cid;
+    }
+    out.sources[name] = pin;
   }
   return out;
 }
@@ -184,7 +194,8 @@ export function serializePins(p: PinFile): string {
   });
   const sources = sortedKeys(p.sources).map((name) => {
     const s = p.sources[name]!;
-    return `    ${q(name)}: {\n      "ref": ${q(s.ref)},\n      "source": ${q(s.source)}\n    }`;
+    const cid = s.contentId === undefined ? '' : `      "contentId": ${q(s.contentId)},\n`;
+    return `    ${q(name)}: {\n${cid}      "ref": ${q(s.ref)},\n      "source": ${q(s.source)}\n    }`;
   });
   const block = (items: string[]): string => (items.length ? `{\n${items.join(',\n')}\n  }` : '{}');
   return `{\n  "registry": ${block(registry)},\n  "sources": ${block(sources)},\n  "version": 1\n}\n`;
@@ -204,11 +215,12 @@ const sourceRef = (pkg: ResolvedPackage): string | undefined =>
       : undefined
     : (pkg.integrity ?? pkg.resolved);
 
+/** R58: a source pin covers an entry only for the same ref and the same content id (both absent, or equal). */
 export function isSourcePinned(p: PinFile, pkg: ResolvedPackage): boolean {
   if (!has(p.sources, pkg.name)) return false;
   const s = p.sources[pkg.name]!;
   const ref = sourceRef(pkg);
-  return ref !== undefined && s.source === pkg.source && s.ref === ref;
+  return ref !== undefined && s.source === pkg.source && s.ref === ref && s.contentId === pkg.contentId;
 }
 
 export function hasPin(p: PinFile, name: string): boolean {
@@ -248,7 +260,13 @@ export function addPin(p: PinFile, a: Analyzed, now: Date, note?: string): PinFi
   }
   const rWhy = checkText(ref, MAX_REF);
   if (rWhy) throw new UsageError(`cannot pin ${key(`${pkg.name}@${pkg.version}`)}: ref ${rWhy}`);
-  out.sources[pkg.name] = { source: pkg.source, ref };
+  const pin: SourcePin = { source: pkg.source, ref };
+  if (pkg.contentId !== undefined) {
+    const cWhy = checkText(pkg.contentId, MAX_REF);
+    if (cWhy) throw new UsageError(`cannot pin ${key(`${pkg.name}@${pkg.version}`)}: content id ${cWhy}`);
+    pin.contentId = pkg.contentId;
+  }
+  out.sources[pkg.name] = pin;
   return out;
 }
 

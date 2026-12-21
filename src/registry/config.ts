@@ -201,7 +201,7 @@ async function isInside(file: string, dir: string): Promise<boolean> {
  * The user's own npm config (trusted; may be a symlink into a dotfiles repo). Missing → undefined.
  * Skipped when it lies inside the checkout: then it is a repository file, e.g. HOME = checkout.
  */
-async function readUserNpmrc(cwd: string, env: Record<string, string | undefined>): Promise<string | undefined> {
+export async function readUserNpmrc(cwd: string, env: Record<string, string | undefined>): Promise<string | undefined> {
   const home = nonEmpty(env['HOME']) ?? nonEmpty(env['USERPROFILE']) ?? homedir();
   const custom = nonEmpty(env['NPM_CONFIG_USERCONFIG']) ?? nonEmpty(env['npm_config_userconfig']);
   let file: string;

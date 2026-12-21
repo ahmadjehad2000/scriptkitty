@@ -9,7 +9,7 @@ import { LockfileError } from '../../src/lockfiles/types.js';
 import { yarnBerryAdapter } from '../../src/lockfiles/yarn-berry.js';
 import { yarnClassicAdapter } from '../../src/lockfiles/yarn-classic.js';
 import { createRegistryClient } from '../../src/registry/client.js';
-import { loadRegistryConfig } from '../../src/registry/config.js';
+import { loadRegistryConfig, loadRegistryConfigFromDisk } from '../../src/registry/config.js';
 import { renderMarkdown } from '../../src/report/markdown.js';
 import { renderText } from '../../src/report/text.js';
 import { startFakeRegistry } from '../fake-registry/server.js';
@@ -82,12 +82,11 @@ describe('yarn berry adapter', () => {
         h: 'unknown',
       },
       { n: `${S}portal`, v: '0.0.0-use.local', s: 'link', r: `portal:./local/portal${loc}`, c: undefined, h: 'unknown' },
-      { n: `${S}q`, v: '2.0.0', s: 'file', r: `${S}q@patch:${S}q@npm%3A2.0.0#optional!builtin<compat/q>::version=2.0.0&hash=a1b2c3`, c: undefined, h: 'unknown' },
+      // R56a: a builtin-only patch is the base npm locator
+      { n: `${S}q`, v: '2.0.0', s: 'registry', r: undefined, c: undefined, h: 'unknown' },
       { n: `${S}root`, v: '0.0.0-use.local', s: 'workspace', r: 'workspace:.', c: undefined, h: 'unknown' },
       { n: `${S}tgz`, v: '1.0.0', s: 'file', r: `file:./local/t-1.0.0.tgz#./local/t-1.0.0.tgz::hash=7d9148&locator=%40kitty-fixture%2Froot%40workspace%3A.`, c: undefined, h: 'unknown' },
       { n: `${S}ws`, v: '0.0.0-use.local', s: 'workspace', r: 'workspace:packages/ws', c: undefined, h: 'unknown' },
-      // the patched q's base has no entry of its own: PatchFetcher still downloads it
-      { n: `${S}q`, v: '2.0.0', s: 'registry', r: undefined, c: undefined, h: 'unknown' },
     ]);
     const pkgs = parse(lock);
     expect(pkgs.every((p) => p.lockfile === 'yarn.lock' && p.integrity === undefined)).toBe(true);
@@ -106,7 +105,8 @@ describe('yarn berry adapter', () => {
       const p = ours[i]!;
       expect(yours[i]!.name).toBe(p.name);
       const fetcher = await berryFetcher(`${yours[i]!.name}@${yours[i]!.reference}`);
-      const want = { registry: ['NpmSemverFetcher', 'NpmHttpFetcher'], tarball: ['NpmHttpFetcher', 'TarballHttpFetcher'], git: ['GitFetcher'], file: ['FileFetcher', 'TarballFileFetcher', 'ExecFetcher', 'PatchFetcher'], link: ['LinkFetcher', 'PortalFetcher'], workspace: ['WorkspaceFetcher'] }[p.source];
+      // R56a: a builtin-only patch is its base locator (PatchFetcher fetches that, then applies Yarn's own patch)
+      const want = { registry: ['NpmSemverFetcher', 'NpmHttpFetcher', ...(yours[i]!.reference.startsWith('patch:') ? ['PatchFetcher'] : [])], tarball: ['NpmHttpFetcher', 'TarballHttpFetcher'], git: ['GitFetcher'], file: ['FileFetcher', 'TarballFileFetcher', 'ExecFetcher', 'PatchFetcher'], link: ['LinkFetcher', 'PortalFetcher'], workspace: ['WorkspaceFetcher'] }[p.source];
       expect(want, `${p.name} ${p.source} ${fetcher}`).toContain(fetcher);
       expect(yours[i]!.linkType).toBe(p.source === 'link' || p.source === 'workspace' ? 'SOFT' : 'HARD');
     }
@@ -167,9 +167,9 @@ describe('yarn berry adapter', () => {
     });
     it('unknown or wrong-shaped entry fields (R33)', () => {
       err(reg().replace('  languageName', '  scripts:\n    postinstall: x\n  languageName'), /unknown field "scripts"/);
-      err(reg().replace('  languageName', '  optionalDependencies:\n    y: "npm:1"\n  languageName'), /unknown field "optionalDependencies"/);
+      err(reg().replace('  languageName', '  optionalDependencies:\n    "@kitty-fixture/y": "npm:1"\n  languageName'), /unknown field "optionalDependencies"/);
       err(reg().replace('  languageName', '  dependencies: x\n  languageName'), /invalid "dependencies"/);
-      err(reg().replace('  languageName', '  dependenciesMeta:\n    y: x\n  languageName'), /invalid "dependenciesMeta"/);
+      err(reg().replace('  languageName', '  dependenciesMeta:\n    "@kitty-fixture/y": x\n  languageName'), /invalid "dependenciesMeta"/);
       err(reg().replace(/ {2}resolution: .*\n/, ''), /no "resolution"/);
       err(reg().replace('  linkType: hard\n', ''), /no "linkType"/);
       err(reg().replace('linkType: hard', 'linkType: HARD'), /invalid "linkType"/);
@@ -241,6 +241,54 @@ describe('yarn berry adapter', () => {
       err(entry(`${S}p@patch:${S}p@npm%3A1.0.0`, `${S}p@patch:${S}p@npm%3A1.0.0`), /without patch paths/);
       err(entry(`${S}p@patch:${S}p@link%3A./l#./x.patch`, `${S}p@patch:${S}p@link%3A./l#./x.patch::hash=1`), /unsupported source/);
       err(entry(`${S}p@patch:%E0%A4%A#./x.patch`, `${S}p@patch:%E0%A4%A#./x.patch::hash=1`), /invalid source/);
+    });
+    it('I2: a malformed percent-escape in __archiveUrl or a patch selector is a LockfileError, never a crash', () => {
+      err(entry(`${S}x@npm:^1.0.0`, `${S}x@npm:1.0.0::__archiveUrl=https%3A%2F%2Fh%2F%C0`), /npm resolution/);
+      err(entry(`${S}x@npm:^1.0.0`, `${S}x@npm:1.0.0::__archiveUrl=%E0%A4%A`), /npm resolution/);
+      err(entry(`${S}p@patch:${S}p@npm%3A1.0.0#./%C0.patch`, `${S}p@patch:${S}p@npm%3A1.0.0#./%C0.patch::version=1.0.0&hash=1`), /patch/);
+    });
+    it('R58: contentId is the checksum Yarn verifies, prefixed with __metadata.cacheKey as Yarn does', () => {
+      const c = (meta: string, checksum: string | undefined) =>
+        parse(`__metadata:\n${meta}\n"${S}x@npm:^1.0.0":\n  version: 1.0.0\n  resolution: "${S}x@npm:1.0.0"\n${checksum === undefined ? '' : `  checksum: ${checksum}\n`}  languageName: node\n  linkType: hard\n`)[0]!.contentId;
+      expect(c('  version: 8\n  cacheKey: 10c0', '10c0/abcd')).toBe('10c0/abcd');
+      expect(c('  version: 6\n  cacheKey: 8', 'abcd')).toBe('8/abcd');
+      expect(c('  version: 4', 'abcd')).toBe('abcd');
+      expect(c('  version: 8\n  cacheKey: 10c0', undefined)).toBeUndefined();
+      // every kind of entry carries it (pins bind it for non-registry sources)
+      const t = parse(entry(`${S}t@https://cdn.invalid/t.tgz`, `${S}t@https://cdn.invalid/t.tgz`, { extra: '  checksum: 10c0/ffff\n' }))[0]!;
+      expect(t).toMatchObject({ source: 'tarball', contentId: '10c0/ffff' });
+    });
+    it('R56a: a patch is Yarn-builtin only when every path (after its last "!") is builtin<...>, at every layer', () => {
+      const pe = (sel: string, src = `${S}q@npm%3A2.0.0`) =>
+        parse(`${META}"${S}q@patch:${S}q@npm%3A^2.0.0#${sel}":\n  version: 2.0.0\n  resolution: "${S}q@patch:${src}#${sel}::version=2.0.0&hash=1"\n  languageName: node\n  linkType: hard\n`);
+      // builtin: the base npm locator itself (R57 then decides registry or not), no separate base entry
+      expect(brief(pe('optional!builtin<compat/q>'))).toEqual([{ n: `${S}q`, v: '2.0.0', s: 'registry', r: undefined, c: undefined, h: 'unknown' }]);
+      expect(brief(pe('builtin<compat/q>')).map((p) => p.s)).toEqual(['registry']);
+      expect(brief(pe('optional!builtin<compat/q>&builtin<compat/q2>')).map((p) => p.s)).toEqual(['registry']);
+      // a builtin over an __archiveUrl base keeps that URL
+      const arch = encodeURIComponent(encodeURIComponent(`https://r.invalid/${S}q/-/q-2.0.0.tgz`));
+      expect(pe('optional!builtin<compat/q>', `${S}q@npm%3A2.0.0%3A%3A__archiveUrl=${arch}`)[0]).toMatchObject({ source: 'registry', resolved: `https://r.invalid/${S}q/-/q-2.0.0.tgz` });
+      // anything else is a repo file
+      for (const sel of [
+        'optional!builtin<compat/q>&./evil.patch',
+        'optional!builtin%3Ccompat/q%3E%26./evil.patch',
+        '~builtin<compat/typescript>',
+        '~/builtin<compat/q>',
+        './builtin<compat/q>',
+        'builtin<compat/q>x',
+        'builtin<>',
+        'optional!builtin<compat/q>&',
+      ]) {
+        expect(brief(pe(sel)).map((p) => p.s), sel).toEqual(['file', 'registry']);
+      }
+      // nested: every layer must be builtin
+      const inner = (sel: string) => encodeURIComponent(`${S}q@patch:${S}q@npm%3A2.0.0#${sel}::version=2.0.0&hash=1`);
+      expect(brief(pe('optional!builtin<compat/q>', inner('optional!builtin<compat/q>'))).map((p) => p.s)).toEqual(['registry']);
+      // (the user-patched inner layer is analysed too, as its own file entry)
+      expect(brief(pe('optional!builtin<compat/q>', inner('./evil.patch'))).map((p) => p.s)).toEqual(['file', 'file', 'registry']);
+      expect(brief(pe('./evil.patch', inner('optional!builtin<compat/q>'))).map((p) => p.s)).toEqual(['file', 'registry']);
+      // a builtin patch over another package's source is not that package
+      expect(brief(pe('optional!builtin<compat/q>', `${S}other@npm%3A2.0.0`)).map((p) => `${p.n}|${p.s}`)).toEqual([`${S}q|file`, `${S}other|registry`]);
     });
     it('duplicate descriptors or resolutions, empty key segments, keys without a range', () => {
       err(reg() + `\n"${S}x@npm:^1.0.0, ${S}x@npm:1.0.0":\n  version: 1.0.0\n  resolution: "${S}x@npm:1.0.0::__archiveUrl=https%3A%2F%2Fh%2Fx.tgz"\n  languageName: node\n  linkType: hard\n`, /repeats the descriptor/);
@@ -379,8 +427,9 @@ describe('yarn berry end to end', () => {
         entry(`${S}sh@npm:^1.0.0`, `${S}sh@npm:1.0.0`) +
         `\n"${S}sh@patch:${S}sh@npm%3A^1.0.0#./x.patch":\n  version: 1.0.0\n  resolution: "${S}sh@patch:${S}sh@npm%3A1.0.0#./x.patch::version=1.0.0&hash=abc"\n  languageName: node\n  linkType: hard\n` +
         `\n"${S}root@workspace:.":\n  version: 0.0.0-use.local\n  resolution: "${S}root@workspace:."\n  languageName: unknown\n  linkType: soft\n`;
-      const m = memReader({ 'package.json': `{"name":"${S}root","packageManager":"yarn@4.19.0"}`, 'yarn.lock': text });
-      const client = createRegistryClient(loadRegistryConfig({ files: { npmrc: [`registry=${r.url}`] }, env: {} }), { retries: 0 });
+      // I3: the registry comes from .yarnrc.yml, which is all Yarn reads (never .npmrc)
+      const m = memReader({ 'package.json': `{"name":"${S}root","packageManager":"yarn@4.19.0"}`, 'yarn.lock': text, '.yarnrc.yml': `npmRegistryServer: "${r.url}"\n` });
+      const client = createRegistryClient(await loadRegistryConfigFromDisk({ cwd: '/nonexistent', env: { HOME: '/nonexistent' }, projectRead: m.read }), { retries: 0 });
       const report = await runCheck({ head: m.read, headExists: m.exists, client });
       expect(report.lockfiles).toEqual([{ path: 'yarn.lock', pm: 'yarn-berry' }]);
       expect(report.findings.map((f) => [f.kind, f.name, f.version])).toEqual([
@@ -393,5 +442,104 @@ describe('yarn berry end to end', () => {
     } finally {
       await r.close();
     }
+  });
+});
+
+describe('yarn berry: the registry Yarn fetches from (R57) and what it verifies (R58)', () => {
+  const GOOD = [{ name: `${S}sh`, version: '1.0.0', files: { 'index.js': 'module.exports = 1;\n' } }];
+  const EVIL = [{ name: `${S}sh`, version: '1.0.0', scripts: { postinstall: 'node pwn.js' }, files: { 'pwn.js': '/* would run */' } }];
+  const PJ = `{"name":"${S}root","version":"0.0.0","private":true,"packageManager":"yarn@4.19.0","dependencies":{"${S}sh":"^1.0.0"}}`;
+  const ROOT = `\n"${S}root@workspace:.":\n  version: 0.0.0-use.local\n  resolution: "${S}root@workspace:."\n  dependencies:\n    "${S}sh": "npm:^1.0.0"\n  languageName: unknown\n  linkType: soft\n`;
+  const shLock = (resolution = `${S}sh@npm:1.0.0`, checksum = '10c0/aaaa') =>
+    entry(`${S}sh@npm:^1.0.0`, resolution, { extra: `  checksum: ${checksum}\n` }) + ROOT;
+  const rc = (url: string): string => `npmRegistryServer: "${url.replace(/\/$/, '')}"\nenableTelemetry: false\n`;
+  const tree = (files: Record<string, string>) => memReader({ 'package.json': PJ, ...files });
+  const env = { HOME: '/nonexistent' };
+  const clientFor = async (projectRead: ReturnType<typeof memReader>['read']) =>
+    createRegistryClient(await loadRegistryConfigFromDisk({ cwd: '/nonexistent', env, projectRead }), { retries: 0 });
+  const kinds = (r: Report) => r.findings.map((f) => [f.kind, f.name]);
+
+  it('C1: a PR that moves .yarnrc.yml npmRegistryServer makes the entry unverifiable (the lockfile is unchanged)', async () => {
+    const good = await startFakeRegistry(GOOD);
+    const evil = await startFakeRegistry(EVIL);
+    try {
+      const base = tree({ 'yarn.lock': shLock(), '.yarnrc.yml': rc(good.url) });
+      const head = tree({ 'yarn.lock': shLock(), '.yarnrc.yml': `${rc(evil.url)}enableScripts: true\n` });
+      // as the CLI runs it under --base: scriptkitty's registry config comes from the base (R21b)
+      const report = await runCheck({ head: head.read, headExists: head.exists, base: base.read, baseExists: base.exists, client: await clientFor(base.read) });
+      expect(kinds(report)).toEqual([['UNVERIFIABLE', `${S}sh`]]);
+      expect(report.findings[0]!.detail).toMatch(/^tarball dependency: not pinned/);
+      expect(evil.requests).toEqual([]);
+      // unchanged config: fingerprinted from the registry both use, nothing to report
+      const same = tree({ 'yarn.lock': shLock(), '.yarnrc.yml': rc(good.url) });
+      const ok = await runCheck({ head: same.read, headExists: same.exists, base: base.read, baseExists: base.exists, client: await clientFor(base.read) });
+      expect(ok.findings).toEqual([]);
+      // head only, the PR adding an .npmrc that scriptkitty reads but Yarn never does
+      const sneaky = tree({ 'yarn.lock': shLock(), '.yarnrc.yml': rc(evil.url), '.npmrc': `registry=${good.url}\n` });
+      const r2 = await runCheck({ head: sneaky.read, headExists: sneaky.exists, client: await clientFor(sneaky.read) });
+      expect(kinds(r2)).toEqual([['UNVERIFIABLE', `${S}sh`]]);
+      expect(evil.requests).toEqual([]);
+    } finally {
+      await good.close();
+      await evil.close();
+    }
+  });
+
+  it('C1: a scoped npmScopes registry counts for its scope; a .yarnrc.yml Yarn reads differently is never trusted', async () => {
+    const good = await startFakeRegistry(GOOD);
+    const evil = await startFakeRegistry(EVIL);
+    try {
+      const base = tree({ 'yarn.lock': shLock(), '.yarnrc.yml': rc(good.url) });
+      const run = async (headRc: string) => {
+        const head = tree({ 'yarn.lock': shLock(), '.yarnrc.yml': headRc });
+        return kinds(await runCheck({ head: head.read, headExists: head.exists, base: base.read, baseExists: base.exists, client: await clientFor(base.read) }));
+      };
+      expect(await run(`${rc(good.url)}npmScopes:\n  kitty-fixture:\n    npmRegistryServer: "${evil.url}"\n`)).toEqual([['UNVERIFIABLE', `${S}sh`]]);
+      expect(await run(`${rc(good.url)}npmScopes:\n  other:\n    npmRegistryServer: "${evil.url}"\n`)).toEqual([]);
+      expect(await run(`npmRegistryServer:\n  onConflict: reset\n  value: "${good.url}"\n`)).toEqual([['UNVERIFIABLE', `${S}sh`]]);
+      expect(await run(`npmRegistryServer: "\${KITTY_REGISTRY}"\n`)).toEqual([['UNVERIFIABLE', `${S}sh`]]);
+      expect(await run(`npmRegistryServer: '${good.url}'\n`)).toEqual([]);
+      expect(await run(`npmRegistryServer: {a: b}\n`)).toEqual([['UNVERIFIABLE', `${S}sh`]]);
+      expect(evil.requests).toEqual([]);
+    } finally {
+      await good.close();
+      await evil.close();
+    }
+  });
+
+  it('C2: an __archiveUrl is registry only under the registry both Yarn and scriptkitty use', async () => {
+    const good = await startFakeRegistry(GOOD);
+    const cloak = await startFakeRegistry(EVIL);
+    try {
+      const base = tree({ 'yarn.lock': shLock(), '.yarnrc.yml': rc(good.url) });
+      const arch = (u: string) => shLock(`${S}sh@npm:1.0.0::__archiveUrl=${encodeURIComponent(u)}`);
+      const run = async (lockText: string) => {
+        const head = tree({ 'yarn.lock': lockText, '.yarnrc.yml': rc(good.url) });
+        return runCheck({ head: head.read, headExists: head.exists, base: base.read, baseExists: base.exists, client: await clientFor(base.read) });
+      };
+      // registry layout on another host (a server that may answer Yarn and scriptkitty differently)
+      const r1 = await run(arch(`${cloak.url}${S}sh/-/sh-1.0.0.tgz`));
+      expect(kinds(r1)).toEqual([['UNVERIFIABLE', `${S}sh`]]);
+      expect(cloak.requests).toEqual([]);
+      // the same layout under the shared registry is a registry entry
+      expect((await run(arch(`${good.url}${S}sh/-/sh-1.0.0.tgz`))).findings).toEqual([]);
+      expect(good.requests.some((q) => q.path === `/${S}sh/-/sh-1.0.0.tgz`)).toBe(true);
+    } finally {
+      await good.close();
+      await cloak.close();
+    }
+  });
+
+  it('C3: a source pin covers the checksum Yarn verifies; a changed checksum is no longer pinned', async () => {
+    const url = 'https://cdn.invalid/sh-1.0.0.tgz';
+    const lockText = (checksum: string) => entry(`${S}sh@${url}`, `${S}sh@${url}`, { extra: `  checksum: ${checksum}\n` }) + ROOT;
+    const pins = JSON.stringify({ version: 1, registry: {}, sources: { [`${S}sh`]: { source: 'tarball', ref: url, contentId: '10c0/aaaa' } } });
+    const offline = createRegistryClient(loadRegistryConfig({ files: {}, env: {} }), { retries: 0 });
+    const run = async (checksum: string) => {
+      const head = tree({ 'yarn.lock': lockText(checksum), 'scriptkitty.lock.json': pins });
+      return kinds(await runCheck({ head: head.read, headExists: head.exists, client: offline }));
+    };
+    expect(await run('10c0/aaaa')).toEqual([]);
+    expect(await run('10c0/bbbb')).toEqual([['UNVERIFIABLE', `${S}sh`]]);
   });
 });

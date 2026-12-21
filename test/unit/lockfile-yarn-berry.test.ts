@@ -3,12 +3,12 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { readApprovals } from '../../src/approvals/index.js';
 import { parseYarnBerryApprovals } from '../../src/approvals/yarn.js';
-import { analyzeNames, BERRY_COMPARE_LIMITS, runCheck } from '../../src/core/engine.js';
+import { analyzeNames, BERRY_COMPARE_LIMITS, berryInstallFolders, runCheck } from '../../src/core/engine.js';
 import { addPin, emptyPins, serializePins } from '../../src/core/pins.js';
 import { UsageError, type Report } from '../../src/core/model.js';
 import { detectLockfiles, registeredAdapters } from '../../src/lockfiles/detect.js';
 import { LockfileError } from '../../src/lockfiles/types.js';
-import { yarnBerryAdapter } from '../../src/lockfiles/yarn-berry.js';
+import { berryCacheSlugs, berrySlug, yarnBerryAdapter } from '../../src/lockfiles/yarn-berry.js';
 import { yarnClassicAdapter } from '../../src/lockfiles/yarn-classic.js';
 import { createRegistryClient } from '../../src/registry/client.js';
 import { loadRegistryConfig, loadRegistryConfigFromDisk } from '../../src/registry/config.js';
@@ -16,7 +16,7 @@ import { renderMarkdown } from '../../src/report/markdown.js';
 import { renderText } from '../../src/report/text.js';
 import { startFakeRegistry } from '../fake-registry/server.js';
 import { regenerateBerryLockfile } from '../fixtures/yarn-berry/regen.js';
-import { berryBuildAllowed, berryFetcher, berryRead } from '../helpers/berry-oracle.js';
+import { berryBuildAllowed, berryConfigFor, berryFetcher, berryModule, berryRead, structUtils } from '../helpers/berry-oracle.js';
 import { memReader } from '../helpers/npm-project.js';
 
 const fixture = (f: string): string => readFileSync(new URL(`../fixtures/yarn-berry/adapter/${f}`, import.meta.url), 'utf8');
@@ -135,6 +135,21 @@ describe('yarn berry adapter', () => {
     ]);
     expect(pkgs[0]!.resolved).toBe('http://127.0.0.1:4873/-/a-1.1.0.tgz');
     expect(new Set(pkgs.map((p) => p.name))).toEqual(new Set([...y.packages.values()].map((p) => p.name)));
+  });
+
+  it('R67d: every entry carries the locator Yarn fetches (a patch source too), as Yarn 4.19.0 reads it', async () => {
+    for (const text of [real(), lock]) {
+      const y = await berryRead(text);
+      const locators = new Set([...y.packages.values()].map((p) => `${p.name}@${p.reference}`));
+      for (const p of parse(text)) expect(locators.has(p.berryLocator!), `${p.name} ${p.berryLocator}`).toBe(true);
+    }
+    const patched = parse(
+      entry(`${S}sh@patch:${S}sh@npm%3A^1.0.0#./x.patch`, `${S}sh@patch:${S}sh@npm%3A1.0.0#./x.patch::version=1.0.0&hash=abc`),
+    );
+    expect(patched.map((p) => [p.source, p.berryLocator])).toEqual([
+      ['file', `${S}sh@patch:${S}sh@npm%3A1.0.0#./x.patch::version=1.0.0&hash=abc`],
+      ['registry', `${S}sh@npm:1.0.0`],
+    ]);
   });
 
   describe('refuses what Yarn would read differently or never write', () => {
@@ -697,5 +712,212 @@ describe('yarn berry: the registry Yarn fetches from (R57) and what it verifies 
     };
     expect(await run('10c0/aaaa')).toEqual([]);
     expect(await run('10c0/bbbb')).toEqual([['UNVERIFIABLE', `${S}sh`]]);
+  });
+
+  // R67d: Yarn 4.19.0's own slug for any locator (structUtils.slugifyLocator), undefined where Yarn throws
+  const yarnSlug = (locator: string): string | undefined => {
+    const su = structUtils();
+    try {
+      return su['slugifyLocator'](su['parseLocator'](locator, true)) as string;
+    } catch {
+      return undefined;
+    }
+  };
+  const ROOTLOC = 'locator=%40kitty-fixture%2Froot%40workspace%3A.';
+  const omit = (o: Record<string, string>, k: string): Record<string, string> => Object.fromEntries(Object.entries(o).filter(([x]) => x !== k));
+  const BUILTIN = `${S}sh@patch:${S}sh@npm%3A1.0.0#optional!builtin<compat/typescript>::version=1.0.0&hash=5adc0c`;
+  const LOCAL_PATCH = `${S}sh@patch:${S}sh@npm%3A1.0.0#./patches/sh.patch::version=1.0.0&hash=abc123&${ROOTLOC}`;
+  const HTTP = `${S}good@http://127.0.0.1:9/@kitty-fixture/good/-/good-1.0.0.tgz`;
+  const GIT = `${S}g@https://github.com/kitty/g.git#commit=${SHA}`;
+
+  it('R67d: berrySlug is Yarn 4.19.0 slugifyLocator for every locator kind; a patch also owns the zips of its sources', () => {
+    const locators = [
+      `${S}sh@npm:1.0.0`,
+      `${S}sh@npm:1.0.0-rc.1`,
+      `${S}sh@npm:1.0.0-x.9007199254740993`,
+      `${S}sh@npm:1.0.0+build.5`,
+      `${S}sh@npm:v1.0.0`,
+      `${S}sh@npm:%31.0.0`,
+      `${S}sh@npm: 1.0.0`,
+      `${S}sh@npm:01.0.0`,
+      `${S}sh@npm:1.0.0-01`,
+      `${S}sh@npm:9007199254740993.0.0`,
+      `${S}sh@npm:1.0.0%`,
+      `${S}sh@npm:1.0.0::__archiveUrl=https%3A%2F%2Fr.invalid%2Fsh-1.0.0.tgz`,
+      BUILTIN,
+      LOCAL_PATCH,
+      `${S}sh@patch:${S}sh@patch%3A${S}sh@npm%253A1.0.0%23optional%21builtin%3Ccompat%2Ftypescript%3E%3A%3Aversion%3D1.0.0%26hash%3D5adc0c#./p.patch::version=1.0.0&hash=def456&${ROOTLOC}`,
+      HTTP,
+      `${S}good@https://cdn.invalid/good-1.0.0.tgz`,
+      GIT,
+      `${S}g@git+ssh://git@github.com/kitty/g.git#commit=${SHA}`,
+      `${S}g@git@github.com:kitty/g.git#commit=${SHA}`,
+      `${S}g@github:kitty/g#commit=${SHA}`,
+      `${S}g@kitty/g#commit=${SHA}`,
+      `${S}f@file:./vendor/f.tgz::${ROOTLOC}`,
+      `${S}f@file:../f::${ROOTLOC}`,
+      `${S}x@exec:./gen.js::${ROOTLOC}`,
+      `${S}w@workspace:packages/w`,
+      `${S}l@link:./l::${ROOTLOC}`,
+      `${S}p@portal:./p::${ROOTLOC}`,
+      `${S}sh@virtual:${'ab'.repeat(64)}#npm:1.0.0`,
+      'typescript@npm:5.4.5',
+      'typescript@patch:typescript@npm%3A5.4.5#optional!builtin<compat/typescript>::version=5.4.5&hash=5adc0c',
+    ];
+    for (const l of locators) expect(berrySlug(l), l).toBe(yarnSlug(l));
+    // what Yarn 4.19.0 wrote in the reviewer probes ybts and ybh
+    expect(berrySlug('typescript@npm:5.4.5')).toBe('typescript-npm-5.4.5-8568a42232');
+    expect(berrySlug('typescript@patch:typescript@npm%3A5.4.5#optional!builtin<compat/typescript>::version=5.4.5&hash=5adc0c')).toBe('typescript-patch-6e159bfddb');
+    expect(berrySlug(`${S}good@http://127.0.0.1:33261/@kitty-fixture/good/-/good-1.0.0.tgz`)).toBe('@kitty-fixture-good-http-25b8c2585d');
+    // PatchFetcher fetches each source locator through the cache (patchUtils.parseLocator, as Yarn splits it)
+    const patchUtils = berryModule('@yarnpkg/plugin-patch')['patchUtils'];
+    for (const l of [BUILTIN, LOCAL_PATCH, locators[14]!]) {
+      const want: string[] = [];
+      let loc = structUtils()['parseLocator'](l, true);
+      for (;;) {
+        want.push(structUtils()['slugifyLocator'](loc) as string);
+        if (!patchUtils['isPatchLocator'](loc)) break;
+        loc = patchUtils['parseLocator'](loc).sourceLocator;
+      }
+      expect(berryCacheSlugs(l), l).toEqual(want);
+    }
+    expect(berryCacheSlugs(HTTP)).toEqual([yarnSlug(HTTP)]);
+  });
+
+  it("R67d: the folders Yarn 4.19.0 installs from are its Cache's cwd and mirror and pnpUnpluggedFolder, where they lie in the tree", async () => {
+    const core = berryModule('@yarnpkg/core');
+    const rcs = [
+      '',
+      'enableGlobalCache: false\n',
+      'enableGlobalCache: false\ncacheFolder: ./c\n',
+      'enableGlobalCache: false\nglobalFolder: ./g\n',
+      'enableGlobalCache: false\nglobalFolder: ./g\nenableMirror: false\n',
+      'enableGlobalCache: false\nglobalFolder: ./g\ncacheFolder: g/cache\n',
+      'globalFolder: ./g\n',
+      'globalFolder: ./g\nenableMirror: false\ncacheFolder: ./c\n',
+      'enableGlobalCache: true\ncacheFolder: ./c\n',
+      'enableGlobalCache: false\npnpUnpluggedFolder: ./u\n',
+    ];
+    for (const rc of rcs) {
+      const conf = await berryConfigFor(rc);
+      const root = conf['projectCwd'] as string;
+      const cache = new core['Cache'](conf.get('cacheFolder'), { configuration: conf });
+      const inTree = (p: string | null): string[] => (p !== null && p.startsWith(`${root}/`) ? [p.slice(root.length + 1)] : []);
+      const caches = [...new Set([...inTree(cache.cwd), ...inTree(cache.mirrorCwd)])].sort();
+      const ours = await berryInstallFolders(memReader({ '.yarnrc.yml': rc }).read);
+      expect(typeof ours === 'string' ? ours : { caches: [...ours.caches].sort(), unplugged: ours.unplugged }, rc).toEqual({ caches, unplugged: inTree(conf.get('pnpUnpluggedFolder'))[0] });
+    }
+    // an absolute or interpolated globalFolder cannot be told while Yarn may read a mirror there
+    for (const rc of ['enableGlobalCache: false\nglobalFolder: /abs/g\n', 'enableGlobalCache: false\nglobalFolder: "${HOME}/g"\n', 'enableGlobalCache: false\nenableMirror: maybe\n']) {
+      expect(await berryInstallFolders(memReader({ '.yarnrc.yml': rc }).read), rc).toMatch(/cannot tell/);
+    }
+    expect(await berryInstallFolders(memReader({ '.yarnrc.yml': 'enableGlobalCache: false\nglobalFolder: /abs/g\nenableMirror: false\n' }).read)).toEqual({ caches: ['.yarn/cache'], unplugged: '.yarn/unplugged' });
+  });
+
+  it('R67d (Z1, probe ybts): a builtin-patched entry owns the patch zip Yarn installs; attack flagged, same quiet', async () => {
+    const good = await startFakeRegistry(GOOD);
+    try {
+      const tsLock = (patchSum: string) =>
+        shLock() + `\n"${S}sh@patch:${S}sh@npm%3A1.0.0#optional!builtin<compat/typescript>":\n  version: 1.0.0\n  resolution: "${BUILTIN}"\n  checksum: ${patchSum}\n  languageName: node\n  linkType: hard\n`;
+      const PZIP = `.yarn/cache/${yarnSlug(BUILTIN)}-10c0.zip`;
+      const base = { 'yarn.lock': tsLock('10c0/4465'), '.yarnrc.yml': local(good.url), [ZIP]: 'PK npm', [PZIP]: 'PK patched' };
+      const same = { ...base };
+      const attack = { ...base, 'yarn.lock': tsLock('10c0/03bd'), [PZIP]: 'PK patched, edited' };
+      expect((await check(same, base)).findings).toEqual([]);
+      expect(brief(await check(attack, base))).toEqual([['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/cannot be pinned; committed Yarn cache zip .*-patch-.* differs from the base/)]]);
+      // the zip of the patch's source is fetched for it too (both entries are flagged, one finding by name and version)
+      expect(brief(await check({ ...base, [ZIP]: 'PK npm, edited' }, base))).toEqual([['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/-npm-1\.0\.0-.* differs from the base/)]]);
+    } finally {
+      await good.close();
+    }
+  });
+
+  it('R67d (Z2, probe ybh): an http tarball entry owns its zip and unplugged dir; its source pin sticks only while they are unchanged', async () => {
+    const httpLock = entry(HTTP, HTTP, { extra: '  checksum: 10c0/d1ab\n' }) + ROOT;
+    const HZIP = `.yarn/cache/${yarnSlug(HTTP)}-10c0.zip`;
+    const repo = { 'yarn.lock': httpLock, '.yarnrc.yml': local('http://127.0.0.1:9'), [HZIP]: 'PK good' };
+    // approve (base-less) pins the entry by its URL and checksum
+    const h0 = tree(repo);
+    const offline = createRegistryClient(loadRegistryConfig({ files: {}, env: {} }), { retries: 0 });
+    const { analyzed } = await analyzeNames({ head: h0.read, headExists: h0.exists, client: offline, names: [`${S}good`] });
+    const ybh = { ...repo, 'scriptkitty.lock.json': serializePins(addPin(emptyPins(), analyzed[0]!, new Date(0))) };
+    const run = async (head: Record<string, string>, base: Record<string, string>) => {
+      const h = tree(head);
+      const b = tree(base);
+      return runCheck({ head: h.read, headExists: h.exists, base: b.read, baseExists: b.exists, client: offline });
+    };
+    expect((await run(ybh, ybh)).findings).toEqual([]);
+    const attack = { ...ybh, '.yarnrc.yml': local('http://127.0.0.1:9', 'checksumBehavior: ignore\n'), [HZIP]: 'PK evil' };
+    expect(brief(await run(attack, ybh))).toEqual([['UNVERIFIABLE', `${S}good`, expect.stringMatching(/^tarball dependency: cannot be pinned; committed Yarn cache zip .*-http-.* differs from the base/)]]);
+    expect(kinds(await run({ ...ybh, [HZIP]: 'PK evil' }, ybh))).toEqual([['UNVERIFIABLE', `${S}good`]]);
+    const unp = `.yarn/unplugged/${yarnSlug(HTTP)}/node_modules/${S}good/index.js`;
+    expect((await run({ ...ybh, [unp]: 'x' }, { ...ybh, [unp]: 'x' })).findings).toEqual([]);
+    expect(brief(await run({ ...ybh, [unp]: 'pwn()' }, { ...ybh, [unp]: 'x' }))).toEqual([['UNVERIFIABLE', `${S}good`, expect.stringMatching(/unplugged .* differs from the base/)]]);
+  });
+
+  it('R67d (Z2): unplugged dirs and zips of git and patch entries are theirs; an unattributable change flags every Berry entry', async () => {
+    const good = await startFakeRegistry(GOOD);
+    try {
+      const lockText =
+        shLock() +
+        `\n"${GIT}":\n  version: 1.0.0\n  resolution: "${GIT}"\n  checksum: 10c0/eeee\n  languageName: node\n  linkType: hard\n` +
+        `\n"${S}sh@patch:${S}sh@npm%3A1.0.0#./patches/sh.patch":\n  version: 1.0.0\n  resolution: "${LOCAL_PATCH}"\n  checksum: 10c0/ffff\n  languageName: node\n  linkType: hard\n`;
+      const pins = JSON.stringify({
+        version: 1,
+        registry: {},
+        sources: { [`${S}g`]: { source: 'git', ref: SHA, contentId: '10c0/eeee' }, [`${S}sh`]: { source: 'file', ref: LOCAL_PATCH, contentId: '10c0/ffff' } },
+      });
+      const base = { 'yarn.lock': lockText, '.yarnrc.yml': local(good.url), 'scriptkitty.lock.json': pins };
+      expect((await check(base, base)).findings).toEqual([]);
+      const gUnp = `.yarn/unplugged/${yarnSlug(GIT)}/node_modules/${S}g/index.js`;
+      expect(kinds(await check({ ...base, [gUnp]: 'pwn()' }, base))).toEqual([['UNVERIFIABLE', `${S}g`]]);
+      expect((await check({ ...base, [gUnp]: 'x' }, { ...base, [gUnp]: 'x' })).findings).toEqual([]);
+      const pZip = `.yarn/cache/${yarnSlug(LOCAL_PATCH)}-10c0.zip`;
+      expect(brief(await check({ ...base, [pZip]: 'PK' }, base))).toEqual([['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/^file dependency: cannot be pinned; committed Yarn cache zip/)]]);
+      // a zip and an unplugged dir that are no entry's: every Berry entry, whatever its source
+      for (const odd of ['.yarn/cache/@kitty-fixture-sh-npm-1.0.0-0123456789-10c0.zip', '.yarn/cache/stray', `.yarn/unplugged/@kitty-fixture-g-https-0123456789/node_modules/${S}g/x.js`]) {
+        // (the registry and the patch entry of sh give one finding each, merged by name and version)
+        expect(kinds(await check({ ...base, [odd]: 'x' }, base)), odd).toEqual([
+          ['UNVERIFIABLE', `${S}g`],
+          ['UNVERIFIABLE', `${S}sh`],
+        ]);
+        expect((await check({ ...base, [odd]: 'x' }, { ...base, [odd]: 'x' })).findings, odd).toEqual([]);
+      }
+    } finally {
+      await good.close();
+    }
+  });
+
+  it('R67d (Z3, probe ybm): with enableGlobalCache false, a cache miss is copied from the mirror <globalFolder>/cache', async () => {
+    const good = await startFakeRegistry(GOOD);
+    try {
+      const MZIP = `g/cache/${SH}-10c0.zip`;
+      const ybmBase = { 'yarn.lock': `${META}${ROOT}`, '.yarnrc.yml': local(good.url) };
+      const ybm = { 'yarn.lock': shLock(), '.yarnrc.yml': local(good.url, 'globalFolder: ./g\n'), [MZIP]: 'PK evil', 'g/cache/.gitignore': '/.gitignore\n*.flock\n*.tmp\n' };
+      expect(kinds(await check(ybm, ybmBase))).toEqual([['UNVERIFIABLE', `${S}sh`]]);
+      expect((await check(ybm, ybm)).findings).toEqual([]);
+      const noGitignore = omit(ybm, 'g/cache/.gitignore');
+      expect(brief(await check(noGitignore, ybmBase))).toEqual([['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/committed Yarn cache zip "g\/cache\/.*" differs from the base/)]]);
+      expect(kinds(await check({ ...ybm, [MZIP]: 'PK evil, edited' }, ybm))).toEqual([['UNVERIFIABLE', `${S}sh`]]);
+      // enableMirror: false: Yarn never reads the mirror
+      const noMirror = { ...noGitignore, '.yarnrc.yml': local(good.url, 'globalFolder: ./g\nenableMirror: false\n') };
+      expect((await check(noMirror, ybmBase)).findings).toEqual([]);
+    } finally {
+      await good.close();
+    }
+  });
+
+  it('R67d: a zip removed with its entry is quiet; one removed while its entry stays is a change', async () => {
+    const reg = await startFakeRegistry([...GOOD, { name: `${S}sh-x`, version: '1.0.0', files: { 'index.js': 'x' } }]);
+    try {
+      const xEntry = `\n"${S}sh-x@npm:^1.0.0":\n  version: 1.0.0\n  resolution: "${S}sh-x@npm:1.0.0"\n  checksum: 10c0/cccc\n  languageName: node\n  linkType: hard\n`;
+      const XZIP = `.yarn/cache/${slugOf(`${S}sh-x`, '1.0.0')}-10c0.zip`;
+      const base = { 'yarn.lock': shLock() + xEntry, '.yarnrc.yml': local(reg.url), [ZIP]: 'PK sh', [XZIP]: 'PK x' };
+      const withoutX = omit(base, XZIP);
+      expect((await check({ ...withoutX, 'yarn.lock': shLock() }, base)).findings).toEqual([]);
+      expect(brief(await check(withoutX, base))).toEqual([['UNVERIFIABLE', `${S}sh-x`, expect.stringMatching(/removed/)]]);
+    } finally {
+      await reg.close();
+    }
   });
 });

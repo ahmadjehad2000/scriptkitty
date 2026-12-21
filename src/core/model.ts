@@ -33,6 +33,12 @@ export interface ResolvedPackage {
    * can name. Such an entry is a non-registry entry that stays UNVERIFIABLE; `addPin` refuses it.
    */
   unpinnable?: string;
+  /**
+   * Yarn Berry: the locator (`resolution`) Yarn fetches for this entry. R67d: Yarn names its cache zips and
+   * unplugged directories after it (structUtils.slugifyLocator), so the engine can tell which entry a committed
+   * file belongs to.
+   */
+  berryLocator?: string;
 }
 
 export type ScriptName = 'preinstall' | 'install' | 'postinstall';

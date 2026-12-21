@@ -17,11 +17,11 @@
  *   its lockfile (head tree for head, base tree for base), matched as macOS and Windows match names,
  *   becomes a `file` entry before anything else.
  */
-import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import { readApprovals } from '../approvals/index.js';
 import { BinaryLockfileError, detectLockfiles } from '../lockfiles/detect.js';
 import { LockfileError, NoLockfileError, type LockfileAdapter } from '../lockfiles/types.js';
+import { berryCacheSlugs } from '../lockfiles/yarn-berry.js';
 import type { RegistryClient } from '../registry/client.js';
 import { hasSri } from '../registry/integrity.js';
 import { pmInstallRedirect, pmRegistryFor, pmTarballUrl, sameRegistry, underRegistry, type MachineRegistryConfig, type RegistryOf } from '../registry/effective.js';
@@ -312,26 +312,6 @@ async function applyInstallRedirects(
 /** R67c: bounds on the committed-artifact comparison; anything over them counts as changed. */
 export const BERRY_COMPARE_LIMITS = { filesPerDir: 2000, files: 20_000, bytes: 1024 * 1024 * 1024 };
 
-/** Yarn's slug for a locator (structUtils.slugifyLocator, 4.19.0) with its 10-hex locator hash, when computable. */
-function berrySlug(pkg: ResolvedPackage): string | undefined {
-  if (pkg.source !== 'registry' || pkg.resolved !== undefined) return undefined; // the reference is `npm:<version>`
-  const sha512 = (t: string): string => createHash('sha512').update(t).digest('hex');
-  const slash = pkg.name.indexOf('/');
-  const identHash = sha512(pkg.name.startsWith('@') ? `${pkg.name.slice(1, slash)}${pkg.name.slice(slash + 1)}` : pkg.name);
-  return `${pkg.name.replace('/', '-')}-npm-${pkg.version}-${sha512(`${identHash}npm:${pkg.version}`).slice(0, 10)}`;
-}
-
-/** Whether `slug` (an unplugged dir, or a zip name without `-<cacheKey>.zip`) is Yarn's slug for `pkg`. */
-function isBerrySlugOf(slug: string, pkg: ResolvedPackage): boolean {
-  const exact = berrySlug(pkg);
-  if (exact !== undefined) return slug === exact;
-  // a reference this cannot hash (an __archiveUrl, patch:, git...): its ident, protocol, version and any hash
-  const ident = `${pkg.name.replace('/', '-')}-`;
-  if (!slug.startsWith(ident)) return false;
-  const m = /^([a-z][a-z0-9+]*)(?:-(.+))?-[0-9a-f]{10}$/.exec(slug.slice(ident.length));
-  return m !== null && (m[2] === undefined || m[2] === pkg.version);
-}
-
 type Compared = 'same' | 'differs' | { cannot: string };
 
 /** Byte comparison of head and base files at the same path, within BERRY_COMPARE_LIMITS (shared across calls). */
@@ -390,23 +370,27 @@ function berryComparer(head: ReadFile, base: ReadFile) {
   return { file, dir };
 }
 
+/** A committed zip's slug: its name without `-<cacheKey or checksum prefix>.zip` (Cache.getVersionFilename/getChecksumFilename). */
+const ZIP_NAME = /^(.+)-[A-Za-z0-9]+\.zip$/;
+/** An unplugged virtual instance (`<ident>-virtual-<hash>`): its hash depends on the dependency tree, not the lockfile. */
+const VIRTUAL_SLUG = /^(.+)-virtual-[0-9a-f]{10}$/;
+
 /**
- * R67/R67b/R67c (Yarn Berry, runCheck with a base only; base-less runs classify by the lockfile alone, so approve
- * and init pins match). Yarn installs a registry entry from a committed cache zip, checked against the lockfile
- * checksum only (not even that under a non-default checksumBehavior), and runs an unplugged package from the
- * files in pnpUnpluggedFolder: neither is the registry tarball scriptkitty fingerprints. Only what the PR changes
- * counts (R67c), so approvals stick. A head yarn-berry registry entry becomes UNVERIFIABLE (a `tarball` whose ref
- * is its locator; the source pin binds the checksum, R58) when
- * - a zip named for it (Yarn's exact slug) in Yarn's effective cache folder differs in bytes from the base tree's
- *   file at that path, or the base has none there, or the base's own effective cache folder was another one;
- * - checksumBehavior is set to anything but `throw` and differs from the base's, and a zip named for it is there;
- * - its unplugged directory (exact slug) differs from the base's: another file set, other bytes, or new.
- * The effective cache folder: enableGlobalCache false → cacheFolder (default `.yarn/cache`); otherwise
- * `<globalFolder>/cache` when globalFolder is set, and no folder in the repository when it is not. A .yarnrc.yml
- * that cannot be read, a folder that cannot be told (absolute, `${ENV}`, `..`, a tree that cannot be listed), and
- * a changed unplugged directory named for no package make every Berry registry entry UNVERIFIABLE. A comparison
- * that cannot be made (no file hashing, an unreadable or non-regular file, over BERRY_COMPARE_LIMITS) counts as
- * a change.
+ * R67/R67b/R67c/R67d (Yarn Berry, runCheck with a base only; base-less runs classify by the lockfile alone, so
+ * approve and init pins match). Yarn installs an entry of any kind from a committed cache zip (checked against the
+ * lockfile checksum only, not even that under a non-default checksumBehavior) and runs an unplugged package from
+ * the files in pnpUnpluggedFolder: neither is what the lockfile names. Only what the PR changes counts (R67c), so
+ * approvals stick. Every file in every folder Yarn installs from (berryConfig: its cache folder, its mirror
+ * `<globalFolder>/cache`, pnpUnpluggedFolder) is compared with the base's file at the same path, when the base used
+ * that folder too (otherwise each file counts as new). An added, changed or removed file belongs to the entries
+ * whose Yarn slug names it (berryCacheSlugs: a patch also owns the zips of its sources; a virtual unplugged
+ * directory belongs to every entry of its ident). Each such entry becomes UNVERIFIABLE and unpinnable (its pin
+ * binds a checksum Yarn may not check against those bytes; a registry entry becomes a `tarball`). An added or
+ * changed file that belongs to no entry makes every Berry entry UNVERIFIABLE; a removed one is ignored (Yarn reads
+ * it for no entry). checksumBehavior set to anything but `throw` and differing from the base's flags every entry
+ * with a committed zip. A .yarnrc.yml or folder that cannot be told, or a folder that cannot be listed, flags
+ * every Berry entry. A comparison that cannot be made (no file hashing, an unreadable or non-regular file, over
+ * BERRY_COMPARE_LIMITS) counts as a change.
  */
 async function applyBerryCache(
   pkgs: ResolvedPackage[],
@@ -416,58 +400,89 @@ async function applyBerryCache(
 ): Promise<ResolvedPackage[]> {
   const berry = new Set(lockfiles.filter((l) => l.adapter.pm === 'yarn-berry').map((l) => l.path));
   if (berry.size === 0) return pkgs;
-  const berryPkgs = pkgs.filter((p) => berry.has(p.lockfile));
+  const subject = (p: ResolvedPackage): boolean => berry.has(p.lockfile) && p.source !== 'workspace' && p.source !== 'link';
+  const bySlug = new Map<string, ResolvedPackage[]>();
+  const byIdent = new Map<string, ResolvedPackage[]>();
+  const push = (m: Map<string, ResolvedPackage[]>, k: string, p: ResolvedPackage): void => {
+    const l = m.get(k);
+    if (l === undefined) m.set(k, [p]);
+    else if (!l.includes(p)) l.push(p);
+  };
+  for (const p of pkgs) {
+    if (!subject(p)) continue;
+    for (const s of p.berryLocator === undefined ? [] : berryCacheSlugs(p.berryLocator)) push(bySlug, s, p);
+    push(byIdent, p.name.replace('/', '-'), p);
+  }
+  const ownersOf = (slug: string | undefined): ResolvedPackage[] => {
+    if (slug === undefined) return [];
+    const exact = bySlug.get(slug);
+    if (exact !== undefined) return exact;
+    const v = VIRTUAL_SLUG.exec(slug);
+    return (v !== null ? byIdent.get(v[1]!) : undefined) ?? [];
+  };
+
   const cfg = await berryConfig(read);
   const baseCfg = await berryConfig(baseRead);
   const cmp = berryComparer(read, baseRead);
   const notes = new Map<ResolvedPackage, string>();
+  const zipped = new Set<ResolvedPackage>();
   let all: string | undefined;
+  const flag = (owners: ResolvedPackage[], why: string, unowned: string | undefined): void => {
+    if (owners.length === 0 && unowned !== undefined) all ??= unowned;
+    for (const p of owners) if (!notes.has(p)) notes.set(p, why);
+  };
+  /** Every top-level entry of one install folder, head against base; removals from the base too. */
+  const scan = async (folder: string, kind: 'cache' | 'unplugged', baseUsed: boolean): Promise<void> => {
+    const head = await listNames(read, folder);
+    if (head === 'unknown') {
+      all ??= `cannot tell what Yarn installs from ${quoteClip(folder)} (it cannot be listed)`;
+      return;
+    }
+    const at = (name: string): string => (folder === '' ? name : `${folder}/${name}`);
+    const slugOf = (name: string, kindOf: DirEntry['kind']): string | undefined =>
+      kind === 'unplugged' ? (kindOf === 'dir' ? name : undefined) : kindOf === 'file' ? ZIP_NAME.exec(name)?.[1] : undefined;
+    const what = (p: string): string =>
+      kind === 'unplugged' ? `Yarn's unplugged copy ${quoteClip(p)}` : ZIP_NAME.test(p) ? `committed Yarn cache zip ${quoteClip(p)}` : `committed file ${quoteClip(p)} in a Yarn cache folder`;
+    for (const e of head) {
+      const p = at(e.name);
+      const owners = ownersOf(slugOf(e.name, e.kind));
+      if (kind === 'cache') for (const o of owners) zipped.add(o);
+      const c: Compared = e.kind === 'other' ? { cannot: 'not a regular file or directory' } : !baseUsed ? 'differs' : e.kind === 'dir' ? await cmp.dir(p) : await cmp.file(p);
+      if (c === 'same') continue;
+      const why = c === 'differs' ? `${what(p)} differs from the base (new or changed bytes)` : `cannot compare ${what(p)} with the base (${c.cannot})`;
+      flag(owners, `${why}: Yarn installs it as committed`, `${why}, and it belongs to no package scriptkitty can name`);
+    }
+    if (!baseUsed) return;
+    const base = await listNames(baseRead, folder);
+    const names = new Set(head.map((e) => e.name));
+    // a removed file matters only to an entry that still names it (Yarn then fetches it elsewhere)
+    for (const e of base === 'unknown' ? [] : base) {
+      if (!names.has(e.name)) flag(ownersOf(slugOf(e.name, e.kind)), `${what(at(e.name))} was removed in the PR: Yarn installs it from elsewhere`, undefined);
+    }
+  };
+
   if (typeof cfg === 'string') all = cfg;
   else {
-    // committed cache zips
-    if (cfg.cache !== undefined) {
-      const z = await listNames(read, cfg.cache);
-      if (z === 'unknown') all = `cannot tell whether Yarn installs it from a committed cache zip (${quoteClip(cfg.cache)} cannot be listed)`;
-      else {
-        const zips = z.filter((d) => d.kind !== 'dir' && /-[A-Za-z0-9]+\.zip$/.test(d.name));
-        const sameFolder = typeof baseCfg !== 'string' && baseCfg.cache === cfg.cache;
-        const cbChanged = cfg.checksumBehavior !== undefined && (typeof baseCfg === 'string' || baseCfg.checksumBehavior !== cfg.checksumBehavior);
-        for (const pkg of berryPkgs) {
-          if (pkg.source !== 'registry') continue;
-          for (const d of zips) {
-            if (!isBerrySlugOf(d.name.replace(/-[A-Za-z0-9]+\.zip$/, ''), pkg)) continue;
-            const path = `${cfg.cache}/${d.name}`;
-            const c: Compared = d.kind !== 'file' ? { cannot: 'not a regular file' } : sameFolder ? await cmp.file(path) : 'differs';
-            if (c === 'differs') notes.set(pkg, `committed Yarn cache zip ${quoteClip(path)} differs from the base (new or changed bytes): Yarn installs that zip, not the registry tarball`);
-            else if (c !== 'same') notes.set(pkg, `cannot compare the committed Yarn cache zip ${quoteClip(path)} with the base (${c.cannot}): Yarn installs that zip, not the registry tarball`);
-            else if (cbChanged) notes.set(pkg, `the PR sets checksumBehavior ${quoteClip(cfg.checksumBehavior!)} and a committed Yarn cache zip for it is in ${quoteClip(cfg.cache)}: Yarn may install that zip unchecked`);
-            if (notes.has(pkg)) break;
-          }
-        }
-      }
-    }
-    // unplugged directories
-    const u = await listNames(read, cfg.unplugged);
-    if (u === 'unknown') all ??= `cannot tell what Yarn runs from its unplugged folder (${quoteClip(cfg.unplugged)} cannot be listed)`;
-    else {
-      const sameFolder = typeof baseCfg !== 'string' && baseCfg.unplugged === cfg.unplugged;
-      for (const d of u) {
-        if (d.kind === 'file') continue;
-        const path = `${cfg.unplugged}/${d.name}`;
-        const c: Compared = d.kind !== 'dir' ? { cannot: 'not a directory' } : sameFolder ? await cmp.dir(path) : 'differs';
-        if (c === 'same') continue;
-        const why = c === 'differs' ? `Yarn's unplugged copy ${quoteClip(path)} differs from the base` : `cannot compare Yarn's unplugged copy ${quoteClip(path)} with the base (${c.cannot})`;
-        const owners = berryPkgs.filter((p) => isBerrySlugOf(d.name, p));
-        if (owners.length === 0) all ??= `${why}, and it belongs to no package scriptkitty can name`;
-        for (const p of owners) if (!notes.has(p)) notes.set(p, `${why}: Yarn runs those files, not the registry tarball`);
+    const baseOk = typeof baseCfg === 'string' ? undefined : baseCfg;
+    for (const f of cfg.caches) await scan(f, 'cache', baseOk?.caches.includes(f) === true);
+    await scan(cfg.unplugged, 'unplugged', baseOk?.unplugged === cfg.unplugged);
+    const cbChanged = cfg.checksumBehavior !== undefined && baseOk?.checksumBehavior !== cfg.checksumBehavior;
+    if (cbChanged) {
+      for (const p of zipped) {
+        if (!notes.has(p)) notes.set(p, `the PR sets checksumBehavior ${quoteClip(cfg.checksumBehavior!)} and a committed Yarn cache zip for it is in the tree: Yarn may install that zip unchecked`);
       }
     }
   }
   return pkgs.map((pkg) => {
-    if (!berry.has(pkg.lockfile) || pkg.source !== 'registry') return pkg;
-    const note = all !== undefined ? `${all}; Yarn Berry entries are not checked against the registry` : notes.get(pkg);
+    if (!subject(pkg)) return pkg;
+    const note = all !== undefined ? `${all}: Yarn may install any Berry entry from committed files` : notes.get(pkg);
     if (note === undefined) return pkg;
-    return { ...pkg, source: 'tarball', resolved: pkg.resolved ?? `${pkg.name}@npm:${pkg.version}`, registryNote: note };
+    const out: ResolvedPackage = { ...pkg, unpinnable: note, registryNote: pkg.registryNote === undefined ? note : `${pkg.registryNote}; ${note}` };
+    if (pkg.source === 'registry') {
+      out.source = 'tarball';
+      out.resolved = pkg.resolved ?? pkg.berryLocator ?? `${pkg.name}@npm:${pkg.version}`;
+    }
+    return out;
   });
 }
 
@@ -483,16 +498,21 @@ async function listNames(read: ReadFile, dir: string): Promise<DirEntry[] | 'unk
 }
 
 interface BerryConfig {
-  /** Yarn's effective cache folder when it lies in the tree, relative to the root; undefined when it does not. */
-  cache?: string;
+  /**
+   * R67d: the folders in the tree Yarn takes cache zips from, relative to the root: its cache folder (Cache.cwd)
+   * and its mirror `<globalFolder>/cache` (Cache.mirrorCwd, copied from on a cache miss).
+   */
+  caches: string[];
   /** checksumBehavior when set to anything but the default `throw`. */
   checksumBehavior?: string;
   unplugged: string;
 }
 
 /**
- * R67b: where the head .yarnrc.yml puts Yarn's cache and unplugged folders, and its checksumBehavior. A string is
- * why it cannot be told (every Berry entry is then UNVERIFIABLE).
+ * R67b/R67d: the folders the head .yarnrc.yml makes Yarn install from, and its checksumBehavior. A string is why
+ * they cannot be told (every Berry entry is then UNVERIFIABLE). Yarn 4.19.0: enableGlobalCache (default true)
+ * sets cacheFolder to `<globalFolder>/cache`; otherwise cacheFolder (default `.yarn/cache`) is the cache and, with
+ * enableMirror (default true), `<globalFolder>/cache` its mirror. globalFolder defaults outside the repository.
  */
 async function berryConfig(read: ReadFile): Promise<BerryConfig | string> {
   const text = await read('.yarnrc.yml');
@@ -514,26 +534,39 @@ async function berryConfig(read: ReadFile): Promise<BerryConfig | string> {
     const parts = v.split('/').filter((x) => x !== '' && x !== '.');
     return parts.some((x) => x === '..') ? false : parts.join('/');
   };
+  const bool = (key: string): boolean | undefined | false | 'bad' => {
+    const v = rc[key];
+    return v === undefined ? undefined : v === 'true' || v === '1' ? true : v === 'false' || v === '0' ? false : 'bad';
+  };
   const bad = (key: string): string => `cannot tell where Yarn caches packages (.yarnrc.yml ${key} is ${quoteClip(String(rc[key]))})`;
-  const g = rc['enableGlobalCache'];
-  const globalCache = g === undefined || g === 'true' || g === '1' ? true : g === 'false' || g === '0' ? false : undefined;
-  if (globalCache === undefined) return bad('enableGlobalCache');
-  const out: BerryConfig = { unplugged: '.yarn/unplugged' };
+  const globalCache = bool('enableGlobalCache') ?? true;
+  if (globalCache === 'bad') return bad('enableGlobalCache');
+  const mirror = bool('enableMirror') ?? true;
+  if (mirror === 'bad') return bad('enableMirror');
+  const caches = new Set<string>();
+  const gf = globalCache || mirror ? folder('globalFolder', undefined) : undefined;
+  if (gf === false) return bad('globalFolder');
+  const globalCacheDir = gf === undefined ? undefined : gf === '' ? 'cache' : `${gf}/cache`;
   if (globalCache) {
-    const gf = folder('globalFolder', undefined);
-    if (gf === false) return bad('globalFolder');
-    if (gf !== undefined) out.cache = gf === '' ? 'cache' : `${gf}/cache`;
+    if (globalCacheDir !== undefined) caches.add(globalCacheDir);
   } else {
     const cf = folder('cacheFolder', '.yarn/cache');
-    if (cf === false) return bad('cacheFolder');
-    out.cache = cf;
+    if (cf === false || cf === undefined) return bad('cacheFolder');
+    caches.add(cf);
+    if (mirror && globalCacheDir !== undefined) caches.add(globalCacheDir);
   }
   const u = folder('pnpUnpluggedFolder', '.yarn/unplugged');
   if (u === false) return bad('pnpUnpluggedFolder');
-  out.unplugged = u ?? '.yarn/unplugged';
+  const out: BerryConfig = { caches: [...caches], unplugged: u ?? '.yarn/unplugged' };
   const cb = rc['checksumBehavior'];
   if (cb !== undefined && cb !== 'throw') out.checksumBehavior = typeof cb === 'string' ? cb : '(not a string)';
   return out;
+}
+
+/** R67d: the folders in the tree Yarn installs from under the tree's .yarnrc.yml, or why they cannot be told. */
+export async function berryInstallFolders(read: ReadFile): Promise<{ caches: string[]; unplugged: string } | string> {
+  const c = await berryConfig(read);
+  return typeof c === 'string' ? c : { caches: c.caches, unplugged: c.unplugged };
 }
 
 const pmsOf = (ls: { adapter: LockfileAdapter }[]): PmId[] => [...new Set(ls.map((l) => l.adapter.pm))];

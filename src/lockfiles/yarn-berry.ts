@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { ResolvedPackage, Source } from '../core/model.js';
 import { quoteClip, yamlTopKeyLines } from '../util/lines.js';
 import { isObj, parseStrictYaml, StrictYamlError } from '../util/yamlstrict.js';
@@ -368,6 +369,7 @@ export const yarnBerryAdapter: LockfileAdapter = {
         source: classified.source,
         hasInstallScript: 'unknown',
         lockfile: lockfilePath,
+        berryLocator: resolution,
       };
       if (family === 'patch' && classified.builtin !== true) pkg.resolved = resolution;
       else if (classified.resolved !== undefined) pkg.resolved = classified.resolved;
@@ -377,7 +379,9 @@ export const yarnBerryAdapter: LockfileAdapter = {
       const line = lines.get(key);
       if (line !== undefined) pkg.line = line;
       out.push(pkg);
-      for (const b of classified.bases) bases.push({ resolution: b.resolution, pkg: { ...b.pkg, lockfile: lockfilePath, ...(line !== undefined ? { line } : {}) } });
+      for (const b of classified.bases) {
+        bases.push({ resolution: b.resolution, pkg: { ...b.pkg, lockfile: lockfilePath, berryLocator: b.resolution, ...(line !== undefined ? { line } : {}) } });
+      }
     }
     // PatchFetcher fetches the unpatched package first; it usually has its own entry, else it is emitted here.
     const emitted = new Set<string>(seenLocators);
@@ -474,4 +478,68 @@ function classify(name: string, ref: string, version: string, family: Family, ba
       return { source: 'file', version, bases: [{ resolution: source, pkg: basePkg }, ...base.bases] };
     }
   }
+}
+
+// structUtils.parseRange's regex (`hst` in Yarn 4.19.0), verbatim.
+const RANGE = /^([^#:]*:)?((?:(?!::)[^#])*)(?:#((?:(?!::).)*))?(?:::(.*))?$/;
+// semver 7's FULL version (what semver.valid accepts, after trim): optional `v`, prerelease, build metadata.
+const SV_ID = '(?:0|[1-9]\\d*|\\d*[a-zA-Z-][a-zA-Z0-9-]*)';
+const SV_FULL = new RegExp(`^v?(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-(${SV_ID}(?:\\.${SV_ID})*))?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$`);
+
+/** semver.valid (semver 7, not loose): the normalized version, or null. */
+function semverValid(s: string): string | null {
+  if (s.length > 256) return null;
+  const m = SV_FULL.exec(s.trim());
+  if (m === null || [m[1], m[2], m[3]].some((n) => Number(n) > Number.MAX_SAFE_INTEGER)) return null;
+  return `${m[1]!}.${m[2]!}.${m[3]!}${m[4] !== undefined ? `-${m[4]}` : ''}`;
+}
+
+const sha512 = (t: string): string => createHash('sha512').update(t).digest('hex');
+
+/** structUtils.parseRange of a reference: protocol, source (decoded) and selector (decoded); undefined where Yarn throws. */
+function parseRange(ref: string): { protocol: string | undefined; source: string | undefined; selector: string } | undefined {
+  const r = RANGE.exec(ref);
+  if (r === null) return undefined;
+  try {
+    const source = r[3] !== undefined ? decodeURIComponent(r[2]!) : undefined;
+    return { protocol: r[1], source, selector: decodeURIComponent(r[3] ?? r[2]!) };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * R67d: Yarn's slug for a locator (structUtils.slugifyLocator, 4.19.0), the stem of its cache zip
+ * (`<slug>-<cacheKey or checksum>.zip`) and the name of its unplugged directory:
+ * `<@scope-name|name>-<protocol|exotic>[-<semver.valid(selector)>]-<locatorHash[0,10]>`, where
+ * locatorHash = sha512(sha512(scope + name) + reference). Undefined where Yarn throws.
+ */
+export function berrySlug(locator: string): string | undefined {
+  const m = STRICT_LOCATOR.exec(locator);
+  if (m === null || m[3] === 'unknown') return undefined;
+  const range = parseRange(m[3]!);
+  if (range === undefined) return undefined;
+  const proto = range.protocol !== undefined ? range.protocol.replace(/:$/, '') : 'exotic';
+  const version = semverValid(range.selector);
+  const human = version !== null ? `${proto}-${version}` : proto;
+  const ident = m[1] !== undefined ? `@${m[1]}-${m[2]!}` : m[2]!;
+  return `${ident}-${human}-${sha512(`${sha512(`${m[1] ?? ''}${m[2]!}`)}${m[3]!}`).slice(0, 10)}`;
+}
+
+/**
+ * The slugs of every archive Yarn takes from its cache for a locator: its own and, for a patch, those of each
+ * source PatchFetcher fetches first (patchUtils.parseLocator: the decoded range source). Stops where a slug
+ * cannot be told.
+ */
+export function berryCacheSlugs(locator: string): string[] {
+  const out: string[] = [];
+  let loc: string | undefined = locator;
+  for (let depth = 0; loc !== undefined && depth <= MAX_PATCH_DEPTH + 1; depth++) {
+    const slug = berrySlug(loc);
+    if (slug === undefined) break;
+    out.push(slug);
+    const ref: string = STRICT_LOCATOR.exec(loc)![3]!;
+    loc = ref.startsWith('patch:') ? parseRange(ref)?.source : undefined;
+  }
+  return out;
 }

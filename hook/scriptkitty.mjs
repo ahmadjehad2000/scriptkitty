@@ -7207,24 +7207,200 @@ async function refinePatches(pkgs, read, lockfilePath) {
   });
 }
 
+// src/lockfiles/npm-hosted-git.ts
+var HOSTS = {
+  github: {
+    protocols: ["git:", "http:", "git+ssh:", "git+https:", "ssh:", "https:"],
+    extract(url) {
+      let parts = url.pathname.split("/", 5), user = parts[1], project = parts[2], type = parts[3], committish = parts[4];
+      if (type && type !== "tree")
+        return;
+      if (!type)
+        committish = url.hash.slice(1);
+      if (project && project.endsWith(".git"))
+        project = project.slice(0, -4);
+      if (!user || !project)
+        return;
+      return { user, project, committish };
+    }
+  },
+  bitbucket: {
+    protocols: ["git+ssh:", "git+https:", "ssh:", "https:"],
+    extract(url) {
+      let parts = url.pathname.split("/", 4), user = parts[1], project = parts[2];
+      if (parts[3] === "get")
+        return;
+      if (project && project.endsWith(".git"))
+        project = project.slice(0, -4);
+      if (!user || !project)
+        return;
+      return { user, project, committish: url.hash.slice(1) };
+    }
+  },
+  gitlab: {
+    protocols: ["git+ssh:", "git+https:", "ssh:", "https:"],
+    extract(url) {
+      let path = url.pathname.slice(1);
+      if (path.includes("/-/") || path.includes("/archive.tar.gz"))
+        return;
+      let segments = path.split("/"), project = segments.pop();
+      if (project.endsWith(".git"))
+        project = project.slice(0, -4);
+      let user = segments.join("/");
+      if (!user || !project)
+        return;
+      return { user, project, committish: url.hash.slice(1) };
+    }
+  },
+  gist: {
+    protocols: ["git:", "git+ssh:", "git+https:", "ssh:", "https:"],
+    extract(url) {
+      let parts = url.pathname.split("/", 4), user = parts[1], project = parts[2];
+      if (parts[3] === "raw")
+        return;
+      if (!project) {
+        if (!user)
+          return;
+        project = user, user = null;
+      }
+      if (project.endsWith(".git"))
+        project = project.slice(0, -4);
+      return { user, project, committish: url.hash.slice(1) };
+    }
+  },
+  sourcehut: {
+    protocols: ["git+ssh:", "https:"],
+    extract(url) {
+      let parts = url.pathname.split("/", 4), user = parts[1], project = parts[2];
+      if (parts[3] === "archive")
+        return;
+      if (project && project.endsWith(".git"))
+        project = project.slice(0, -4);
+      if (!user || !project)
+        return;
+      return { user, project, committish: url.hash.slice(1) };
+    }
+  }
+}, BY_DOMAIN = /* @__PURE__ */ new Map([
+  ["github.com", "github"],
+  ["bitbucket.org", "bitbucket"],
+  ["gitlab.com", "gitlab"],
+  ["gist.github.com", "gist"],
+  ["git.sr.ht", "sourcehut"]
+]), BY_SHORTCUT = new Map([...BY_DOMAIN.values()].map((h) => [`${h}:`, h])), PROTOCOLS = /* @__PURE__ */ new Set(["git+ssh:", "ssh:", "git+https:", "git:", "http:", "https:", "git+http:", ...BY_SHORTCUT.keys()]), safeUrl = (u) => {
+  try {
+    return new URL(u);
+  } catch {
+    return;
+  }
+}, lastIndexOfBefore = (str, char, beforeChar) => {
+  let start = str.indexOf(beforeChar);
+  return str.lastIndexOf(char, start > -1 ? start : 1 / 0);
+};
+function correctProtocol(arg) {
+  let firstColon = arg.indexOf(":");
+  if (PROTOCOLS.has(arg.slice(0, firstColon + 1)))
+    return arg;
+  let firstAt = arg.indexOf("@");
+  if (firstAt > -1)
+    return firstAt > firstColon ? `git+ssh://${arg}` : arg;
+  if (arg.indexOf("//") === firstColon + 1)
+    return arg;
+  return `${arg.slice(0, firstColon + 1)}//${arg.slice(firstColon + 1)}`;
+}
+function correctUrl(giturl) {
+  let firstAt = lastIndexOfBefore(giturl, "@", "#"), lastColonBeforeHash = lastIndexOfBefore(giturl, ":", "#"), u = giturl;
+  if (lastColonBeforeHash > firstAt)
+    u = `${u.slice(0, lastColonBeforeHash)}/${u.slice(lastColonBeforeHash + 1)}`;
+  if (lastIndexOfBefore(u, ":", "#") === -1 && u.indexOf("//") === -1)
+    u = `git+ssh://${u}`;
+  return u;
+}
+function parseGitUrl(giturl, withProtocols) {
+  let withProtocol = withProtocols ? correctProtocol(giturl) : giturl;
+  return safeUrl(withProtocol) ?? safeUrl(correctUrl(withProtocol));
+}
+var npmParseUrl = (giturl) => parseGitUrl(giturl, !1);
+function isGitHubShorthand(arg) {
+  let firstHash = arg.indexOf("#"), firstSlash = arg.indexOf("/"), secondSlash = arg.indexOf("/", firstSlash + 1), firstColon = arg.indexOf(":"), firstSpace = /\s/.exec(arg), firstAt = arg.indexOf("@"), spaceOnlyAfterHash = !firstSpace || firstHash > -1 && firstSpace.index > firstHash, atOnlyAfterHash = firstAt === -1 || firstHash > -1 && firstAt > firstHash, colonOnlyAfterHash = firstColon === -1 || firstHash > -1 && firstColon > firstHash, secondSlashOnlyAfterHash = secondSlash === -1 || firstHash > -1 && secondSlash > firstHash, hasSlash = firstSlash > 0, doesNotEndWithSlash = firstHash > -1 ? arg[firstHash - 1] !== "/" : !arg.endsWith("/"), doesNotStartWithDot = !arg.startsWith(".");
+  return spaceOnlyAfterHash && hasSlash && doesNotEndWithSlash && doesNotStartWithDot && atOnlyAfterHash && colonOnlyAfterHash && secondSlashOnlyAfterHash;
+}
+var NPM_THROWS = "throws";
+function hostedGitOf(giturl) {
+  if (giturl === "")
+    return;
+  let parsed = parseGitUrl(isGitHubShorthand(giturl) ? `github:${giturl}` : giturl, !0);
+  if (parsed === void 0)
+    return;
+  let shortcut = BY_SHORTCUT.get(parsed.protocol), hostname = parsed.hostname.startsWith("www.") ? parsed.hostname.slice(4) : parsed.hostname, host = shortcut ?? BY_DOMAIN.get(hostname);
+  if (host === void 0)
+    return hostname in Object.prototype ? NPM_THROWS : void 0;
+  try {
+    if (shortcut !== void 0) {
+      let pathname = parsed.pathname.startsWith("/") ? parsed.pathname.slice(1) : parsed.pathname, firstAt = pathname.indexOf("@");
+      if (firstAt > -1)
+        pathname = pathname.slice(firstAt + 1);
+      let lastSlash = pathname.lastIndexOf("/");
+      if (lastSlash > -1)
+        decodeURIComponent(pathname.slice(0, lastSlash)), decodeURIComponent(pathname.slice(lastSlash + 1));
+      else
+        decodeURIComponent(pathname);
+      return { host, committish: parsed.hash ? decodeURIComponent(parsed.hash.slice(1)) : "" };
+    }
+    let info = HOSTS[host];
+    if (!info.protocols.includes(parsed.protocol))
+      return;
+    let segments = info.extract(parsed);
+    if (segments === void 0)
+      return;
+    if (segments.user)
+      decodeURIComponent(segments.user);
+    return decodeURIComponent(String(segments.project)), { host, committish: decodeURIComponent(String(segments.committish)) };
+  } catch (e) {
+    if (e instanceof URIError)
+      return;
+    throw e;
+  }
+}
+var FILE_SPEC = /^(?:[.]|~[/]|[/\\]|[a-zA-Z]:)/;
+function npmHostedGit(resolved) {
+  let lower = resolved.toLowerCase();
+  if (lower.startsWith("file:") || lower.startsWith("npm:") || FILE_SPEC.test(resolved))
+    return;
+  return hostedGitOf(resolved);
+}
+
 // src/lockfiles/npm.ts
-var NM = "node_modules/", GIT_PREFIXES = ["git+", "git:", "github:", "gitlab:", "bitbucket:"];
+var NM = "node_modules/", GIT_PREFIXES = ["git+", "git:", "github:", "gitlab:", "bitbucket:", "gist:", "sourcehut:"];
 function nameFromKey(key) {
   let i = key.lastIndexOf(NM);
   return i >= 0 ? key.slice(i + NM.length) : key.slice(key.lastIndexOf("/") + 1);
 }
-function classify(resolved) {
-  if (GIT_PREFIXES.some((p) => resolved.startsWith(p))) {
-    let h = resolved.lastIndexOf("#"), c = h >= 0 ? resolved.slice(h + 1) : "";
-    return /^[0-9a-f]{40}$/i.test(c) ? { source: "git", commit: c.toLowerCase() } : { source: "git" };
+var HEX40 = /^[0-9a-f]{40}$/i, whatwgParses = (u) => {
+  try {
+    return new URL(u), !0;
+  } catch {
+    return !1;
   }
+};
+function classify(resolved) {
   if (resolved.startsWith("file:"))
     return { source: "file" };
+  let hosted = npmHostedGit(resolved);
+  if (hosted === NPM_THROWS)
+    return { source: "tarball" };
+  if (hosted !== void 0)
+    return HEX40.test(hosted.committish) ? { source: "git", commit: hosted.committish.toLowerCase() } : { source: "git" };
+  let lower = resolved.toLowerCase();
+  if (GIT_PREFIXES.some((p) => lower.startsWith(p))) {
+    let h = resolved.lastIndexOf("#"), c = h >= 0 ? resolved.slice(h + 1) : "";
+    return HEX40.test(c) ? { source: "git", commit: c.toLowerCase() } : { source: "git" };
+  }
   if (/^https?:\/\//i.test(resolved)) {
     let p = resolved, cut = p.search(/[?#]/);
     if (cut >= 0)
       p = p.slice(0, cut);
-    return { source: p.includes("/-/") && p.endsWith(".tgz") ? "registry" : "tarball" };
+    return { source: p.includes("/-/") && p.endsWith(".tgz") && whatwgParses(resolved) ? "registry" : "tarball" };
   }
   return;
 }
@@ -7336,7 +7512,7 @@ var npmAdapter = {
 };
 
 // src/lockfiles/pnpm.ts
-var GIT_TYPE = "git", HEX40 = /^[0-9a-f]{40}$/i, CODELOAD = /^https:\/\/codeload\.github\.com\/[^/]+\/[^/]+\/tar\.gz\/([0-9a-f]{40})$/i, gitHostedPrefix = (u) => (u.startsWith("https://codeload.github.com/") || u.startsWith("https://bitbucket.org/") || u.startsWith("https://gitlab.com/")) && u.includes("tar.gz");
+var GIT_TYPE = "git", HEX402 = /^[0-9a-f]{40}$/i, CODELOAD = /^https:\/\/codeload\.github\.com\/[^/]+\/[^/]+\/tar\.gz\/([0-9a-f]{40})$/i, gitHostedPrefix = (u) => (u.startsWith("https://codeload.github.com/") || u.startsWith("https://bitbucket.org/") || u.startsWith("https://gitlab.com/")) && u.includes("tar.gz");
 function pnpmGitHosted(tarball) {
   if (gitHostedPrefix(tarball))
     return !0;
@@ -7448,7 +7624,7 @@ var pnpmAdapter = {
           throw bad('has git resolution without "repo" and "commit"');
         if (directory !== void 0)
           throw orphan("directory");
-        if (r = { source: "git", resolved: repo }, HEX40.test(commitF))
+        if (r = { source: "git", resolved: repo }, HEX402.test(commitF))
           r.commit = commitF.toLowerCase();
       } else if (type === "directory") {
         if (directory === void 0)
@@ -7951,7 +8127,7 @@ function berryCacheSlugs(locator) {
 
 // src/lockfiles/yarn-classic.ts
 import * as path4 from "node:path";
-var HEADER = "# yarn lockfile v1", HEX402 = /^[0-9a-f]{40}$/i, CODELOAD2 = /^https:\/\/codeload\.github\.com\/[^/?#]+\/[^/?#]+\/tar\.gz\/([^/?#]+)$/i, GIT_MATCHERS = [/^git:/, /^git\+.+:/, /^ssh:/, /^https?:.+\.git$/, /^https?:.+\.git#.+/], GIT_HOSTS = ["github.com", "gitlab.com", "bitbucket.com", "bitbucket.org"], GITHUB_SHORTHAND = /^[^:@%/\s.-][^:@%/\s]*[/][^:@\s/%]+(?:#.*)?$/, SCHEME = /^[a-z][a-z0-9+.-]*:/i, SCALAR_FIELDS = /* @__PURE__ */ new Set(["version", "resolved", "integrity", "uid", "name", "registry"]), BLOCK_FIELDS = /* @__PURE__ */ new Set(["dependencies", "optionalDependencies", "permissions", "prebuiltVariants"]), dict = () => Object.create(null), has = (o, k) => Object.hasOwn(o, k);
+var HEADER = "# yarn lockfile v1", HEX403 = /^[0-9a-f]{40}$/i, CODELOAD2 = /^https:\/\/codeload\.github\.com\/[^/?#]+\/[^/?#]+\/tar\.gz\/([^/?#]+)$/i, GIT_MATCHERS = [/^git:/, /^git\+.+:/, /^ssh:/, /^https?:.+\.git$/, /^https?:.+\.git#.+/], GIT_HOSTS = ["github.com", "gitlab.com", "bitbucket.com", "bitbucket.org"], GITHUB_SHORTHAND = /^[^:@%/\s.-][^:@%/\s]*[/][^:@\s/%]+(?:#.*)?$/, SCHEME = /^[a-z][a-z0-9+.-]*:/i, SCALAR_FIELDS = /* @__PURE__ */ new Set(["version", "resolved", "integrity", "uid", "name", "registry"]), BLOCK_FIELDS = /* @__PURE__ */ new Set(["dependencies", "optionalDependencies", "permissions", "prebuiltVariants"]), dict = () => Object.create(null), has = (o, k) => Object.hasOwn(o, k);
 function hasHeader(content) {
   let i = content.charCodeAt(0) === 65279 ? 1 : 0, n = content.length;
   while (i < n) {
@@ -8307,11 +8483,11 @@ var yarnClassicAdapter = {
       } else {
         let hash = rawResolved.indexOf("#"), url = rawResolved, frag;
         if (hash >= 0) {
-          if (frag = rawResolved.slice(hash + 1), HEX402.test(frag))
+          if (frag = rawResolved.slice(hash + 1), HEX403.test(frag))
             url = rawResolved.slice(0, hash);
         }
         resolved = url;
-        let sha = frag !== void 0 && HEX402.test(frag) ? frag.toLowerCase() : void 0, cl = CODELOAD2.exec(url);
+        let sha = frag !== void 0 && HEX403.test(frag) ? frag.toLowerCase() : void 0, cl = CODELOAD2.exec(url);
         if (only === "file") {
           let dir = `file:${localPath(url)}`;
           if (localRanges.size !== 1 || !localRanges.has(dir))
@@ -8328,7 +8504,7 @@ var yarnClassicAdapter = {
         else if (cl || url.startsWith("git+") || url.startsWith("git://"))
           if ([...kinds].every((k) => k === "git" || k === "hosted-git")) {
             if (source = "git", cl) {
-              if (HEX402.test(cl[1]))
+              if (HEX403.test(cl[1]))
                 commit = cl[1].toLowerCase();
             } else if (sha !== void 0)
               commit = sha;
@@ -10215,7 +10391,7 @@ async function loadHead(o) {
     if (found = found.filter((l) => l.path === want), found.length === 0)
       throw new UsageError(`lockfile ${quoteClip(want)} not found; detected: ${all.map((p) => quoteClip(p)).join(", ")}`);
   }
-  let pkgs = await applyInstallRedirects(await resolveEffectiveRegistries(await resolveLocalShadows(await parseAll(found, o.head), o.head), found, o.head, o.client, o.machine), found, o.head, o.machine), approvals = await readApprovals(pmsOf(found), o.head, found.map((l) => l.path)), pinText = await o.head(PIN_FILENAME), pins = pinText === void 0 ? emptyPins() : parsePins(pinText);
+  let pkgs = await applyInstallRedirects(await resolveEffectiveRegistries(await resolveLocalShadows(await parseAll(found, o.head), o.head), found, o.head, o.client, o.machine, o.base ?? o.head), found, o.head, o.machine), approvals = await readApprovals(pmsOf(found), o.head, found.map((l) => l.path)), pinText = await o.head(PIN_FILENAME), pins = pinText === void 0 ? emptyPins() : parsePins(pinText);
   return { lockfiles: found.map(({ path, adapter }) => ({ path, adapter })), pkgs, approvals, pins };
 }
 async function parseAll(found, read) {
@@ -10319,20 +10495,31 @@ var NPMJS_ORIGIN = "https://registry.npmjs.org", originOf = (u) => {
   } catch {
     return;
   }
-};
-function noteForeignNpmHost(pkg, npmRegistry, ours) {
-  let at = originOf(pkg.resolved);
-  if (at === void 0 || at === NPMJS_ORIGIN || at === originOf(ours))
+}, originsOf = (...urls) => new Set(urls.map(originOf).filter((o) => o !== void 0));
+function checkNpmUrl(pkg, npmHead, npmTrusted, ours) {
+  let url = pkg.resolved;
+  if (url === void 0)
     return pkg;
-  let theirs = npmRegistry(pkg.name);
-  if (theirs !== void 0 && originOf(theirs) === at)
+  let fail = (note) => ({ ...pkg, source: "tarball", registryNote: pkg.registryNote === void 0 ? note : `${pkg.registryNote}; ${note}` }), parsed = npmParseUrl(url);
+  if (parsed === void 0)
+    return fail("npm cannot read its lockfile URL");
+  let registry = npmHead("");
+  if (registry === void 0)
+    return fail("cannot tell which registry npm rewrites its lockfile URL to");
+  let moved = npmHostedGit(`${registry.slice(0, -1)}${parsed.pathname}${parsed.searchParams.toString()}`);
+  if (moved === NPM_THROWS)
+    return fail("npm rewrites its lockfile URL to its registry, which npm cannot read");
+  if (moved !== void 0)
+    return fail("npm rewrites its lockfile URL to its registry, which npm reads as a git repository");
+  let at = originOf(url), trusted = npmTrusted(pkg.name);
+  if (at !== void 0 && originsOf(NPMJS_ORIGIN, trusted, ours).has(at))
     return pkg;
-  let note = theirs === void 0 ? `its lockfile URL is on ${quoteClip(at)}; cannot tell which registry npm is configured with` : `its lockfile URL is on ${quoteClip(at)}, not the registry npm is configured with (${quoteClip(theirs)})`;
-  return { ...pkg, registryNote: pkg.registryNote === void 0 ? note : `${pkg.registryNote}; ${note}` };
+  let where = at === void 0 ? "its lockfile URL is not a plain http(s) URL" : `its lockfile URL is on ${quoteClip(at)}`;
+  return fail(trusted === void 0 ? `${where}; cannot tell which registry npm is configured with` : `${where}, not on the registry npm is configured with (${quoteClip(trusted)})`);
 }
 var WEAK_INTEGRITY = "weak integrity: the package manager may accept a stronger digest from the registry", hasSha512 = (sri) => sri.split(/[ \t\n\r\f\v]+/).some((t) => t.startsWith("sha512-")), SRI_ONLY = /* @__PURE__ */ new Set(["npm", "pnpm", "yarn-classic"]);
-async function resolveEffectiveRegistries(pkgs, lockfiles, read, client, machine) {
-  let pmOf = new Map(lockfiles.map((l) => [l.path, l.adapter.pm])), lookups = /* @__PURE__ */ new Map, lookup = (pm) => {
+async function resolveEffectiveRegistries(pkgs, lockfiles, read, client, machine, trusted = read) {
+  let pmOf = new Map(lockfiles.map((l) => [l.path, l.adapter.pm])), trustedNpm, npmTrusted = () => trustedNpm ??= trusted === read ? lookup("npm") : pmRegistryFor("npm", trusted, machine), lookups = /* @__PURE__ */ new Map, lookup = (pm) => {
     let l = lookups.get(pm);
     if (l === void 0)
       l = pmRegistryFor(pm, read, machine), lookups.set(pm, l);
@@ -10357,7 +10544,7 @@ async function resolveEffectiveRegistries(pkgs, lockfiles, read, client, machine
     if (pm !== void 0 && hasSri(pkg.integrity) && pkg.resolved === void 0 && !hasSha512(pkg.integrity))
       return { ...pkg, source: "tarball", registryNote: WEAK_INTEGRITY };
     if (pm === "npm" && hasSri(pkg.integrity))
-      return noteForeignNpmHost(pkg, await lookup(pm), client.registryFor(pkg.name));
+      return checkNpmUrl(pkg, await lookup(pm), await npmTrusted(), client.registryFor(pkg.name));
     if (pm === void 0 || hasSri(pkg.integrity))
       return pkg;
     if (SRI_ONLY.has(pm))

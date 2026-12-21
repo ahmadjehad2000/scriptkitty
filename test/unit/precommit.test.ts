@@ -245,8 +245,10 @@ describe('the bundle run on its own (copied alone, no node_modules)', () => {
     const r = await startFakeRegistry([PLAIN, SCRIPTED]);
     open.push(r);
     const dist = (n: string, v: string) => r.dist(n, v);
-    const base = npmProject({ registry: [PLAIN, SCRIPTED], deps: [dep(PLAIN)], dist });
-    const head = npmProject({ registry: [PLAIN, SCRIPTED], deps: [dep(PLAIN), dep(SCRIPTED)], dist });
+    // R107: the lockfile URLs are on the registry npm is configured with
+    const npmrc = { '.npmrc': `registry=${r.url}\n` };
+    const base = { ...npmProject({ registry: [PLAIN, SCRIPTED], deps: [dep(PLAIN)], dist }), ...npmrc };
+    const head = { ...npmProject({ registry: [PLAIN, SCRIPTED], deps: [dep(PLAIN), dep(SCRIPTED)], dist }), ...npmrc };
     return { r, base, head };
   }
 

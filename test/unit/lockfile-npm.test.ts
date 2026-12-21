@@ -53,6 +53,45 @@ describe('npm adapter', () => {
     expect(npmAdapter.parse(l, 'p')[0]!.commit).toBeUndefined();
   });
 
+  // R107 (P-R3-1): npm (arborist consistentResolve → npm-package-arg → hosted-git-info) turns these into git
+  // dependencies and pacote's GitFetcher skips the integrity check, so a registry-shaped path does not make them
+  // registry entries
+  it('R107: a registry-shaped resolved on a hosted-git URL is a git dependency, with the commit npm checks out', () => {
+    const one = (resolved: string) =>
+      npmAdapter.parse(JSON.stringify({ lockfileVersion: 3, packages: { 'node_modules/@kitty-fixture/purr': { version: '0.4.1', resolved, integrity: 'sha512-AAAA' } } }), 'p')[0]!;
+    const sha = '0123456789abcdef0123456789abcdef01234567';
+    for (const resolved of [
+      'https://bitbucket.org/attacker/purr/-/purr-0.4.1.tgz',
+      'https://bitbucket.org/attacker/purr/-/../downloads/purr-0.4.1.tgz',
+      'https://github.com/attacker/purr/tree/main/-/purr-0.4.1.tgz',
+      'https://git.sr.ht/~attacker/purr/-/purr-0.4.1.tgz',
+      'https://gist.github.com/attacker/0123abcd/-/purr-0.4.1.tgz',
+      'https://WWW.BitBucket.ORG:443/attacker/purr/-/purr-0.4.1.tgz',
+      'https://user@bitbucket.org/attacker/purr/-/purr-0.4.1.tgz',
+      'http://github.com/attacker/purr/tree/main/-/purr-0.4.1.tgz',
+    ]) {
+      const p = one(resolved);
+      expect(p.source, resolved).toBe('git');
+      expect(p.commit, resolved).toBeUndefined();
+      expect(p.resolved).toBe(resolved);
+    }
+    // the commit npm checks out: the fragment, or github's `tree/<ref>` segment
+    expect(one(`https://bitbucket.org/attacker/purr/-/purr-0.4.1.tgz#${sha}`)).toMatchObject({ source: 'git', commit: sha });
+    expect(one(`https://github.com/attacker/purr/tree/${sha.toUpperCase()}/-/purr-0.4.1.tgz`)).toMatchObject({ source: 'git', commit: sha });
+    // npm keeps these remote (hosted-git-info refuses them): the registry/tarball split stands, and the engine checks the host
+    for (const resolved of [
+      'https://gitlab.com/attacker/purr/-/purr-0.4.1.tgz',
+      'https://github.com/attacker/purr/-/purr-0.4.1.tgz',
+      'http://bitbucket.org/attacker/purr/-/purr-0.4.1.tgz',
+      'https://bitbucket.org./attacker/purr/-/purr-0.4.1.tgz',
+      'https://registry.npmjs.org/@kitty-fixture/purr/-/purr-0.4.1.tgz',
+    ]) {
+      expect(one(resolved).source, resolved).toBe('registry');
+    }
+    // git-ish schemes in any case are git, as npm reads them
+    expect(one('GIT+HTTPS://h.invalid/x.git').source).toBe('git');
+  });
+
   it('classifies workspace-looking keys with a remote resolved by that resolved', () => {
     const l = '{"lockfileVersion":3,"packages":{"packages/x":{"version":"1.0.0","resolved":"https://h/x.tgz"}}}';
     expect(npmAdapter.parse(l, 'p')[0]!.source).toBe('tarball');

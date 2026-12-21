@@ -83,3 +83,17 @@ export function yarnValidRange(range: string): boolean {
 export function yarnConsultsDisk(range: string): boolean {
   return !range.includes(':') && !range.includes('@') && yarnRoute(range) === null && !yarnValidRange(range);
 }
+
+/**
+ * R107: the fetcher type Yarn 1.22.22 gives a lockfile entry whose `resolved` is `resolved` and that an npm-resolver
+ * range (a registry range) locked: PackageRequest#getLocked('tarball') (module 117), called on a stand-in request
+ * whose lockfile holds just that entry. 'git' (GitFetcher) or 'tarball' (TarballFetcher, which checks `integrity`).
+ */
+export function yarnLockedRemoteType(resolved: string): string {
+  const PackageRequest = (load()(117) as { default: { prototype: { getLocked(this: unknown, t: string): { _remote: { type: string } } | null } } }).default;
+  const shrunk = { name: '@kitty-fixture/purr', version: '0.4.1', resolved, integrity: 'sha512-AAAA', uid: '0.4.1' };
+  const stand = { pattern: '@kitty-fixture/purr@0.4.1', lockfile: { getLocked: () => shrunk } };
+  const locked = PackageRequest.prototype.getLocked.call(stand, 'tarball');
+  if (locked === null) throw new Error('yarn found no locked entry');
+  return locked._remote.type;
+}

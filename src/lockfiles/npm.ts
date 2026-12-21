@@ -1,28 +1,53 @@
 import { isValidPackageName } from './names.js';
+import { NPM_THROWS, npmHostedGit } from './npm-hosted-git.js';
 import type { ResolvedPackage, Source } from '../core/model.js';
 import { objectKeyLines, quoteClip } from '../util/lines.js';
 import { LockfileError, type LockfileAdapter } from './types.js';
 
 const NM = 'node_modules/';
-const GIT_PREFIXES = ['git+', 'git:', 'github:', 'gitlab:', 'bitbucket:'];
+const GIT_PREFIXES = ['git+', 'git:', 'github:', 'gitlab:', 'bitbucket:', 'gist:', 'sourcehut:'];
 
 function nameFromKey(key: string): string {
   const i = key.lastIndexOf(NM);
   return i >= 0 ? key.slice(i + NM.length) : key.slice(key.lastIndexOf('/') + 1);
 }
 
+const HEX40 = /^[0-9a-f]{40}$/i;
+
+const whatwgParses = (u: string): boolean => {
+  try {
+    new URL(u);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Source of a non-bundled entry from its `resolved`, as npm reads it (npm-package-arg): `file:`, then (R107) anything
+ * hosted-git-info recognizes, such as `https://bitbucket.org/<u>/<p>/-/<p>-1.0.0.tgz` or github's `/tree/<ref>/…`
+ * (npm installs those as git dependencies without checking the integrity; the commit is the ref npm checks out),
+ * then git schemes (any case), then http(s) URLs: `registry` for the registry layout (the engine then checks the
+ * host, R107), `tarball` otherwise.
+ */
 function classify(resolved: string): { source: Source; commit?: string } | undefined {
-  if (GIT_PREFIXES.some((p) => resolved.startsWith(p))) {
+  if (resolved.startsWith('file:')) return { source: 'file' };
+  // npm-package-arg asks hosted-git-info before it looks at the scheme
+  const hosted = npmHostedGit(resolved);
+  if (hosted === NPM_THROWS) return { source: 'tarball' };
+  if (hosted !== undefined) return HEX40.test(hosted.committish) ? { source: 'git', commit: hosted.committish.toLowerCase() } : { source: 'git' };
+  const lower = resolved.toLowerCase();
+  if (GIT_PREFIXES.some((p) => lower.startsWith(p))) {
     const h = resolved.lastIndexOf('#');
     const c = h >= 0 ? resolved.slice(h + 1) : '';
-    return /^[0-9a-f]{40}$/i.test(c) ? { source: 'git', commit: c.toLowerCase() } : { source: 'git' };
+    return HEX40.test(c) ? { source: 'git', commit: c.toLowerCase() } : { source: 'git' };
   }
-  if (resolved.startsWith('file:')) return { source: 'file' };
   if (/^https?:\/\//i.test(resolved)) {
     let p = resolved;
     const cut = p.search(/[?#]/);
     if (cut >= 0) p = p.slice(0, cut);
-    return { source: p.includes('/-/') && p.endsWith('.tgz') ? 'registry' : 'tarball' };
+    // R107: npm-package-arg reads a remote spec with new URL() and throws on what that refuses (npm installs nothing)
+    return { source: p.includes('/-/') && p.endsWith('.tgz') && whatwgParses(resolved) ? 'registry' : 'tarball' };
   }
   return undefined;
 }

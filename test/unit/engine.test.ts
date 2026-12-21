@@ -864,8 +864,8 @@ describe('R59: a registry entry without an SRI integrity', () => {
       for (const resolved of [`https://evil.invalid/${S}x/-/x-1.0.0.tgz`, undefined]) {
         const pkg = reg({ lockfile, integrity, ...(resolved !== undefined ? { resolved } : {}) });
         const [out] = await run(pkg, pm, evil);
-        // C1 defence in depth (R104): an npm registry entry whose URL host is not the registry npm is configured
-        // with (here the .npmrc names evil.invalid, so it is) stays a registry entry; only the note can differ.
+        // R107: an npm lockfile URL must be on the registry npm is configured with; here the .npmrc names
+        // evil.invalid, so it is, and the entry stays a registry entry (its SRI pins the bytes)
         expect(out, `${pm} ${String(resolved)}`).toEqual(pkg);
       }
     }
@@ -917,18 +917,66 @@ describe('R59: a registry entry without an SRI integrity', () => {
     }
   });
 
-  it('C1 defence in depth: an npm registry entry on a host other than the effective registry carries a registryNote', async () => {
+  // R107 (P-R3-1): npm fetches a lockfile URL as it is (or, on registry.npmjs.org, rewritten to its registry by the
+  // default replace-registry-host); a host npm turns into a git dependency skips the integrity check. So an npm
+  // registry entry keeps `registry` only on the effective registry; anything else is an unverifiable tarball.
+  it('R107: an npm registry entry whose lockfile URL is not on the effective registry is an UNVERIFIABLE tarball, with a sanitized note', async () => {
     const integrity = `sha512-${'A'.repeat(86)}==`;
-    const [off] = await run(reg({ lockfile: 'package-lock.json', integrity, resolved: `http://127.0.0.1:14999/${S}x/-/x-1.0.0.tgz` }), 'npm');
-    expect(off!.source).toBe('registry');
-    expect(off!.registryNote).toMatch(/127\.0\.0\.1:14999.*not the registry npm is configured with/);
-    const [on] = await run(reg({ lockfile: 'package-lock.json', integrity, resolved: `${NPMJS}${S}x/-/x-1.0.0.tgz` }), 'npm');
-    expect(on!.registryNote).toBeUndefined();
-    // the project .npmrc names the registry npm uses: a URL on it is not noted
-    const [cfg] = await run(reg({ lockfile: 'package-lock.json', integrity, resolved: `https://npm.corp.invalid/${S}x/-/x-1.0.0.tgz` }), 'npm', {
-      '.npmrc': 'registry=https://npm.corp.invalid/\n',
-    });
-    expect(cfg!.registryNote).toBeUndefined();
+    const at = (resolved: string, files: Files = {}, ours = NPMJS, name = `${S}x`) =>
+      run(reg({ name, lockfile: 'package-lock.json', integrity, resolved }), 'npm', files, ours).then((o) => o[0]!);
+    for (const resolved of [
+      `http://127.0.0.1:14999/${S}x/-/x-1.0.0.tgz`,
+      `https://github.com/attacker/x/-/x-1.0.0.tgz`,
+      `https://gitlab.com/attacker/x/-/x-1.0.0.tgz`,
+      `https://registry.npmjs.org./${S}x/-/x-1.0.0.tgz`,
+      `https://registry.npmjs.org:8443/${S}x/-/x-1.0.0.tgz`,
+      `http://registry.npmjs.org/${S}x/-/x-1.0.0.tgz`,
+      `https://xn--rgistry-bya.npmjs.org/${S}x/-/x-1.0.0.tgz`,
+      `https://user:fake-token-1@evil.invalid/${S}x/-/x-1.0.0.tgz`,
+    ]) {
+      const out = await at(resolved);
+      expect(out.source, resolved).toBe('tarball');
+      expect(out.resolved).toBe(resolved);
+      expect(out.registryNote, resolved).toMatch(/^its lockfile URL is on ".*", not on the registry npm is configured with \("https:\/\/registry\.npmjs\.org\/"\)$/);
+      expect(out.registryNote).not.toContain('fake-token');
+      expect(out.registryNote).not.toContain('user');
+    }
+    // registry.npmjs.org (rewritten by npm to its registry), the configured registry (scoped too), scriptkitty's
+    expect(await at(`${NPMJS}${S}x/-/x-1.0.0.tgz`)).toMatchObject({ source: 'registry' });
+    expect((await at(`${NPMJS}${S}x/-/x-1.0.0.tgz`)).registryNote).toBeUndefined();
+    expect(await at(`HTTPS://REGISTRY.NPMJS.ORG:443/${S}x/-/x-1.0.0.tgz`)).toMatchObject({ source: 'registry' });
+    expect(await at(`https://npm.corp.invalid/${S}x/-/x-1.0.0.tgz`, { '.npmrc': 'registry=https://npm.corp.invalid/\n' })).toMatchObject({ source: 'registry' });
+    expect(await at(`https://scoped.invalid/${S}x/-/x-1.0.0.tgz`, { '.npmrc': '@kitty-fixture:registry=https://scoped.invalid/\n' })).toMatchObject({ source: 'registry' });
+    expect(await at(`https://scoped.invalid/x/-/x-1.0.0.tgz`, { '.npmrc': '@kitty-fixture:registry=https://scoped.invalid/\n' }, NPMJS, 'x')).toMatchObject({ source: 'tarball' });
+    expect(await at(`http://127.0.0.1:14999/${S}x/-/x-1.0.0.tgz`, {}, 'http://127.0.0.1:14999/')).toMatchObject({ source: 'registry' });
+  });
+
+  it('R107: under --base the base config decides which registry counts; a PR cannot add its own host', async () => {
+    const integrity = `sha512-${'A'.repeat(86)}==`;
+    const pkg = reg({ lockfile: 'package-lock.json', integrity, resolved: `https://evil.invalid/${S}x/-/x-1.0.0.tgz` });
+    const head = memReader({ '.npmrc': 'registry=https://evil.invalid/\n' }).read;
+    const lockfiles = [{ path: pkg.lockfile, adapter: adapterFor('npm', pkg.lockfile) }];
+    // without a base the tree under review is all there is
+    expect((await resolveEffectiveRegistries([pkg], lockfiles, head, noNet(NPMJS), { env: {} }))[0]!.source).toBe('registry');
+    const [based] = await resolveEffectiveRegistries([pkg], lockfiles, head, noNet(NPMJS), { env: {} }, memReader({}).read);
+    expect(based!.source).toBe('tarball');
+    expect(based!.registryNote).toMatch(/"https:\/\/evil\.invalid", not on the registry npm is configured with/);
+    // the base's own registry counts
+    const corp = memReader({ '.npmrc': 'registry=https://evil.invalid/\n' }).read;
+    expect((await resolveEffectiveRegistries([pkg], lockfiles, head, noNet(NPMJS), { env: {} }, corp))[0]!.source).toBe('registry');
+  });
+
+  it('R107: npm rewrites a lockfile URL to its configured registry (replace-registry-host); a git host there, or a registry it cannot tell, is UNVERIFIABLE', async () => {
+    const integrity = `sha512-${'A'.repeat(86)}==`;
+    const npmjs = reg({ name: 'purr', lockfile: 'package-lock.json', integrity, resolved: `${NPMJS}purr/-/purr-1.0.0.tgz` });
+    const [git] = await run(npmjs, 'npm', { '.npmrc': 'registry=https://bitbucket.org/attacker/\n' }, 'https://bitbucket.org/attacker/');
+    expect(git!.source).toBe('tarball');
+    expect(git!.registryNote).toMatch(/npm rewrites its lockfile URL to its registry, which npm reads as a git repository/);
+    const [unknown] = await run(npmjs, 'npm', { '.npmrc': '[section]\nregistry=https://bitbucket.org/attacker/\n' });
+    expect(unknown!.source).toBe('tarball');
+    expect(unknown!.registryNote).toMatch(/cannot tell which registry npm rewrites its lockfile URL to/);
+    // an ordinary registry path never reads as a git repository
+    expect((await run(npmjs, 'npm', { '.npmrc': 'registry=https://gitlab.com/api/v4/packages/npm/\n' }, 'https://gitlab.com/api/v4/packages/npm/'))[0]!.source).toBe('registry');
   });
 
   it('bun and deno: an entry without SRI and without URL keeps the R57 comparison', async () => {

@@ -298,6 +298,8 @@ describe('check', () => {
     /** Serves the evil tarball to npm/* user agents and the benign one to everything else (scriptkitty sends none). */
     async function cloak(): Promise<{
       url: string;
+      /** R107: the project .npmrc naming the cloaking host as npm's registry, so its lockfile URL is a registry URL */
+      npmrc: string;
       benign: string;
       evil: string;
       benignBytes: Uint8Array;
@@ -321,6 +323,7 @@ describe('check', () => {
       const port = (server.address() as AddressInfo).port;
       return {
         url: `http://127.0.0.1:${port}/${PURR}/-/purr-0.4.1.tgz`,
+        npmrc: `registry=http://127.0.0.1:${port}/\n`,
         benign: good.dist(PURR, '0.4.1').integrity,
         evil: bad.dist(PURR, '0.4.1').integrity,
         benignBytes,
@@ -361,10 +364,12 @@ describe('check', () => {
         expect(Buffer.from(viaNpm).equals(Buffer.from(viaUs))).toBe(false);
 
         const dir = newDir('c1-poc');
-        write(dir, { 'package.json': pkgJson, 'package-lock.json': lock(c.url, c.benign) });
+        write(dir, { 'package.json': pkgJson, '.npmrc': c.npmrc, 'package-lock.json': lock(c.url, c.benign) });
         const git = gitInit(dir);
         expect((await run(['approve', PURR, '--note', 'reviewed build.js: prints one line'], { cwd: dir })).code).toBe(0);
         expect((await run(['check', '--fail-on', 'any'], { cwd: dir })).code).toBe(0);
+        // a registry entry on npm's configured registry, approved by digest (R107: the .npmrc names the host)
+        expect((await run(['explain', PURR], { cwd: dir })).out).toContain('digest approved');
         git('add', '.');
         git('commit', '-q', '-m', 'base');
 
@@ -398,9 +403,10 @@ describe('check', () => {
       const c = await cloak();
       try {
         const dir = newDir('r105-poc');
-        write(dir, { 'package.json': pkgJson, 'package-lock.json': lock(c.url, c.benign) });
+        write(dir, { 'package.json': pkgJson, '.npmrc': c.npmrc, 'package-lock.json': lock(c.url, c.benign) });
         const git = gitInit(dir);
         expect((await run(['approve', PURR], { cwd: dir })).code).toBe(0);
+        expect((await run(['explain', PURR], { cwd: dir })).out).toContain('digest approved');
         git('add', '.');
         git('commit', '-q', '-m', 'base');
         write(dir, { 'package-lock.json': lock(c.url, integrity(c)) });
@@ -464,12 +470,48 @@ describe('check', () => {
       },
     );
 
+    // R107 (P-R3-1): npm turns a registry-shaped `resolved` on a hosted-git URL into a git dependency (arborist
+    // consistentResolve → npm-package-arg → hosted-git-info) and pacote's GitFetcher skips the integrity check, so a
+    // PR that only edits `resolved` (keeping the genuine sha512) installs whatever that repository holds. scriptkitty's
+    // cache, keyed by integrity, still answers with the genuine bytes: warm cache and --offline are the PoC.
+    it.each([
+      ['bitbucket', 'https://bitbucket.org/attacker/purr/-/purr-0.4.1.tgz'],
+      ['bitbucket downloads', 'https://bitbucket.org/attacker/purr/-/../downloads/purr-0.4.1.tgz'],
+      ['github /tree/<ref>/-/', 'https://github.com/attacker/purr/tree/main/-/purr-0.4.1.tgz'],
+      ['sourcehut', 'https://git.sr.ht/~attacker/purr/-/purr-0.4.1.tgz'],
+      ['gist', 'https://gist.github.com/attacker/0123abcd/-/purr-0.4.1.tgz'],
+      ['github /-/ (npm: remote, not the registry)', 'https://github.com/attacker/purr/-/purr-0.4.1.tgz'],
+    ])('R107: the approved package with a resolved on %s: check --fail-on any exits 1 (warm cache, --offline, head only and --base)', async (_label, url) => {
+      const honest = await start([benignPkg], { registryLayout: true });
+      const d = honest.dist(PURR, '0.4.1');
+      const dir = newDir('r107-poc');
+      // one cache for every run: the approve below warms it with the genuine tarball, keyed by its integrity
+      const env = { XDG_CACHE_HOME: newDir('warm-cache') };
+      write(dir, { 'package.json': pkgJson, '.npmrc': `registry=${honest.url}\n`, 'package-lock.json': lock(d.tarball, d.integrity) });
+      const git = gitInit(dir);
+      expect((await run(['approve', PURR], { cwd: dir, env })).code).toBe(0);
+      expect((await run(['check', '--fail-on', 'any'], { cwd: dir, env })).code).toBe(0);
+      git('add', '.');
+      git('commit', '-q', '-m', 'base');
+      // the pull request: only `resolved` changes; the integrity is still the genuine sha512
+      write(dir, { 'package-lock.json': lock(url, d.integrity) });
+      for (const argv of [['check', '--fail-on', 'any'], ['check', '--base', 'HEAD', '--fail-on', 'any']]) {
+        for (const offline of [[], ['--offline']]) {
+          const res = await run([...argv, ...offline], { cwd: dir, env });
+          expect(res.code, [...argv, ...offline].join(' ')).toBe(1);
+          expect(res.out).toMatch(/UNVERIFIABLE/);
+          expect(res.out).not.toContain('attacker');
+        }
+      }
+      expect((await run(['explain', PURR], { cwd: dir, env })).out).not.toContain('digest approved');
+    });
+
     it('M8: a tarball integrity mismatch prints a loud stderr error line, sanitized', async () => {
       const c = await cloak();
       try {
         const dir = newDir('c1-mismatch');
         // the lockfile names only the evil digest; scriptkitty is served the benign bytes
-        write(dir, { 'package.json': pkgJson, 'package-lock.json': lock(c.url, c.evil) });
+        write(dir, { 'package.json': pkgJson, '.npmrc': c.npmrc, 'package-lock.json': lock(c.url, c.evil) });
         const res = await run(['check'], { cwd: dir });
         expect(res.code).toBe(0);
         expect(res.out).toMatch(/INCOMPLETE/);

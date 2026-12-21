@@ -28,6 +28,7 @@ import { BinaryLockfileError, detectLockfiles } from '../lockfiles/detect.js';
 import { LockfileError, NoLockfileError, type LockfileAdapter } from '../lockfiles/types.js';
 import { berryCacheSlugs } from '../lockfiles/yarn-berry.js';
 import type { RegistryClient } from '../registry/client.js';
+import { NPM_THROWS, npmHostedGit, npmParseUrl } from '../lockfiles/npm-hosted-git.js';
 import { conflictingAlgo, hasSri, sriProblem } from '../registry/integrity.js';
 import { pmInstallRedirect, pmRegistryFor, pmTarballUrl, sameRegistry, underRegistry, type MachineRegistryConfig, type RegistryOf } from '../registry/effective.js';
 import type { DirEntry, ReadFile } from '../util/fsread.js';
@@ -90,7 +91,7 @@ interface HeadState {
 
 const has = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
 
-async function loadHead(o: { head: ReadFile; headExists: Exists; lockfile?: string; client: RegistryClient; machine?: MachineRegistryConfig }): Promise<HeadState> {
+async function loadHead(o: { head: ReadFile; headExists: Exists; lockfile?: string; client: RegistryClient; machine?: MachineRegistryConfig; base?: ReadFile }): Promise<HeadState> {
   let found = await detectLockfiles(o.head, o.headExists);
   if (o.lockfile !== undefined) {
     const want = o.lockfile;
@@ -101,7 +102,8 @@ async function loadHead(o: { head: ReadFile; headExists: Exists; lockfile?: stri
     }
   }
   const pkgs = await applyInstallRedirects(
-    await resolveEffectiveRegistries(await resolveLocalShadows(await parseAll(found, o.head), o.head), found, o.head, o.client, o.machine),
+    // R107: under --base the base's npm config decides which registry an npm lockfile URL may name
+    await resolveEffectiveRegistries(await resolveLocalShadows(await parseAll(found, o.head), o.head), found, o.head, o.client, o.machine, o.base ?? o.head),
     found,
     o.head,
     o.machine,
@@ -237,7 +239,8 @@ async function resolveLocalShadows(pkgs: ResolvedPackage[], read: ReadFile): Pro
  * only, with the head tree's config (the install under review runs with it):
  * - an SRI `integrity`: unchanged (both sides check the same bytes, whichever registry serves them), except (R106)
  *   one without a sha512 token on an entry without a lockfile URL: `tarball` ("weak integrity"), since the package
- *   manager may merge a stronger digest from the registry its config names;
+ *   manager may merge a stronger digest from the registry its config names; and (R107) an npm entry whose lockfile
+ *   URL is not on the effective registry (checkNpmUrl; `trusted` is the tree whose npm config decides that, the base under --base);
  * - npm, pnpm, Yarn classic without one: `tarball`, unconditionally (R59: npm's replace-registry-host and Yarn 1's
  *   host rewrites move even a lockfile URL to whatever registry the config names);
  * - otherwise (Yarn Berry, Bun, Deno), no lockfile URL: the package manager's registry for the name
@@ -261,21 +264,42 @@ const originOf = (u: string | undefined): string | undefined => {
   }
 };
 
+/** Origins (scheme, host, port) are compared as npm and scriptkitty's fetches read URLs: WHATWG, http(s) only. */
+const originsOf = (...urls: (string | undefined)[]): Set<string> => new Set(urls.map(originOf).filter((o): o is string => o !== undefined));
+
 /**
- * C1 defence in depth (R104): the npm adapter calls any `/-/….tgz` URL a registry entry, on any host. One on a host
- * other than the registry npm is configured with (and than the one scriptkitty checks) stays a registry entry (its SRI pins the bytes for both sides) but
- * carries a registryNote, shown in findings and `explain`.
+ * R107 (P-R3-1, fail closed): an npm registry entry with a lockfile URL stays `registry` only when npm fetches that
+ * URL as a remote tarball, checked against the lockfile integrity, from the registry:
+ * - the adapter already made a git dependency of every URL npm-package-arg reads as hosted git;
+ * - reify (#registryResolved) moves a registry.npmjs.org URL (or, with replace-registry-host set, any URL) to npm's
+ *   default registry from the tree under review (`npmHead`) and parses the result with npm-package-arg again: a git
+ *   host there, or a registry that cannot be told, is unverifiable;
+ * - the URL's origin is registry.npmjs.org, the registry npm is configured with for the name (`npmTrusted`: the
+ *   base's config under --base, so a PR cannot add its own host), or the one scriptkitty fetches from (`ours`, whose
+ *   config is the base's under --base, R21).
+ * Anything else is an unverifiable `tarball`; the note names only the URL's origin (never credentials or a path).
  */
-function noteForeignNpmHost(pkg: ResolvedPackage, npmRegistry: RegistryOf, ours: string): ResolvedPackage {
-  const at = originOf(pkg.resolved);
-  if (at === undefined || at === NPMJS_ORIGIN || at === originOf(ours)) return pkg;
-  const theirs = npmRegistry(pkg.name);
-  if (theirs !== undefined && originOf(theirs) === at) return pkg;
-  const note =
-    theirs === undefined
-      ? `its lockfile URL is on ${quoteClip(at)}; cannot tell which registry npm is configured with`
-      : `its lockfile URL is on ${quoteClip(at)}, not the registry npm is configured with (${quoteClip(theirs)})`;
-  return { ...pkg, registryNote: pkg.registryNote === undefined ? note : `${pkg.registryNote}; ${note}` };
+function checkNpmUrl(pkg: ResolvedPackage, npmHead: RegistryOf, npmTrusted: RegistryOf, ours: string): ResolvedPackage {
+  const url = pkg.resolved;
+  if (url === undefined) return pkg;
+  const fail = (note: string): ResolvedPackage => ({ ...pkg, source: 'tarball', registryNote: pkg.registryNote === undefined ? note : `${pkg.registryNote}; ${note}` });
+  const parsed = npmParseUrl(url);
+  if (parsed === undefined) return fail('npm cannot read its lockfile URL');
+  // npm's #registryResolved: `${registry.slice(0, -1)}${pathname}${searchParams}`, for the default registry only
+  const registry = npmHead('');
+  if (registry === undefined) return fail('cannot tell which registry npm rewrites its lockfile URL to');
+  const moved = npmHostedGit(`${registry.slice(0, -1)}${parsed.pathname}${parsed.searchParams.toString()}`);
+  if (moved === NPM_THROWS) return fail('npm rewrites its lockfile URL to its registry, which npm cannot read');
+  if (moved !== undefined) return fail('npm rewrites its lockfile URL to its registry, which npm reads as a git repository');
+  const at = originOf(url);
+  const trusted = npmTrusted(pkg.name);
+  if (at !== undefined && originsOf(NPMJS_ORIGIN, trusted, ours).has(at)) return pkg;
+  const where = at === undefined ? 'its lockfile URL is not a plain http(s) URL' : `its lockfile URL is on ${quoteClip(at)}`;
+  return fail(
+    trusted === undefined
+      ? `${where}; cannot tell which registry npm is configured with`
+      : `${where}, not on the registry npm is configured with (${quoteClip(trusted)})`,
+  );
 }
 
 /** R106: the note on a registry entry whose SRI has no sha512 token and whose URL comes from config. */
@@ -291,8 +315,11 @@ export async function resolveEffectiveRegistries(
   read: ReadFile,
   client: RegistryClient,
   machine: MachineRegistryConfig | undefined,
+  trusted: ReadFile = read,
 ): Promise<ResolvedPackage[]> {
   const pmOf = new Map(lockfiles.map((l) => [l.path, l.adapter.pm] as const));
+  let trustedNpm: Promise<RegistryOf> | undefined;
+  const npmTrusted = (): Promise<RegistryOf> => (trustedNpm ??= trusted === read ? lookup('npm') : pmRegistryFor('npm', trusted, machine));
   const lookups = new Map<PmId, Promise<RegistryOf>>();
   const lookup = (pm: PmId): Promise<RegistryOf> => {
     let l = lookups.get(pm);
@@ -334,7 +361,7 @@ export async function resolveEffectiveRegistries(
         return { ...pkg, source: 'tarball', registryNote: WEAK_INTEGRITY } satisfies ResolvedPackage;
       }
       // R59: an SRI integrity pins the bytes for both the package manager and scriptkitty
-      if (pm === 'npm' && hasSri(pkg.integrity)) return noteForeignNpmHost(pkg, await lookup(pm), client.registryFor(pkg.name));
+      if (pm === 'npm' && hasSri(pkg.integrity)) return checkNpmUrl(pkg, await lookup(pm), await npmTrusted(), client.registryFor(pkg.name));
       if (pm === undefined || hasSri(pkg.integrity)) return pkg;
       if (SRI_ONLY.has(pm)) {
         // R59: without one, npm (replace-registry-host), pnpm and Yarn 1 (host rewrites) may fetch other bytes

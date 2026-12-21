@@ -25,6 +25,22 @@ const GIT_TYPE = 'git';
 const HEX40 = /^[0-9a-f]{40}$/i;
 const CODELOAD = /^https:\/\/codeload\.github\.com\/[^/]+\/[^/]+\/tar\.gz\/([0-9a-f]{40})$/i;
 
+/**
+ * R107: pnpm 10's isGitHostedPkgUrl (fetching/pick-fetcher), which sends such a `tarball` to its gitHostedTarball
+ * fetcher: preparePackage runs the package's prepare scripts and the files are repacked. pkgSnapshotToResolution
+ * normalizes the URL (new URL(tarball, registry)) before pickFetcher reads it, so both spellings are checked.
+ */
+const gitHostedPrefix = (u: string): boolean =>
+  (u.startsWith('https://codeload.github.com/') || u.startsWith('https://bitbucket.org/') || u.startsWith('https://gitlab.com/')) && u.includes('tar.gz');
+function pnpmGitHosted(tarball: string): boolean {
+  if (gitHostedPrefix(tarball)) return true;
+  try {
+    return gitHostedPrefix(new URL(tarball).toString());
+  } catch {
+    return false;
+  }
+}
+
 /** `name@rest` split at the first '@' after a possible scope marker. */
 function splitKey(key: string): { name: string; rest: string } | undefined {
   const at = key.indexOf('@', 1);
@@ -185,7 +201,7 @@ export const pnpmAdapter: LockfileAdapter = {
           if (cl) r = { source: 'git', resolved: tarball, commit: cl[1]!.toLowerCase() };
           else if (tarball.startsWith('file:')) r = { source: 'file', resolved: tarball };
           else if (/^https?:\/\//i.test(tarball)) {
-            r = { source: !isUrlKey && registryLayout(tarball, sk.name, version) ? 'registry' : 'tarball', resolved: tarball };
+            r = { source: !isUrlKey && !pnpmGitHosted(tarball) && registryLayout(tarball, sk.name, version) ? 'registry' : 'tarball', resolved: tarball };
           } else throw bad('has an unsupported "tarball" URL');
         } else if (integrity !== undefined) {
           r = { source: 'registry' };

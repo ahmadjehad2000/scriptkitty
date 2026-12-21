@@ -208,6 +208,26 @@ describe('pnpm adapter', () => {
     expect(() => parse(t('@kitty-fixture/x@1.0.0', '{type: svn}'))).toThrow(/"@kitty-fixture\/x@1\.0\.0"/);
   });
 
+  // R107 audit: pnpm 10's pickFetcher sends a `tarball` it calls git-hosted (isGitHostedPkgUrl: codeload.github.com,
+  // bitbucket.org or gitlab.com, containing "tar.gz") to its gitHostedTarball fetcher, which runs preparePackage (the
+  // package's prepare scripts) and repacks the files: not what scriptkitty fingerprints for a registry entry
+  it('R107: a registry-shaped tarball URL pnpm fetches as a git-hosted package is not a registry entry', () => {
+    const t = (u: string) => `lockfileVersion: '9.0'\npackages:\n  '@kitty-fixture/x@1.0.0':\n    resolution: {integrity: sha512-x, tarball: '${u}'}\n`;
+    for (const u of [
+      'https://gitlab.com/a/@kitty-fixture/x/-/x-1.0.0.tgz?tar.gz',
+      'https://bitbucket.org/tar.gz/@kitty-fixture/x/-/x-1.0.0.tgz',
+      'https://gitlab.com/a/@kitty-fixture/x/-/x-1.0.0.tgz#tar.gz',
+      // pnpm (pkgSnapshotToResolution) normalizes the URL with new URL() before pickFetcher looks at it
+      'HTTPS://GitLab.COM:443/a/@kitty-fixture/x/-/x-1.0.0.tgz?tar.gz',
+      'https://codeload.github.com/a/@kitty-fixture/x/-/x-1.0.0.tgz?tar.gz',
+    ]) {
+      expect(parse(t(u))[0]!.source, u).toBe('tarball');
+    }
+    // without "tar.gz", or with credentials before the host, pnpm fetches it as a plain remote tarball
+    expect(parse(t('https://gitlab.com/api/v4/packages/npm/@kitty-fixture/x/-/x-1.0.0.tgz'))[0]!.source).toBe('registry');
+    expect(parse(t('https://u@gitlab.com/a/@kitty-fixture/x/-/x-1.0.0.tgz?tar.gz'))[0]!.source).toBe('registry');
+  });
+
   it('unquoted and quoted keys, scoped names', () => {
     const p = parse(lock);
     expect(p.find((x) => x.name === '@kitty-fixture/plain')).toBeDefined();

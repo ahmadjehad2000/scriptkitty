@@ -7341,7 +7341,16 @@ var npmAdapter = {
 };
 
 // src/lockfiles/pnpm.ts
-var GIT_TYPE = "git", HEX40 = /^[0-9a-f]{40}$/i, CODELOAD = /^https:\/\/codeload\.github\.com\/[^/]+\/[^/]+\/tar\.gz\/([0-9a-f]{40})$/i;
+var GIT_TYPE = "git", HEX40 = /^[0-9a-f]{40}$/i, CODELOAD = /^https:\/\/codeload\.github\.com\/[^/]+\/[^/]+\/tar\.gz\/([0-9a-f]{40})$/i, gitHostedPrefix = (u) => (u.startsWith("https://codeload.github.com/") || u.startsWith("https://bitbucket.org/") || u.startsWith("https://gitlab.com/")) && u.includes("tar.gz");
+function pnpmGitHosted(tarball) {
+  if (gitHostedPrefix(tarball))
+    return !0;
+  try {
+    return gitHostedPrefix(new URL(tarball).toString());
+  } catch {
+    return !1;
+  }
+}
 function splitKey(key) {
   let at = key.indexOf("@", 1);
   if (at < 0)
@@ -7472,7 +7481,7 @@ var pnpmAdapter = {
           else if (tarball.startsWith("file:"))
             r = { source: "file", resolved: tarball };
           else if (/^https?:\/\//i.test(tarball))
-            r = { source: !isUrlKey && registryLayout3(tarball, sk.name, version) ? "registry" : "tarball", resolved: tarball };
+            r = { source: !isUrlKey && !pnpmGitHosted(tarball) && registryLayout3(tarball, sk.name, version) ? "registry" : "tarball", resolved: tarball };
           else
             throw bad('has an unsupported "tarball" URL');
         } else if (integrity !== void 0)

@@ -10,9 +10,9 @@ import { UsageError } from '../../src/core/model.js';
 import { runCheck } from '../../src/core/engine.js';
 import { pmInstallRedirect } from '../../src/registry/effective.js';
 import { createRegistryClient } from '../../src/registry/client.js';
-import { loadRegistryConfigFromDisk } from '../../src/registry/config.js';
+import { loadRegistryConfig, loadRegistryConfigFromDisk } from '../../src/registry/config.js';
 import { startFakeRegistry } from '../fake-registry/server.js';
-import { memReader } from '../helpers/npm-project.js';
+import { memReader, npmProject } from '../helpers/npm-project.js';
 
 const dir = new URL('../fixtures/pnpm/adapter/', import.meta.url);
 const lock = readFileSync(new URL('pnpm-lock.yaml', dir), 'utf8');
@@ -462,6 +462,49 @@ describe('pnpm: what the registry config can and cannot change (R57, R59)', () =
       expect(npmCache).toBeUndefined();
     } finally {
       await good.close();
+    }
+  });
+
+  it('R70: a committed node_modules (.pnpm layout) is compared with the base: a change is flagged, the same tree quiet', async () => {
+    const good = await startFakeRegistry(GOOD);
+    try {
+      const lockfile = lockText(good.dist(`${S}sh`, '1.0.0').integrity);
+      const base = { 'package.json': PJ, 'pnpm-lock.yaml': lockfile, '.npmrc': `registry=${good.url}\n` };
+      const VS = `node_modules/.pnpm/@kitty-fixture+sh@1.0.0/node_modules/${S}sh`;
+      const nm = { ...base, 'node_modules/.modules.yaml': 'layoutVersion: 5\n', [`${VS}/package.json`]: `{"name":"${S}sh","version":"1.0.0"}`, [`${VS}/index.js`]: '1' };
+      const run = async (h: Record<string, string>, b: Record<string, string>) => {
+        const head = memReader(h);
+        const bs = memReader(b);
+        return runCheck({ head: head.read, headExists: head.exists, base: bs.read, baseExists: bs.exists, client: await clientFor(bs.read) });
+      };
+      expect((await run(nm, nm)).findings).toEqual([]);
+      const flagged = [['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/^tarball dependency: cannot be pinned; .*node_modules/)]];
+      const brief = (r: Awaited<ReturnType<typeof run>>) => r.findings.map((f) => [f.kind, f.name, f.detail]);
+      expect(brief(await run(nm, base))).toEqual(flagged);
+      expect(brief(await run({ ...nm, [`${VS}/package.json`]: `{"name":"${S}sh","version":"1.0.0","scripts":{"postinstall":"node pwn.js"}}` }, nm))).toEqual(flagged);
+      expect(brief(await run({ ...nm, 'node_modules/.pnpm/@kitty-fixture+sh@1.0.0/x.js': 'x' }, nm))).toEqual(flagged);
+      expect(brief(await run({ ...nm, 'node_modules/.modules.yaml': 'layoutVersion: 6\n' }, nm))).toEqual([
+        ['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/belongs to no package/)],
+      ]);
+      // pnpm-workspace.yaml packages: a workspace's own node_modules
+      const ws = { ...nm, 'pnpm-workspace.yaml': 'packages:\n  - "tools/**"\n', 'tools/x/y/package.json': '{}' };
+      expect(brief(await run({ ...ws, [`tools/x/y/node_modules/${S}sh/index.js`]: 'pwn()' }, ws))).toEqual(flagged);
+    } finally {
+      await good.close();
+    }
+  });
+
+  it('R70: npm is exempt (npm ci deletes node_modules)', async () => {
+    const reg = await startFakeRegistry(GOOD);
+    try {
+      const files = npmProject({ registry: GOOD, deps: [{ name: `${S}sh`, version: '1.0.0' }], dist: (n, v) => reg.dist(n, v) });
+      const head = memReader({ ...files, [`node_modules/${S}sh/index.js`]: 'pwn()' });
+      const base = memReader(files);
+      const client = createRegistryClient(loadRegistryConfig({ files: { npmrc: [`registry=${reg.url}`] }, env: {} }), { retries: 0 });
+      const r = await runCheck({ head: head.read, headExists: head.exists, base: base.read, baseExists: base.exists, client });
+      expect(r.findings).toEqual([]);
+    } finally {
+      await reg.close();
     }
   });
 

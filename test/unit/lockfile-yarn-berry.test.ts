@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { readApprovals } from '../../src/approvals/index.js';
 import { parseYarnBerryApprovals } from '../../src/approvals/yarn.js';
@@ -18,6 +20,7 @@ import { startFakeRegistry } from '../fake-registry/server.js';
 import { regenerateBerryLockfile } from '../fixtures/yarn-berry/regen.js';
 import { berryBuildAllowed, berryConfigFor, berryFetcher, berryModule, berryRead, structUtils } from '../helpers/berry-oracle.js';
 import { memReader } from '../helpers/npm-project.js';
+import { fsExists, fsReader } from '../../src/util/fsread.js';
 
 const fixture = (f: string): string => readFileSync(new URL(`../fixtures/yarn-berry/adapter/${f}`, import.meta.url), 'utf8');
 const lock = fixture('yarn.lock');
@@ -918,6 +921,114 @@ describe('yarn berry: the registry Yarn fetches from (R57) and what it verifies 
       expect(brief(await check(withoutX, base))).toEqual([['UNVERIFIABLE', `${S}sh-x`, expect.stringMatching(/removed/)]]);
     } finally {
       await reg.close();
+    }
+  });
+
+  // R70 (M1): the reviewer's probe ynm. nodeLinker: node-modules, a registry digest pin; the PR commits node_modules
+  // with an install script added to the package Yarn then reuses (lockfile and zip unchanged)
+  const NM_RC = (url: string): string => local(url, 'nodeLinker: node-modules\nenableScripts: true\n');
+  const ynmBase = (url: string): Record<string, string> => ({ 'yarn.lock': shLock(), '.yarnrc.yml': NM_RC(url), [ZIP]: 'PK sh' });
+  const NM_SH = `node_modules/${S}sh`;
+  const ynmTree = (url: string): Record<string, string> => ({
+    ...ynmBase(url),
+    'node_modules/.yarn-state.yml': `__metadata:\n  version: 1\n  nmMode: classic\n\n"${S}sh@npm:1.0.0":\n  locations:\n    - "${NM_SH}"\n`,
+    [`${NM_SH}/package.json`]: `{"name":"${S}sh","version":"1.0.0","scripts":{"postinstall":"node pwn.js"}}`,
+    [`${NM_SH}/index.js`]: 'module.exports = 1;\n',
+  });
+
+  it('R70 (M1, probe ynm): a committed node_modules is compared with the base; the attack is flagged, the same tree quiet', async () => {
+    const good = await startFakeRegistry(EVIL);
+    try {
+      const base0 = tree(ynmBase(good.url));
+      const client = await clientFor(base0.read);
+      const { analyzed } = await analyzeNames({ head: base0.read, headExists: base0.exists, client, names: [`${S}sh`] });
+      const pin = { 'scriptkitty.lock.json': serializePins(addPin(emptyPins(), analyzed[0]!, new Date(0))) };
+      const base = { ...ynmBase(good.url), ...pin };
+      const ynm = { ...ynmTree(good.url), ...pin };
+      expect((await check(base, base)).findings).toEqual([]);
+      expect(brief(await check(ynm, base))).toEqual([['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/^tarball dependency: cannot be pinned; .*node_modules/)]]);
+      expect((await check(ynm, ynm)).findings).toEqual([]);
+      // without a base the lockfile alone decides (R67b)
+      expect((await check(ynm, null)).findings).toEqual([]);
+      // an edit inside a committed node_modules, an added nested copy, a removed file
+      const edits: Record<string, string>[] = [
+        { ...ynm, [`${NM_SH}/index.js`]: 'pwn();\n' },
+        { ...ynm, [`node_modules/${S}other/node_modules/${S}sh/index.js`]: 'pwn();\n' },
+        omit(ynm, `${NM_SH}/index.js`),
+      ];
+      for (const head of edits) expect(kinds(await check(head, ynm))).toEqual([['UNVERIFIABLE', `${S}sh`]]);
+      // a state file belongs to no package: every entry
+      expect(brief(await check({ ...ynm, 'node_modules/.yarn-state.yml': '# edited\n' }, ynm))).toEqual([
+        ['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/belongs to no package/)],
+      ]);
+      // a node_modules removed in the PR: Yarn installs afresh
+      expect((await check(base, ynm)).findings).toEqual([]);
+    } finally {
+      await good.close();
+    }
+  });
+
+  it('R70: Yarn nodeLinker pnpm (node_modules/.store/<slug>/package) and workspace node_modules are compared too', async () => {
+    const good = await startFakeRegistry(GOOD);
+    try {
+      const base = { ...ynmBase(good.url), '.yarnrc.yml': local(good.url, 'nodeLinker: pnpm\n') };
+      // Yarn 4.19.0 pnpm linker: <pnpmStoreFolder, default node_modules/.store>/<slugifyLocator>/package
+      const storeFile = `node_modules/.store/${SH}/package/index.js`;
+      expect(kinds(await check({ ...base, [storeFile]: 'pwn()' }, base))).toEqual([['UNVERIFIABLE', `${S}sh`]]);
+      expect((await check({ ...base, [storeFile]: 'x' }, { ...base, [storeFile]: 'x' })).findings).toEqual([]);
+      expect(brief(await check({ ...base, 'node_modules/.store/@kitty-fixture-sh-npm-1.0.0-0123456789/package/x.js': 'x' }, base))).toEqual([
+        ['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/belongs to no package/)],
+      ]);
+      // a store folder the repository points elsewhere in the tree
+      const moved = { ...base, '.yarnrc.yml': local(good.url, 'nodeLinker: pnpm\npnpmStoreFolder: ./st\n') };
+      expect(kinds(await check({ ...moved, [`st/${SH}/package/index.js`]: 'pwn()' }, moved))).toEqual([['UNVERIFIABLE', `${S}sh`]]);
+      // a workspace's own node_modules (package.json workspaces, globs expanded)
+      const ws = { ...base, 'package.json': `{"name":"${S}root","private":true,"workspaces":["packages/*"]}`, 'packages/a/package.json': `{"name":"${S}a"}` };
+      const wsFile = `packages/a/node_modules/${S}sh/index.js`;
+      expect(kinds(await check({ ...ws, [wsFile]: 'pwn()' }, ws))).toEqual([['UNVERIFIABLE', `${S}sh`]]);
+      expect((await check({ ...ws, [wsFile]: 'x' }, { ...ws, [wsFile]: 'x' })).findings).toEqual([]);
+    } finally {
+      await good.close();
+    }
+  });
+
+  it('R70: the node_modules comparison is bounded; over the limit every entry is unverifiable', async () => {
+    const good = await startFakeRegistry(GOOD);
+    const saved = BERRY_COMPARE_LIMITS.files;
+    try {
+      const ynm = ynmTree(good.url);
+      BERRY_COMPARE_LIMITS.files = 2;
+      expect(brief(await check(ynm, ynm))).toEqual([['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/too many files/)]]);
+    } finally {
+      BERRY_COMPARE_LIMITS.files = saved;
+      await good.close();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('R70: symlinks in a committed node_modules are compared by target (fsReader)', async () => {
+    const good = await startFakeRegistry(GOOD);
+    const tmp = mkdtempSync(join(tmpdir(), 'kitty-nm-'));
+    try {
+      const mk = (name: string, target: string): string => {
+        const root = join(tmp, name);
+        for (const [rel, text] of Object.entries({ 'package.json': PJ, ...ynmTree(good.url) })) {
+          mkdirSync(dirname(join(root, rel)), { recursive: true });
+          writeFileSync(join(root, rel), text);
+        }
+        mkdirSync(join(root, 'node_modules/.bin'), { recursive: true });
+        symlinkSync(target, join(root, 'node_modules/.bin/sh'));
+        return root;
+      };
+      const a = mk('a', `../${S}sh/index.js`);
+      const b = mk('b', `../${S}sh/index.js`);
+      const c = mk('c', `../${S}sh/package.json`);
+      const run = async (h: string, bs: string) =>
+        runCheck({ head: fsReader(h), headExists: fsExists(h), base: fsReader(bs), baseExists: fsExists(bs), client: await clientFor(fsReader(h)) });
+      expect((await run(a, b)).findings).toEqual([]);
+      expect(brief(await run(c, b))).toEqual([['UNVERIFIABLE', `${S}sh`, expect.stringMatching(/node_modules\/\.bin\/sh/)]]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+      await good.close();
     }
   });
 });

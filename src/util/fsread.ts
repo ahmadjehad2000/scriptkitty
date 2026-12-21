@@ -24,10 +24,16 @@ export type ListDir = (relDir: string) => Promise<DirEntry[] | undefined>;
 export type DigestFile = (relPath: string) => Promise<{ sha256: string; size: number } | undefined>;
 
 /**
- * Read a file of a tree; `list`, when the tree can be listed, names a directory's entries; `digest`, when the
- * tree can hash files, gives their raw bytes' SHA-256.
+ * R70: the target of a symbolic link, as written (never followed), or undefined when there is no symbolic link
+ * there. Same path rules as reading.
  */
-export type ReadFile = ((relPath: string) => Promise<string | undefined>) & { list?: ListDir; digest?: DigestFile };
+export type LinkTarget = (relPath: string) => Promise<string | undefined>;
+
+/**
+ * Read a file of a tree; `list`, when the tree can be listed, names a directory's entries; `digest`, when the
+ * tree can hash files, gives their raw bytes' SHA-256; `linkTarget`, when it can read links, a symlink's target.
+ */
+export type ReadFile = ((relPath: string) => Promise<string | undefined>) & { list?: ListDir; digest?: DigestFile; linkTarget?: LinkTarget };
 
 export const MAX_FILE_BYTES = 50 * 1024 * 1024;
 
@@ -144,5 +150,18 @@ export function fsReader(root: string, opts: { maxBytes?: number } = {}): ReadFi
     const b = await readBytes(relPath);
     return b === undefined ? undefined : { sha256: createHash('sha256').update(b).digest('hex'), size: b.length };
   };
-  return Object.assign(read, { list, digest });
+  const linkTarget: LinkTarget = async (relPath) => {
+    checkRel(relPath);
+    const parent = path.posix.dirname(relPath);
+    const dir = parent === '.' ? await rootReal : await resolveInside(rootAbs, rootReal, parent);
+    if (dir === undefined) return undefined;
+    try {
+      return await fs.readlink(path.join(dir, path.posix.basename(relPath)), 'utf8');
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EINVAL') return undefined;
+      throw new UsageError(`cannot read the link ${quoteClip(relPath)}: ${code ?? 'error'}`);
+    }
+  };
+  return Object.assign(read, { list, digest, linkTarget });
 }

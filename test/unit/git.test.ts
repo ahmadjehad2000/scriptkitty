@@ -220,3 +220,26 @@ describe('R67c: digest hashes the raw bytes (fsReader and gitReader alike)', () 
     }
   });
 });
+
+describe('R70: linkTarget gives a symlink\'s target (fsReader and gitReader alike)', () => {
+  it.skipIf(process.platform === 'win32')('the same target from the working tree and the ref; undefined for a file or nothing', async () => {
+    const { fsReader } = await import('../../src/util/fsread.js');
+    const dir = join(tmp, 'links');
+    mkdirSync(join(dir, 'node_modules', '.bin'), { recursive: true });
+    git(dir, 'init', '-q');
+    git(dir, 'config', 'user.name', 'kitty-fixture');
+    git(dir, 'config', 'user.email', 'kitty-fixture@example.invalid');
+    writeFileSync(join(dir, 'node_modules', 'f.js'), 'x');
+    symlinkSync('../f.js', join(dir, 'node_modules', '.bin', 'f'));
+    symlinkSync('/etc/passwd', join(dir, 'node_modules', '.bin', 'out'));
+    git(dir, 'add', '-f', '.');
+    git(dir, 'commit', '-q', '-m', 'links');
+    for (const r of [fsReader(dir), gitReader(dir, 'HEAD').read]) {
+      expect(await r.linkTarget!('node_modules/.bin/f')).toBe('../f.js');
+      expect(await r.linkTarget!('node_modules/.bin/out')).toBe('/etc/passwd');
+      expect(await r.linkTarget!('node_modules/f.js')).toBeUndefined();
+      expect(await r.linkTarget!('node_modules/none')).toBeUndefined();
+      await expect(r.linkTarget!('../x')).rejects.toBeInstanceOf(UsageError);
+    }
+  });
+});

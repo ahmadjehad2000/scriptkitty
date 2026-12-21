@@ -27,6 +27,7 @@ import { hasSri } from '../registry/integrity.js';
 import { pmInstallRedirect, pmRegistryFor, pmTarballUrl, sameRegistry, underRegistry, type MachineRegistryConfig, type RegistryOf } from '../registry/effective.js';
 import type { DirEntry, ReadFile } from '../util/fsread.js';
 import { quoteClip } from '../util/lines.js';
+import { parseJsonc } from '../util/jsonc.js';
 import { isObj, parseStrictYaml } from '../util/yamlstrict.js';
 import { VERSION } from '../version.js';
 import { diff } from './diff.js';
@@ -367,13 +368,51 @@ function berryComparer(head: ReadFile, base: ReadFile) {
     }
     return 'same';
   };
-  return { file, dir };
+  /** R70: two symlinks at the same path, by target. */
+  const link = async (rel: string): Promise<Compared> => {
+    if (head.linkTarget === undefined || base.linkTarget === undefined) return { cannot: 'a tree cannot read links' };
+    if (++used.files > BERRY_COMPARE_LIMITS.files) return { cannot: 'too many files to compare' };
+    try {
+      return (await head.linkTarget(rel)) === (await base.linkTarget(rel)) ? 'same' : 'differs';
+    } catch (e) {
+      if (!(e instanceof UsageError)) throw e;
+      return { cannot: e.message };
+    }
+  };
+  /** R70: one more directory entry walked; false once over BERRY_COMPARE_LIMITS.files. */
+  const tick = (): boolean => ++used.files <= BERRY_COMPARE_LIMITS.files;
+  return { file, dir, link, tick };
 }
 
 /** A committed zip's slug: its name without `-<cacheKey or checksum prefix>.zip` (Cache.getVersionFilename/getChecksumFilename). */
 const ZIP_NAME = /^(.+)-[A-Za-z0-9]+\.zip$/;
 /** An unplugged virtual instance (`<ident>-virtual-<hash>`): its hash depends on the dependency tree, not the lockfile. */
 const VIRTUAL_SLUG = /^(.+)-virtual-[0-9a-f]{10}$/;
+
+/**
+ * R67d: the entries a Yarn slug (a zip stem, an unplugged or store directory) belongs to: by each entry's
+ * berryCacheSlugs; a virtual instance `<ident>-virtual-<hash>` belongs to every entry of that ident.
+ */
+function berrySlugOwners(pkgs: ResolvedPackage[]): (slug: string | undefined) => ResolvedPackage[] {
+  const bySlug = new Map<string, ResolvedPackage[]>();
+  const byIdent = new Map<string, ResolvedPackage[]>();
+  const push = (m: Map<string, ResolvedPackage[]>, k: string, p: ResolvedPackage): void => {
+    const l = m.get(k);
+    if (l === undefined) m.set(k, [p]);
+    else if (!l.includes(p)) l.push(p);
+  };
+  for (const p of pkgs) {
+    for (const s of p.berryLocator === undefined ? [] : berryCacheSlugs(p.berryLocator)) push(bySlug, s, p);
+    push(byIdent, p.name.replace('/', '-'), p);
+  }
+  return (slug) => {
+    if (slug === undefined) return [];
+    const exact = bySlug.get(slug);
+    if (exact !== undefined) return exact;
+    const v = VIRTUAL_SLUG.exec(slug);
+    return (v !== null ? byIdent.get(v[1]!) : undefined) ?? [];
+  };
+}
 
 /**
  * R67/R67b/R67c/R67d (Yarn Berry, runCheck with a base only; base-less runs classify by the lockfile alone, so
@@ -401,25 +440,7 @@ async function applyBerryCache(
   const berry = new Set(lockfiles.filter((l) => l.adapter.pm === 'yarn-berry').map((l) => l.path));
   if (berry.size === 0) return pkgs;
   const subject = (p: ResolvedPackage): boolean => berry.has(p.lockfile) && p.source !== 'workspace' && p.source !== 'link';
-  const bySlug = new Map<string, ResolvedPackage[]>();
-  const byIdent = new Map<string, ResolvedPackage[]>();
-  const push = (m: Map<string, ResolvedPackage[]>, k: string, p: ResolvedPackage): void => {
-    const l = m.get(k);
-    if (l === undefined) m.set(k, [p]);
-    else if (!l.includes(p)) l.push(p);
-  };
-  for (const p of pkgs) {
-    if (!subject(p)) continue;
-    for (const s of p.berryLocator === undefined ? [] : berryCacheSlugs(p.berryLocator)) push(bySlug, s, p);
-    push(byIdent, p.name.replace('/', '-'), p);
-  }
-  const ownersOf = (slug: string | undefined): ResolvedPackage[] => {
-    if (slug === undefined) return [];
-    const exact = bySlug.get(slug);
-    if (exact !== undefined) return exact;
-    const v = VIRTUAL_SLUG.exec(slug);
-    return (v !== null ? byIdent.get(v[1]!) : undefined) ?? [];
-  };
+  const ownersOf = berrySlugOwners(pkgs.filter(subject));
 
   const cfg = await berryConfig(read);
   const baseCfg = await berryConfig(baseRead);
@@ -506,6 +527,8 @@ interface BerryConfig {
   /** checksumBehavior when set to anything but the default `throw`. */
   checksumBehavior?: string;
   unplugged: string;
+  /** R70: pnpmStoreFolder (the nodeLinker pnpm store, `<slug>/package`) when set to a folder outside node_modules. */
+  store?: string;
 }
 
 /**
@@ -558,6 +581,9 @@ async function berryConfig(read: ReadFile): Promise<BerryConfig | string> {
   const u = folder('pnpUnpluggedFolder', '.yarn/unplugged');
   if (u === false) return bad('pnpUnpluggedFolder');
   const out: BerryConfig = { caches: [...caches], unplugged: u ?? '.yarn/unplugged' };
+  const st = folder('pnpmStoreFolder', undefined);
+  if (st === false) return bad('pnpmStoreFolder');
+  if (st !== undefined && st !== 'node_modules' && !st.startsWith('node_modules/')) out.store = st;
   const cb = rc['checksumBehavior'];
   if (cb !== undefined && cb !== 'throw') out.checksumBehavior = typeof cb === 'string' ? cb : '(not a string)';
   return out;
@@ -567,6 +593,230 @@ async function berryConfig(read: ReadFile): Promise<BerryConfig | string> {
 export async function berryInstallFolders(read: ReadFile): Promise<{ caches: string[]; unplugged: string } | string> {
   const c = await berryConfig(read);
   return typeof c === 'string' ? c : { caches: c.caches, unplugged: c.unplugged };
+}
+
+/** R70: bound on the directories visited to find workspace folders; over it, every entry counts. */
+const WORKSPACE_DIRS_LIMIT = 10_000;
+
+/** A repo-relative join that never leaves the tree; undefined for an absolute or `..` path. */
+function joinRel(dir: string, rel: string): string | undefined {
+  if (rel.startsWith('/') || rel.includes('\\') || /^[A-Za-z]:/.test(rel)) return undefined;
+  const parts = [...dir.split('/'), ...rel.split('/')].filter((x) => x !== '' && x !== '.');
+  return parts.includes('..') ? undefined : parts.join('/');
+}
+
+/**
+ * R70: the folders whose node_modules a package manager reuses: each lockfile's folder and its workspaces
+ * (lockfile `workspace:` entries; package.json `workspaces`, pnpm-workspace.yaml `packages`, deno.json `workspace`,
+ * with every glob segment read as any folder, a superset), or why they cannot be told.
+ */
+async function packageDirs(read: ReadFile, lockfiles: { path: string }[], pkgs: ResolvedPackage[]): Promise<string[] | string> {
+  const out = new Set<string>();
+  let visited = 0;
+  const dirsUnder = async (dir: string, deep: boolean): Promise<string[] | string> => {
+    const found: string[] = [];
+    const stack = [dir];
+    while (stack.length > 0) {
+      const d = stack.pop()!;
+      const ents = await listNames(read, d);
+      if (ents === 'unknown') return `${quoteClip(d)} cannot be listed`;
+      for (const e of ents) {
+        if (e.kind !== 'dir' || e.name === 'node_modules' || e.name.startsWith('.')) continue;
+        if (++visited > WORKSPACE_DIRS_LIMIT) return 'too many folders to look for workspaces in';
+        const sub = d === '' ? e.name : `${d}/${e.name}`;
+        found.push(sub);
+        if (deep) stack.push(sub);
+      }
+    }
+    return found;
+  };
+  const expand = async (root: string, pattern: string): Promise<string | undefined> => {
+    if (pattern.startsWith('!')) return undefined;
+    if (joinRel('', pattern) === undefined) return undefined; // outside the tree: nothing committed here
+    let cur = [root];
+    for (const seg of pattern.split('/').filter((x) => x !== '' && x !== '.')) {
+      const next: string[] = [];
+      for (const c of cur) {
+        if (seg === '**') {
+          const all = await dirsUnder(c, true);
+          if (typeof all === 'string') return all;
+          next.push(c, ...all);
+        } else if (/[*?[\]{}()!+@]/.test(seg)) {
+          const all = await dirsUnder(c, false);
+          if (typeof all === 'string') return all;
+          next.push(...all);
+        } else next.push(c === '' ? seg : `${c}/${seg}`);
+      }
+      cur = next;
+    }
+    for (const c of cur) out.add(c);
+    return undefined;
+  };
+  const roots = new Set(lockfiles.map((l) => joinRel(path.posix.dirname(l.path), '') ?? ''));
+  for (const r of roots) out.add(r);
+  for (const p of pkgs) {
+    if (p.source !== 'workspace' || p.resolved?.startsWith('workspace:') !== true) continue;
+    const d = joinRel(joinRel(path.posix.dirname(p.lockfile), '') ?? '', p.resolved.slice('workspace:'.length));
+    if (d !== undefined) out.add(d);
+  }
+  const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+  for (const r of roots) {
+    const patterns: string[] = [];
+    const at = (f: string): string => (r === '' ? f : `${r}/${f}`);
+    const tryParse = async (f: string, parse: (t: string) => unknown): Promise<unknown> => {
+      const t = await read(at(f));
+      if (t === undefined) return undefined;
+      try {
+        return parse(t);
+      } catch {
+        return undefined; // the package manager refuses it too
+      }
+    };
+    const pj = await tryParse('package.json', (t) => JSON.parse(t));
+    if (isObj(pj)) patterns.push(...strings(pj['workspaces']), ...(isObj(pj['workspaces']) ? strings(pj['workspaces']['packages']) : []));
+    const ws = await tryParse('pnpm-workspace.yaml', (t) => parseStrictYaml(t));
+    if (isObj(ws)) patterns.push(...strings(ws['packages']));
+    for (const f of ['deno.json', 'deno.jsonc']) {
+      const d = await tryParse(f, parseJsonc);
+      if (isObj(d)) patterns.push(...strings(d['workspace']));
+    }
+    for (const pat of patterns) {
+      const why = await expand(r, pat);
+      if (why !== undefined) return why;
+    }
+  }
+  return [...out].filter((d) => !d.split('/').includes('node_modules'));
+}
+
+type Change = { path: string; why: Compared };
+
+/**
+ * R70: every path under `root` whose file, symlink target or presence differs between head and base (a folder
+ * only on one side counts by each file in it), within BERRY_COMPARE_LIMITS; a string when the walk is over them
+ * or a folder cannot be listed.
+ */
+async function treeChanges(cmp: ReturnType<typeof berryComparer>, head: ReadFile, base: ReadFile, root: string): Promise<Change[] | string> {
+  const out: Change[] = [];
+  const stack = [root];
+  while (stack.length > 0) {
+    const d = stack.pop()!;
+    const h = await listNames(head, d);
+    const b = await listNames(base, d);
+    if (h === 'unknown' || b === 'unknown') return `cannot list ${quoteClip(d)}`;
+    const kinds = new Map<string, [DirEntry['kind'] | undefined, DirEntry['kind'] | undefined]>();
+    for (const e of h) kinds.set(e.name, [e.kind, undefined]);
+    for (const e of b) kinds.set(e.name, [kinds.get(e.name)?.[0], e.kind]);
+    for (const [name, [hk, bk]] of kinds) {
+      if (!cmp.tick()) return 'too many files to compare';
+      const p = `${d}/${name}`;
+      if (hk === 'dir' || bk === 'dir') {
+        stack.push(p);
+        if ((hk ?? 'dir') !== 'dir' || (bk ?? 'dir') !== 'dir') out.push({ path: p, why: 'differs' });
+        continue;
+      }
+      const why: Compared = hk !== bk ? 'differs' : hk === 'file' ? await cmp.file(p) : await cmp.link(p);
+      if (why !== 'same') out.push({ path: p, why });
+    }
+  }
+  return out;
+}
+
+/**
+ * R70: the package a changed path under a committed node_modules (or a Yarn pnpm store) belongs to: the name after
+ * the deepest `node_modules/` (`@scope/name` for a scope); under `.pnpm/` or `.bun/`, the name of the
+ * `<name>@<version>` folder (`+` for the scope's `/`); under `.store/`, the Yarn slug of the folder. Undefined for
+ * state files and anything else no package owns (`.yarn-state.yml`, `.modules.yaml`, `.bin`, `.package-lock.json`...).
+ */
+function nodeModulesOwner(p: string): { name: string } | { slug: string } | undefined {
+  const segs = p.split('/');
+  const i = segs.lastIndexOf('node_modules');
+  const a = segs[i + 1];
+  const b = segs[i + 2];
+  if (i < 0 || a === undefined) return undefined;
+  if (a.startsWith('@')) return b === undefined ? undefined : { name: `${a}/${b}` };
+  if (!a.startsWith('.')) return { name: a };
+  if (b === undefined) return undefined;
+  if (a === '.pnpm' || a === '.bun') {
+    const at = b.indexOf('@', 1);
+    return at < 0 ? undefined : { name: b.slice(0, at).replace('+', '/') };
+  }
+  return a === '.store' ? { slug: b } : undefined;
+}
+
+/**
+ * R70 (PM-generic; runCheck with a base only, like R67b): every package manager except npm (npm ci deletes it)
+ * reuses a committed node_modules as it is, so a PR that changes one changes what is installed. Each package
+ * folder's node_modules (packageDirs) that the head has is compared with the base's, drift-only (R67c): an added,
+ * changed or removed file or symlink flags the entries of the non-npm package managers that it belongs to
+ * (nodeModulesOwner), as UNVERIFIABLE and unpinnable; one that belongs to no entry flags them all. A Yarn
+ * pnpmStoreFolder set outside node_modules is compared the same way (`<slug>/package`). Bounded by
+ * BERRY_COMPARE_LIMITS; over them, or when a folder cannot be listed, every such entry is flagged.
+ */
+async function applyCommittedNodeModules(
+  pkgs: ResolvedPackage[],
+  lockfiles: { path: string; adapter: LockfileAdapter }[],
+  read: ReadFile,
+  baseRead: ReadFile,
+): Promise<ResolvedPackage[]> {
+  const pmLocks = lockfiles.filter((l) => l.adapter.pm !== 'npm');
+  if (pmLocks.length === 0) return pkgs;
+  const covered = new Set(pmLocks.map((l) => l.path));
+  const mine = pkgs.filter((p) => covered.has(p.lockfile));
+  const byName = new Map<string, ResolvedPackage[]>();
+  for (const p of mine) byName.set(p.name, [...(byName.get(p.name) ?? []), p]);
+  const berry = new Set(pmLocks.filter((l) => l.adapter.pm === 'yarn-berry').map((l) => l.path));
+  const bySlug = berrySlugOwners(mine.filter((p) => berry.has(p.lockfile)));
+  const cmp = berryComparer(read, baseRead);
+  const notes = new Map<ResolvedPackage, string>();
+  let all: string | undefined;
+  const flag = (owners: ResolvedPackage[], what: string): void => {
+    if (owners.length === 0) all ??= `${what}, and it belongs to no package scriptkitty can name`;
+    for (const o of owners) if (!notes.has(o)) notes.set(o, `${what}: the package manager reuses the committed node_modules as it is`);
+  };
+  const describe = (c: Change): string =>
+    c.why === 'differs'
+      ? `committed ${quoteClip(c.path)} differs from the base (new, changed or removed)`
+      : c.why === 'same'
+        ? ''
+        : `cannot compare the committed ${quoteClip(c.path)} with the base (${c.why.cannot})`;
+  const trees: { root: string; owner: (rel: string) => ReturnType<typeof nodeModulesOwner> }[] = [];
+  const dirs = await packageDirs(read, pmLocks, mine);
+  if (typeof dirs === 'string') all = `cannot tell which committed node_modules the package manager reuses (${dirs})`;
+  else for (const d of dirs) trees.push({ root: d === '' ? 'node_modules' : `${d}/node_modules`, owner: nodeModulesOwner });
+  if (berry.size > 0) {
+    const cfg = await berryConfig(read);
+    if (typeof cfg !== 'string' && cfg.store !== undefined) {
+      const store = cfg.store;
+      trees.push({ root: store, owner: (p) => ({ slug: p.slice(store.length + 1).split('/')[0]! }) });
+    }
+  }
+  for (const t of trees) {
+    if (all !== undefined) break;
+    const here = await listNames(read, t.root);
+    if (here === 'unknown') all = `cannot tell what is committed in ${quoteClip(t.root)} (it cannot be listed)`;
+    if (here === 'unknown' || here.length === 0) continue; // none in the head: the package manager installs afresh
+    const changes = await treeChanges(cmp, read, baseRead, t.root);
+    if (typeof changes === 'string') {
+      all = `cannot compare the committed ${quoteClip(t.root)} with the base (${changes})`;
+      break;
+    }
+    for (const c of changes) {
+      const o = t.owner(c.path);
+      const owners = o === undefined ? [] : 'name' in o ? (byName.get(o.name) ?? []) : bySlug(o.slug);
+      flag(owners, describe(c));
+    }
+  }
+  return pkgs.map((pkg) => {
+    if (!covered.has(pkg.lockfile) || pkg.source === 'workspace' || pkg.source === 'link' || pkg.unpinnable !== undefined) return pkg;
+    const note = all !== undefined ? `${all}: the package manager may install any entry from the committed node_modules` : notes.get(pkg);
+    if (note === undefined) return pkg;
+    const out: ResolvedPackage = { ...pkg, unpinnable: note, registryNote: pkg.registryNote === undefined ? note : `${pkg.registryNote}; ${note}` };
+    if (pkg.source === 'registry') {
+      out.source = 'tarball';
+      out.resolved = pkg.resolved ?? pkg.berryLocator ?? `${pkg.name}@${pkg.version}`;
+    }
+    return out;
+  });
 }
 
 const pmsOf = (ls: { adapter: LockfileAdapter }[]): PmId[] => [...new Set(ls.map((l) => l.adapter.pm))];
@@ -677,6 +927,8 @@ export async function runCheck(o: CheckOptions): Promise<Report> {
   // R67b: Berry's committed-artifact rules need a base; without one the lockfile alone decides (as for approve
   // and init, so their pins match)
   if (o.base !== undefined) h.pkgs = await applyBerryCache(h.pkgs, h.lockfiles, o.head, o.base);
+  // R70: so do committed node_modules trees, for every package manager but npm
+  if (o.base !== undefined) h.pkgs = await applyCommittedNodeModules(h.pkgs, h.lockfiles, o.head, o.base);
   const deepFor = approvedDeep(o.deep === true, h.pins, approvals);
   const analyzed = await analyzeHead(h.pkgs, o.client, deepFor);
   const base = basePkgs === undefined ? undefined : await analyzeBase(basePkgs, analyzed, h.pins, o.client, deepFor);

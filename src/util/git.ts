@@ -12,7 +12,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { UsageError } from '../core/model.js';
-import { checkRel, MAX_FILE_BYTES, type DigestFile, type DirEntry, type ReadFile } from './fsread.js';
+import { checkRel, MAX_FILE_BYTES, type DigestFile, type DirEntry, type LinkTarget, type ReadFile } from './fsread.js';
 import { quoteClip } from './lines.js';
 
 export interface GitReader {
@@ -127,8 +127,18 @@ export function gitReader(cwd: string, ref: string): GitReader {
     return b === undefined ? undefined : { sha256: createHash('sha256').update(b).digest('hex'), size: b.length };
   };
 
+  const linkTarget: LinkTarget = async (rel) => {
+    const e = await entry(rel);
+    if (e === undefined || e.type !== 'blob' || e.mode !== '120000') return undefined;
+    if (!OID_RE.test(e.oid)) throw new UsageError(`cannot read ${quoteClip(rel)} at base ref: unexpected git output`);
+    if (!(e.size <= MAX_FILE_BYTES)) throw new UsageError(`file too large: ${quoteClip(rel)}`);
+    const r = await git(cwd, ['cat-file', 'blob', e.oid]);
+    if (r.code !== 0) throw new UsageError(`cannot read ${quoteClip(rel)} at base ref: ${firstLine(r.stderr)}`);
+    return r.stdout.toString('utf8');
+  };
+
   return {
-    read: Object.assign(read, { list, digest }),
+    read: Object.assign(read, { list, digest, linkTarget }),
     async exists(rel) {
       // A symlink is not a file read() would return, so it does not exist either.
       const e = await entry(rel);

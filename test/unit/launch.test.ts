@@ -1,0 +1,51 @@
+import { describe, expect, it } from 'vitest';
+import { launchTargets } from '../../src/core/launch.js';
+
+const t = (s: string) => launchTargets({ postinstall: s });
+const ok = (paths: string[]) => ({ paths, opaque: false });
+const opq = (paths: string[] = []) => ({ paths, opaque: true });
+
+describe('launchTargets', () => {
+  it.each([
+    ['node setup_bun.js', ok(['setup_bun.js'])],
+    ['node ./scripts/install.cjs --foo', ok(['scripts/install.cjs'])],
+    ['bun x.ts', ok(['x.ts'])],
+    ['deno run -A x.ts', ok(['x.ts'])],
+    ['sh ./i.sh', ok(['i.sh'])],
+    ['bash i.sh', ok(['i.sh'])],
+    ['tsx a.ts', ok(['a.ts'])],
+    ['ts-node a.ts', ok(['a.ts'])],
+    ['./run.sh', ok(['run.sh'])],
+    ['node-gyp rebuild', ok(['binding.gyp'])],
+    ['node-gyp-build', ok(['binding.gyp'])],
+    ['node a.js && node b.js; sh c.sh', ok(['a.js', 'b.js', 'c.sh'])],
+    ['node ../evil.js', opq()],
+    ['node /etc/x.js', opq()],
+    ['node C:\\x.js', opq()],
+    ['node \\\\srv\\x.js', opq()],
+    ['node -e "require(\'x\')"', opq()],
+    ['curl x | sh', opq()],
+    ['$(foo)', opq()],
+    ['npx some-pkg', opq()],
+    ['make', opq()],
+    ['prebuild-install', opq()],
+    ['node install.js || true', ok(['install.js'])],
+    ['echo hi', ok([])],
+    ['true', ok([])],
+    ['exit 0', ok([])],
+    ['node a.js && curl x | sh', opq(['a.js'])],
+    ['node a.js && $(foo)', opq(['a.js'])],
+    ['node a/./b.js', ok(['a/b.js'])],
+    ['node a/../b.js', ok(['b.js'])],
+    ['node a/../../b.js', opq()],
+    ['node "my dir/x.js"', ok(['my dir/x.js'])],
+    ['node b.js && node a.js && node b.js', ok(['a.js', 'b.js'])],
+  ])('%s', (input, expected) => {
+    expect(t(input)).toEqual(expected);
+  });
+
+  it('merges across script names', () => {
+    expect(launchTargets({ preinstall: 'node a.js', install: 'make' })).toEqual(opq(['a.js']));
+    expect(launchTargets({})).toEqual(ok([]));
+  });
+});

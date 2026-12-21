@@ -74,6 +74,17 @@ describe('computeFingerprint', () => {
   it('changes with opaque flag alone', () => {
     expect(computeFingerprint({}, {}, true).digest).not.toBe(computeFingerprint({}, {}, false).digest);
   });
+  it('does not drop a launched file named __proto__', () => {
+    const a = computeFingerprint({}, Object.fromEntries([['__proto__', utf8('1')]]), false);
+    const b = computeFingerprint({}, Object.fromEntries([['__proto__', utf8('2')]]), false);
+    expect(Object.keys(a.launched)).toEqual(['__proto__']);
+    expect(a.digest).not.toBe(b.digest);
+  });
+  it('throws when two keys normalize to the same path', () => {
+    expect(() => computeFingerprint({}, { 'a\\x.js': utf8('1'), 'a/x.js': utf8('2') }, false)).toThrow(
+      'duplicate launched path after normalization: a/x.js',
+    );
+  });
   it('has a stable golden digest', () => {
     const fp = computeFingerprint({ postinstall: 'node setup.js' }, { 'setup.js': utf8('x') }, false);
     expect(fp.hashVersion).toBe(1);

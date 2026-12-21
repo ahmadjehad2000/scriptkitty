@@ -22,14 +22,16 @@ export function computeFingerprint(
   files: Record<string, Uint8Array | undefined>,
   opaque: boolean,
 ): ScriptFingerprint {
-  const normScripts: Partial<Record<ScriptName, string>> = {};
+  const normScripts: Partial<Record<ScriptName, string>> = Object.create(null);
   for (const name of SCRIPT_NAMES) {
     const text = scripts[name];
     if (text !== undefined) normScripts[name] = normalizeEol(text);
   }
-  const launched: Record<string, string> = {};
+  const launched: Record<string, string> = Object.create(null);
   for (const [path, bytes] of Object.entries(files)) {
-    launched[path.replace(/\\/g, '/')] = bytes === undefined ? 'missing' : sha256Hex(bytes);
+    const key = path.replace(/\\/g, '/');
+    if (key in launched) throw new Error(`duplicate launched path after normalization: ${key}`);
+    launched[key] = bytes === undefined ? 'missing' : sha256Hex(bytes);
   }
   const digest = sha256Hex(canonicalJson({ v: 1, scripts: normScripts, launched, opaque }));
   return { hashVersion: 1, scripts: normScripts, launched, opaque, digest };

@@ -124,13 +124,45 @@ describe('release.yml', () => {
   it('builds from the tag commit: checks out github.sha and requires tag = v<package.json version> = v<VERSION>', () => {
     const co = uses(build!, 'actions/checkout');
     expect(co).toHaveLength(1);
-    expect(co[0]!.with).toEqual({ ref: '${{ github.sha }}', 'persist-credentials': false });
+    expect(co[0]!.with).toEqual({ ref: '${{ github.sha }}', 'fetch-depth': 0, 'persist-credentials': false });
     for (const other of [attest!, ghRelease!, publish!]) expect(uses(other, 'actions/checkout')).toEqual([]);
     const r = runs(build!);
     expect(r).toContain('test "$REF_TYPE" = tag');
     expect(r).toContain('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"');
     expect(r).toContain('require("./package.json").version');
     expect(r).toContain('src/version.ts');
+  });
+
+  it('build fails closed unless the tagged commit is an ancestor of origin/main (fetched explicitly), before any other work', () => {
+    const i = build!.steps.findIndex((s) => s.name === 'The tagged commit is on main');
+    expect(i).toBeGreaterThan(0);
+    const step = build!.steps[i]!;
+    // the tag reaches the shell only through env:, never as ${{ }} inside run:
+    expect(step.env).toEqual({ TAG: '${{ github.ref_name }}' });
+    expect(step.run).not.toContain('${{');
+    expect(step.run).toContain('set -euo pipefail');
+    expect(step.run).toContain('git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main');
+    expect(step.run).toContain('if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then');
+    expect(step.run).toMatch(/exit 1\n\s*fi/);
+    expect(i).toBeLessThan(build!.steps.findIndex((s) => s.run === 'npm ci --ignore-scripts'));
+  });
+
+  it('release.yml points maintainers at docs/release.md, which records the settings it depends on', () => {
+    expect(text.split('\n')[0]).toBe('# Maintainers: read docs/release.md first. Without its repository and npm settings the publish job runs unprotected.');
+    const doc = read('docs/release.md');
+    for (const s of [
+      'Environment `release`',
+      'Required reviewers',
+      'Deployment branches and tags',
+      'tag ruleset',
+      'v*',
+      'trusted publisher',
+      '`release.yml`',
+      'first publish',
+      'gh attestation verify',
+      'SHA256SUMS',
+      'runs unprotected',
+    ]) expect(doc, s).toContain(s);
   });
 
   it('build: no install scripts, tests with real Bun, every binary from a SHA-256-pinned official Bun archive', () => {

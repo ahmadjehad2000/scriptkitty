@@ -1,3 +1,4 @@
+# Maintainers: read docs/release.md first. Without its repository and npm settings the publish job runs unprotected.
 name: release
 
 # A pushed tag v<version> releases that commit, and only that commit:
@@ -32,6 +33,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -46,6 +48,18 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "v$(node -p 'require("./package.json").version')" = "$TAG"
           test "v$(sed -n "s/^export const VERSION = '\(.*\)';\$/\1/p" src/version.ts)" = "$TAG"
+      # Defence in depth for the tag ruleset (docs/release.md): a v* tag on a commit that was never merged, e.g. on a
+      # feature branch, stops here. It does not stop someone who can push to main.
+      - name: The tagged commit is on main
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "release: tag $TAG points at $GITHUB_SHA, which is not on main. Tag a commit that is merged into main." >&2
+            exit 1
+          fi
       - run: npm ci --ignore-scripts
       # Bun runs the build and compiles every target from these executables (--compile-executable-path), so the
       # binaries depend only on pinned inputs. Sums: SHASUMS256.txt of the bun-v1.4.4 release.
@@ -91,7 +105,9 @@ jobs:
           f="scriptkitty-$(node -p 'require("./package.json").version').tgz"
           test -f "out/$f"
           echo "tarball=$f" >> "$GITHUB_OUTPUT"
-          echo "sha256=$(sha256sum "out/$f" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          sum="$(sha256sum "out/$f" | cut -d ' ' -f 1)"
+          echo "npm tarball $f sha256 $sum"
+          echo "sha256=$sum" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release

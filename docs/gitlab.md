@@ -1,9 +1,10 @@
 # GitLab CI
 
 The template [`ci/gitlab/scriptkitty.gitlab-ci.yml`](../ci/gitlab/scriptkitty.gitlab-ci.yml) adds one job,
-`scriptkitty`, to merge request pipelines. It compares the merge request against its base and shows new or
-changed install scripts in the merge request's **Code Quality** widget. Optionally it also posts a merge request
-note.
+`scriptkitty`, to merge request pipelines and to default-branch pipelines. In a merge request pipeline it compares
+the merge request against its base, prints the findings to the job log and shows new or changed install scripts in
+the merge request's **Code Quality** widget. Optionally it also posts a merge request note. On the default branch
+it writes the Code Quality base report that the widget compares against.
 
 The job never installs packages or runs package code. scriptkitty reads lockfiles and git, and fetches registry
 tarballs to fingerprint their install scripts.
@@ -15,7 +16,9 @@ result alone is not a tamper-proof merge gate.
 
 1. Get the expected SHA-256 of `scriptkitty-linux-x64` for the version you pin. See
    [Getting SCRIPTKITTY_SHA256](#getting-scriptkitty_sha256).
-2. Include the template and set the version and digest in your `.gitlab-ci.yml`. Copying the file into your
+2. Make sure the project runs merge request pipelines. See
+   [Requires merge request pipelines](#requires-merge-request-pipelines).
+3. Include the template and set the version and digest in your `.gitlab-ci.yml`. Copying the file into your
    repository and using `include: local` is the safest choice. A `remote` include should name a commit SHA, never
    a branch:
 
@@ -31,15 +34,63 @@ result alone is not a tamper-proof merge gate.
 
    GitLab merges your `scriptkitty:` block into the included job. The digest is not a secret, so keeping it in the
    file next to the version means the two are reviewed and changed together.
-3. Protect the pin file with a code owner, for example this line in `CODEOWNERS`:
+4. Protect the pin file with a code owner, for example this line in `CODEOWNERS`:
    `/scriptkitty.lock.json @your-group/security-reviewers`. Then turn on "Require approval from code owners" for
    the target branch.
-4. Run `scriptkitty init` locally and commit `scriptkitty.lock.json`.
+5. Run `scriptkitty init` locally and commit `scriptkitty.lock.json`.
+
+## Requires merge request pipelines
+
+The job runs in the `.pre` stage, so it comes before any install job. GitLab does not create a pipeline whose only
+jobs are in `.pre` or `.post`. In a project that runs only branch pipelines (GitLab's default), a merge request
+pipeline would contain nothing but `scriptkitty`, so it is never created and the job silently never runs. The same
+applies to the default branch: some other job must run there too.
+
+So the project needs merge request pipelines, with at least one job besides `scriptkitty` in them. The usual
+`workflow: rules` runs merge request pipelines, and runs branch pipelines only when the branch has no open merge
+request. That also avoids a duplicate branch pipeline next to every merge request pipeline:
+
+```yaml
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+```
+
+Your other jobs must also be allowed to run in merge request pipelines. A job whose `rules:` or `only:` names only
+branches does not run in them. After the first merge request, check the pipeline list. You should see a pipeline
+labelled "merge request" that contains `scriptkitty`.
+
+## Where the findings appear
+
+- **The job log.** The merge request path always prints the text report (`check --format text`) to the log,
+  sanitized like every other CLI output. No token or base report is needed. The default-branch path prints its
+  report too.
+- **The Code Quality widget** on the merge request. GitLab compares the merge request's report with the report from
+  the latest pipeline of the target branch, and shows the difference. Without a target-branch report, the widget
+  may show nothing. That is why the job also runs on the default branch. There it runs `check` **without `--base`**
+  and with no `--fail-on` and no note, writes only `gl-code-quality-report.json`, and is always `allow_failure: true`.
+  - Install scripts that already existed and are not approved are `PENDING` in both reports, so they match.
+  - What the merge request adds or changes (`NEW_SCRIPTED`, `CHANGED_APPROVED`, …) appears as new.
+  - Merge requests that target a branch other than the default branch have no base report.
+- **The merge request note**, only if you opt into a token. See [Tokens](#tokens-the-default-is-none).
+
+The widget's behaviour without a base report, and with this base report, is not verified on a live GitLab
+instance. Treat the job log as the source that always works.
 
 ## What the job does
 
 - **Stage `.pre`**, so it runs before any job that installs dependencies.
-- **Only in merge request pipelines** (`$CI_PIPELINE_SOURCE == "merge_request_event"`).
+- **In merge request pipelines** (`$CI_PIPELINE_SOURCE == "merge_request_event"`), and **on the default branch**
+  (`$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH`) to write the Code Quality base report. See
+  [Where the findings appear](#where-the-findings-appear).
+- **It inherits nothing from `default:`.** It sets `inherit: default: false`, `before_script: []`,
+  `after_script: []` and `cache: []`. A project-wide `before_script: [npm ci]` would otherwise run in this job and
+  execute exactly the install scripts it reports. A restored `node_modules/` cache would change what it reads.
+  Runner `tags` from `default:` are not inherited either. Add them in your `scriptkitty:` block if your runners
+  need them.
 - **`GIT_DEPTH: 0`**, so the base commit `$CI_MERGE_REQUEST_DIFF_BASE_SHA` is in the clone. scriptkitty reads the
   base's lockfile, approvals and registry configuration (`.npmrc`, `.yarnrc.yml`) from that commit. It never
   takes the registry configuration from the merge request.
@@ -58,6 +109,7 @@ result alone is not a tamper-proof merge gate.
 - `check --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --format gitlab` writes `gl-code-quality-report.json`, which
   `artifacts:reports:codequality` uploads (glob `.scriptkitty.*/gl-code-quality-report.json`).
 - `check ... --format json` writes `scriptkitty-report.json`, which is kept as a plain artifact for 30 days.
+- `check ... --format text` prints the findings to the job log. Its exit code is ignored.
 - `gitlab-note --report …` posts the merge request note when `SCRIPTKITTY_GITLAB_TOKEN` is set. Otherwise it
   prints `skipping MR note` and exits 0. If posting fails, the job logs a warning. A failed note does not change
   the job's result.
@@ -128,8 +180,9 @@ project, because they can edit the pipeline that reads it. Masking only hides th
 variables are not available to pipelines on unprotected branches, which is where merge requests usually come from.
 So a note token has to be readable by exactly those pipelines.
 
-So the template needs **no token by default**. The **Code Quality widget** shows the findings in the merge
-request without any credentials.
+So the template needs **no token by default**. The job log and the **Code Quality widget** show the findings
+without any credentials. The widget needs the default-branch base report; see
+[Where the findings appear](#where-the-findings-appear).
 
 If you still want the merge request note:
 
@@ -175,5 +228,13 @@ covered by `test/unit/gitlab-template.test.ts`. That test parses the YAML and ch
 variable expansion is quoted. It also runs the script itself against a fake `curl` and a fake scriptkitty binary.
 The cases are: a correct digest, a wrong digest, an empty or malformed digest, `SCRIPTKITTY_FAIL_ON`
 pass-through, and planted `.scriptkitty.*` symlinks. The note client is tested against a mocked GitLab API in
-`test/unit/gitlab.test.ts`. The template was also checked once by hand with `gitlab-ci-local` 4.76.1 (`--preview`,
-`--list`). That covered GitLab's CI schema and the `allow_failure` rules. This check is not part of CI.
+`test/unit/gitlab.test.ts`. The template was also checked by hand with `gitlab-ci-local` 4.76.1 (`--preview`, `--list`, and a run with
+`--force-shell-executor` against the same fakes). That covered GitLab's CI schema, the `allow_failure` rules and
+the default-branch rule. It also showed that a hostile `default: before_script` runs in other jobs but not in
+`scriptkitty`. This check is not part of CI.
+
+Not verified on a live GitLab:
+- that a glob works in `artifacts:reports:codequality`;
+- that `rules:if` sees `SCRIPTKITTY_FAIL_ON` set in the top-level `variables:` or the project settings;
+- that a `.pre`-only pipeline is not created, which GitLab documents;
+- how the Code Quality widget behaves with and without the default-branch base report.

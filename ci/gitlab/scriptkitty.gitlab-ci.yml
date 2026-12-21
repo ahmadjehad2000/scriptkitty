@@ -11,8 +11,19 @@
 # SCRIPTKITTY_GITLAB_TOKEN (posts a merge request note; read the trust model in docs/gitlab.md first).
 # The job never installs packages or runs package code. A merge request pipeline runs the merge request's own
 # .gitlab-ci.yml, so this job's result is not a tamper-proof merge gate on its own.
+#
+# Needs merge request pipelines: GitLab does not create a pipeline whose only jobs are in .pre/.post, so the
+# project must run merge request pipelines with at least one other job (workflow: rules snippet in docs/gitlab.md).
+# On the default branch the job writes the Code Quality base report the merge request widget compares against.
+# It inherits nothing from `default:` (no before_script, after_script or cache: an `npm ci` there would run the
+# very install scripts this job reports).
 scriptkitty:
   stage: .pre
+  inherit:
+    default: false
+  before_script: []
+  after_script: []
+  cache: []
   image: buildpack-deps:bookworm-scm@sha256:f72a59dae9cb6862c944362ab93ec2d99cda8d2b8dbbabfb4b0b8a2ae832ebae
   variables:
     GIT_DEPTH: "0"
@@ -21,6 +32,8 @@ scriptkitty:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $SCRIPTKITTY_FAIL_ON
       allow_failure: false
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      allow_failure: true
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       allow_failure: true
   script:
     - |
@@ -51,12 +64,21 @@ scriptkitty:
       # Paths the checkout planted where the artifact globs look are removed (a symlink itself, not its target).
       rm -rf -- "$CI_PROJECT_DIR"/.scriptkitty.*
       OUT="$(mktemp -d "$CI_PROJECT_DIR/.scriptkitty.XXXXXX")"
+      status=0
+      if [ "${CI_PIPELINE_SOURCE:-}" != "merge_request_event" ]; then
+        # Default branch: the base report the merge request Code Quality widget compares against. No --base, no
+        # --fail-on, no note. The text report goes to the job log.
+        "$SK" check --format gitlab --output "$OUT/gl-code-quality-report.json" || status="$?"
+        "$SK" check --format text || :
+        exit "$status"
+      fi
       set --
       if [ -n "${SCRIPTKITTY_FAIL_ON:-}" ]; then set -- "--fail-on=$SCRIPTKITTY_FAIL_ON"; fi
-      status=0
       "$SK" check --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --format gitlab --output "$OUT/gl-code-quality-report.json" "$@" || status="$?"
       json=0
       "$SK" check --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --format json --output "$OUT/scriptkitty-report.json" || json="$?"
+      # The findings in the job log, so they are visible without a token or a Code Quality base report.
+      "$SK" check --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --format text || :
       if [ -f "$OUT/scriptkitty-report.json" ]; then
         "$SK" gitlab-note --report "$OUT/scriptkitty-report.json" || echo "scriptkitty: the merge request note was not posted (see above)." >&2
       fi

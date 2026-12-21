@@ -21,13 +21,42 @@ describe('template shape', () => {
     expect(Object.keys(doc)).toEqual(['scriptkitty']);
   });
 
-  it('runs in .pre, only in merge request pipelines, allowed to fail unless SCRIPTKITTY_FAIL_ON is set', () => {
+  it('runs in .pre in merge request pipelines (allowed to fail unless SCRIPTKITTY_FAIL_ON is set) and on the default branch (always allowed to fail)', () => {
     expect(job['stage']).toBe('.pre');
     expect(job['rules']).toEqual([
       { if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $SCRIPTKITTY_FAIL_ON', allow_failure: false },
       { if: '$CI_PIPELINE_SOURCE == "merge_request_event"', allow_failure: true },
+      { if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH', allow_failure: true },
     ]);
     expect(job['allow_failure']).toBeUndefined();
+  });
+
+  it('R96/I1: inherits nothing from default: and sets before_script, after_script and cache to empty', () => {
+    expect(job['inherit']).toEqual({ default: false });
+    expect(job['before_script']).toEqual([]);
+    expect(job['after_script']).toEqual([]);
+    expect(job['cache']).toEqual([]);
+  });
+
+  it('R96/I1: merged into a project with a hostile default:/top-level before_script, after_script and cache, it keeps none of them', () => {
+    const project = {
+      ...doc,
+      default: { before_script: ['npm ci'], after_script: ['npm run postci'], cache: { paths: ['node_modules/'] }, image: 'node:22' },
+      before_script: ['npm ci'],
+      // The user's own block, merged into the included job as the docs show.
+      scriptkitty: { variables: { SCRIPTKITTY_SHA256: 'a'.repeat(64) } },
+      build: { stage: 'build', script: ['echo build'] },
+    };
+    const merged = effectiveJob(project, 'scriptkitty');
+    expect(merged['before_script']).toEqual([]);
+    expect(merged['after_script']).toEqual([]);
+    expect(merged['cache']).toEqual([]);
+    expect(String(merged['image'])).toMatch(/^buildpack-deps:bookworm-scm@sha256:[0-9a-f]{64}$/);
+    expect(merged['script']).toEqual(job['script']);
+    expect((merged['variables'] as Record<string, string>)['SCRIPTKITTY_VERSION']).toBe('0.1.0');
+    // The model does apply defaults to a job that does not opt out.
+    expect(effectiveJob(project, 'build')['before_script']).toEqual(['npm ci']);
+    expect(effectiveJob(project, 'build')['cache']).toEqual({ paths: ['node_modules/'] });
   });
 
   it('pins the version, fetches full history, and does not default SCRIPTKITTY_SHA256 (it would shadow a global value)', () => {
@@ -65,6 +94,36 @@ describe('template shape', () => {
     expect(unquotedExpansions('echo $X "$(a $Y)" "${Z}"')).toEqual(['$X', '$Y']);
   });
 });
+
+/** Keywords `default:` (and their legacy top-level forms) give to every job (GitLab CI reference, `default`). */
+const DEFAULT_KEYS = ['after_script', 'artifacts', 'before_script', 'cache', 'hooks', 'id_tokens', 'image', 'interruptible', 'retry', 'services', 'tags', 'timeout'];
+const LEGACY_TOP = ['after_script', 'before_script', 'cache', 'image', 'services'];
+
+/**
+ * A model of GitLab's job resolution for these keys: the included job and a same-named local block are deep-merged
+ * (local wins); then each default keyword the job does not set is taken from `default:` (or its legacy top-level
+ * form), unless `inherit: default` is false or a list that leaves the keyword out.
+ */
+function effectiveJob(project: Record<string, unknown>, name: string): Record<string, unknown> {
+  const isMap = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);
+  const deepMerge = (a: Record<string, unknown>, b: Record<string, unknown>): Record<string, unknown> => {
+    const out = { ...a };
+    for (const [k, v] of Object.entries(b)) out[k] = isMap(out[k]) && isMap(v) ? deepMerge(out[k] as Record<string, unknown>, v) : v;
+    return out;
+  };
+  const included = name === 'scriptkitty' ? job : {};
+  const j = deepMerge(included, (project[name] as Record<string, unknown>) ?? {});
+  const defaults: Record<string, unknown> = {};
+  for (const k of LEGACY_TOP) if (k in project) defaults[k] = project[k];
+  Object.assign(defaults, (project['default'] as Record<string, unknown>) ?? {});
+  const inherit = isMap(j['inherit']) ? j['inherit']['default'] : undefined;
+  for (const k of DEFAULT_KEYS) {
+    if (k in j || !(k in defaults)) continue;
+    if (inherit === false || (Array.isArray(inherit) && !inherit.includes(k))) continue;
+    j[k] = defaults[k];
+  }
+  return j;
+}
 
 /** `$…` occurrences outside double quotes (single-quoted text has no expansions). Handles `$(…)` nesting. */
 function unquotedExpansions(sh: string): string[] {
@@ -126,12 +185,13 @@ describe.skipIf(process.platform === 'win32')('template script, run against a fa
   const FAKE_BINARY = [
     '#!/bin/sh',
     'printf "%s|%s\\n" "$(pwd)" "$*" >> "$FAKE_LOG/sk.log"',
-    'out=""; failon=""',
+    'out=""; failon=""; text=""',
     'while [ "$#" -gt 0 ]; do',
-    '  case "$1" in --output) out="$2" ;; --fail-on=*) failon=1 ;; esac',
+    '  case "$1" in --output) out="$2" ;; --fail-on=*) failon=1 ;; text) text=1 ;; esac',
     '  shift',
     'done',
     'if [ -n "$out" ]; then printf "[]\\n" > "$out"; fi',
+    'if [ -n "$text" ]; then echo "FAKE-TEXT-REPORT"; fi',
     'if [ -n "$failon" ]; then exit "${FAKE_EXIT:-0}"; fi',
     'exit 0',
     '',
@@ -167,6 +227,7 @@ describe.skipIf(process.platform === 'win32')('template script, run against a fa
       HOME: join(root, 'home'),
       TMPDIR: join(root, 'tmp'),
       CI_PROJECT_DIR: project,
+      CI_PIPELINE_SOURCE: 'merge_request_event',
       CI_MERGE_REQUEST_DIFF_BASE_SHA: BASE,
       SCRIPTKITTY_VERSION: '0.1.0',
       FAKE_LOG: log,
@@ -182,7 +243,7 @@ describe.skipIf(process.platform === 'win32')('template script, run against a fa
   const readLog = (log: string, name: string): string[] =>
     existsSync(join(log, name)) ? readFileSync(join(log, name), 'utf8').trimEnd().split('\n') : [];
 
-  it('a correct digest: downloads the pinned release, runs both checks and the note from the repo root into a fresh dir', () => {
+  it('a correct digest: downloads the pinned release, runs the checks and the note from the repo root into a fresh dir', () => {
     const { project, log, env } = setup();
     const r = runJob({ ...env, SCRIPTKITTY_SHA256: DIGEST });
     expect(r.stderr).not.toContain('FAILED');
@@ -195,16 +256,19 @@ describe.skipIf(process.platform === 'win32')('template script, run against a fa
     expect(readLog(log, 'sk.log')).toEqual([
       `${project}|check --base ${BASE} --format gitlab --output ${out}/gl-code-quality-report.json`,
       `${project}|check --base ${BASE} --format json --output ${out}/scriptkitty-report.json`,
+      `${project}|check --base ${BASE} --format text`,
       `${project}|gitlab-note --report ${out}/scriptkitty-report.json`,
     ]);
     expect(readFileSync(join(out, 'gl-code-quality-report.json'), 'utf8')).toBe('[]\n');
+    // I3: the findings reach the job log, with no token.
+    expect(r.stdout).toContain('FAKE-TEXT-REPORT');
   });
 
   it.skipIf(spawnSync('dash', ['-c', 'true']).status !== 0)('also runs under a POSIX sh (dash)', () => {
     const { log, env } = setup();
     const r = runJob({ ...env, SCRIPTKITTY_SHA256: DIGEST }, 'dash');
     expect(r.status).toBe(0);
-    expect(readLog(log, 'sk.log')).toHaveLength(3);
+    expect(readLog(log, 'sk.log')).toHaveLength(4);
     const bad = runJob({ ...setup().env, SCRIPTKITTY_SHA256: `${DIGEST.slice(0, 63)}\n` }, 'dash');
     expect(bad.status).toBe(2);
   });
@@ -215,7 +279,72 @@ describe.skipIf(process.platform === 'win32')('template script, run against a fa
     expect(r.status).toBe(1);
     const lines = readLog(log, 'sk.log');
     expect(lines[0]).toMatch(/--format gitlab --output \S+ --fail-on=changed,new$/);
-    expect(lines[2]).toContain('gitlab-note --report');
+    expect(lines[3]).toContain('gitlab-note --report');
+  });
+
+  it('a failing text run (the log copy) does not change the job result', () => {
+    const { env } = setup();
+    const failText = `${env['FAKE_SCRIPTKITTY']}.failtext`;
+    writeFileSync(failText, FAKE_BINARY.replace('echo "FAKE-TEXT-REPORT', 'exit 2; echo "FAKE-TEXT-REPORT'));
+    const digest = createHash('sha256').update(readFileSync(failText)).digest('hex');
+    const r = runJob({ ...env, FAKE_SCRIPTKITTY: failText, SCRIPTKITTY_SHA256: digest });
+    expect(r.status).toBe(0);
+  });
+
+  describe('default branch (base report for the Code Quality widget)', () => {
+    const branchEnv = (env: Record<string, string>): Record<string, string> => {
+      const { CI_MERGE_REQUEST_DIFF_BASE_SHA: _b, ...rest } = env;
+      return {
+        ...rest,
+        CI_PIPELINE_SOURCE: 'push',
+        CI_COMMIT_BRANCH: 'main',
+        CI_DEFAULT_BRANCH: 'main',
+        // Set on purpose: the default-branch path must ignore both.
+        SCRIPTKITTY_FAIL_ON: 'changed,new',
+        SCRIPTKITTY_GITLAB_TOKEN: 'fake-token-gitlab',
+        FAKE_EXIT: '1',
+      };
+    };
+
+    for (const sh of ['bash', 'dash']) {
+      it.skipIf(spawnSync(sh, ['-c', 'true']).status !== 0)(`writes only the codequality report (no --base, no --fail-on, no note) and logs the text report (${sh})`, () => {
+        const { project, log, env } = setup();
+        const r = runJob({ ...branchEnv(env), SCRIPTKITTY_SHA256: DIGEST }, sh);
+        expect(r.stderr).toBe('');
+        expect(r.status).toBe(0);
+        const dirs = readdirSync(project).filter((n) => n.startsWith('.scriptkitty.'));
+        expect(dirs).toHaveLength(1);
+        const out = join(project, dirs[0]!);
+        expect(readLog(log, 'sk.log')).toEqual([`${project}|check --format gitlab --output ${out}/gl-code-quality-report.json`, `${project}|check --format text`]);
+        expect(readdirSync(out)).toEqual(['gl-code-quality-report.json']);
+        expect(r.stdout).toContain('FAKE-TEXT-REPORT');
+      });
+    }
+
+    it('keeps the digest check: wrong fails before the binary runs, empty fails closed before any download', () => {
+      const wrong = setup();
+      const r = runJob({ ...branchEnv(wrong.env), SCRIPTKITTY_SHA256: 'e'.repeat(64) });
+      expect(r.status).not.toBe(0);
+      expect(readLog(wrong.log, 'sk.log')).toEqual([]);
+      const empty = setup();
+      const e = runJob(branchEnv(empty.env));
+      expect(e.status).toBe(2);
+      expect(e.stderr).toContain('SCRIPTKITTY_SHA256 is not set');
+      expect(readLog(empty.log, 'curl.log')).toEqual([]);
+    });
+
+    it('removes planted .scriptkitty.* paths and writes into a fresh mktemp dir', () => {
+      const { project, env } = setup();
+      const outside = join(tmp, `outside-${seq++}`);
+      mkdirSync(outside);
+      symlinkSync(outside, join(project, '.scriptkitty.AAAAAA'));
+      const r = runJob({ ...branchEnv(env), SCRIPTKITTY_SHA256: DIGEST });
+      expect(r.status).toBe(0);
+      expect(readdirSync(outside)).toEqual([]);
+      const dirs = readdirSync(project).filter((n) => n.startsWith('.scriptkitty.'));
+      expect(dirs).toHaveLength(1);
+      expect(lstatSync(join(project, dirs[0]!)).isDirectory()).toBe(true);
+    });
   });
 
   it('a wrong digest fails before the binary runs', () => {

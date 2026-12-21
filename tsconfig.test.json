@@ -1,5 +1,5 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": { "noEmit": true, "rootDir": "." },
-  "include": ["src", "test", "action/src"]
+  "include": ["src", "test", "action/src", "hook/src"]
 }

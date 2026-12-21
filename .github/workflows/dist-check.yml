@@ -1,6 +1,7 @@
 name: dist-check
 
-# action/dist/index.js is committed (the action runs it as is): rebuild it with the pinned Bun and require no diff.
+# action/dist/index.js and hook/scriptkitty.mjs are committed (the action and the pre-commit hook run them as is):
+# rebuild both with the pinned Bun and require no diff.
 on:
   push:
   pull_request:
@@ -37,3 +38,9 @@ jobs:
           set -euo pipefail
           git diff --exit-code -- action/dist
           test -z "$(git status --porcelain -- action/dist)"
+      - run: npm run bundle:hook
+      - name: hook bundle matches the sources
+        run: |
+          set -euo pipefail
+          git diff --exit-code -- hook
+          test -z "$(git status --porcelain -- hook)"

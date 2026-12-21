@@ -1,0 +1,14 @@
+# scriptkitty as a pre-commit hook (https://pre-commit.com). See docs/pre-commit.md.
+#
+# language: script runs the committed, self-contained bundle hook/scriptkitty.mjs (built by `npm run bundle:hook`,
+# checked by dist-check) straight from pre-commit's clone of this repository, with the node on PATH (>= 20).
+# Nothing is installed: no npm install, no npm pack, so no install script can run. language: node is not used on
+# purpose: pre-commit installs a node hook with `npm install -g git+file://<clone>`, where global mode ignores the
+# repository's .npmrc (ignore-scripts=true) and the dependencies' install scripts run.
+- id: scriptkitty
+  name: scriptkitty
+  description: Report new or changed npm install scripts in staged lockfiles (offline, cache only).
+  entry: hook/scriptkitty.mjs check --base HEAD --offline --fail-on
+  language: script
+  files: (^|/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lock|deno\.lock|scriptkitty\.lock\.json)$
+  pass_filenames: false

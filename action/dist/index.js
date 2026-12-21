@@ -12710,6 +12710,11 @@ function outFile(ctx, cwd, name, fallback) {
     throw new ActionError(`${name} must be outside the checkout (it is resolved against RUNNER_TEMP)`);
   return file;
 }
+var DEFAULT_FAIL_ON = "changed,new,unverifiable";
+function failOnInput(ctx) {
+  let raw = input(ctx, "fail-on");
+  return raw === "" && (input(ctx, "mode") || "analyze") === "comment" ? DEFAULT_FAIL_ON : raw;
+}
 function deepInput(ctx) {
   let v = input(ctx, "deep");
   if (v !== "" && v !== "true" && v !== "false")
@@ -12720,7 +12725,7 @@ async function check2(ctx, cwd, o) {
   let argv = ["check", "--format", "json", "--output", o.reportFile];
   if (o.base !== void 0)
     argv.push("--base", o.base);
-  let failOn = input(ctx, "fail-on");
+  let failOn = failOnInput(ctx);
   if (failOn !== "")
     argv.push(`--fail-on=${failOn}`);
   if (deepInput(ctx))
@@ -12750,14 +12755,19 @@ async function analyze(ctx, cwd) {
   return await addSummary(ctx, renderMarkdown(report, { pinFileChanged: pinChanged })), code === 0 ? 0 : 1;
 }
 function verdictFor(ctx, code, r) {
-  let raw = input(ctx, "fail-on"), failOn = parseFailOn(raw === "" ? void 0 : raw), n = (k, what) => `${k} ${what}${k === 1 ? "" : "s"}`;
+  let raw = failOnInput(ctx), failOn = parseFailOn(raw === "" ? void 0 : raw), n = (k, what) => `${k} ${what}${k === 1 ? "" : "s"}`;
   if (code === 1)
     return { state: "failure", description: `${n(r.findings.filter((f) => failOn.has(f.kind)).length, "finding")} match fail-on (${raw})` };
   if (code === 3)
     return { state: "failure", description: "analysis incomplete while fail-on is set" };
   if (failOn.size === 0)
-    return { state: "success", description: `report only (fail-on not set): ${n(r.findings.length, "finding")}` };
+    return { state: "success", description: `report only (fail-on: ${raw === "" ? "not set" : raw}): ${n(r.findings.length, "finding")}` };
   return { state: "success", description: `no findings match fail-on (${raw})` };
+}
+var MAX_STATUS = 140, PIN_NOTE = "; scriptkitty.lock.json changed";
+function statusDescription(main, pinChanged) {
+  let tail = pinChanged ? PIN_NOTE : "", room = MAX_STATUS - tail.length, head = sanitizeText(main, Number.MAX_SAFE_INTEGER);
+  return `${head.length > room ? `${head.slice(0, room - 3)}...` : head}${tail}`;
 }
 async function comment(ctx, cwd) {
   let token = input(ctx, "github-token");
@@ -12809,8 +12819,8 @@ async function commentVerified(ctx, cwd, o) {
       results.set(baseSha, { baseSha, baseRef, code, verdict });
       continue;
     }
-    let verdict = verdictFor(ctx, code, report), body = commentBody(report, { pinFileChanged: await pinFileChanged(cwd, baseSha), verdict, headSha: o.headSha, baseSha });
-    await addSummary(ctx, body), results.set(baseSha, { baseSha, baseRef, code, verdict, report, body });
+    let verdict = verdictFor(ctx, code, report), pinChanged = await pinFileChanged(cwd, baseSha), body = commentBody(report, { pinFileChanged: pinChanged, verdict, headSha: o.headSha, baseSha });
+    await addSummary(ctx, body), results.set(baseSha, { baseSha, baseRef, code, verdict, report, body, pinChanged });
   }
   let worst;
   for (let r of results.values())
@@ -12828,7 +12838,7 @@ async function commentVerified(ctx, cwd, o) {
       posted = !1, apiError(ctx, e);
     });
   }
-  let description = bases.size > 1 ? `base ${sanitizeText(decided.baseRef || decided.baseSha.slice(0, 12), 40)}: ${decided.verdict.description}` : decided.verdict.description;
+  let pinChanged = [...results.values()].some((r) => r.pinChanged === !0), description = statusDescription(bases.size > 1 ? `base ${sanitizeText(decided.baseRef || decided.baseSha.slice(0, 12), 40)}: ${decided.verdict.description}` : decided.verdict.description, pinChanged);
   return await o.status({ state: decided.verdict.state, description }).catch((e) => {
     posted = !1, apiError(ctx, e);
   }), posted && decided.code === 0 ? 0 : 1;

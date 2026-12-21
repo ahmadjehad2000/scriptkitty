@@ -86,6 +86,19 @@ function outFile(ctx: ActionContext, cwd: string, name: string, fallback: string
   return file;
 }
 
+/** The bare `--fail-on` set. */
+const DEFAULT_FAIL_ON = 'changed,new,unverifiable';
+
+/**
+ * The `fail-on` list the check runs with. I4 (R104): comment mode posts the merge gate, so an empty input there means
+ * the bare default set (fail closed); `none` is the explicit report-only setting. Analyze mode (stage 1, untrusted on
+ * a fork) keeps empty as report-only, as the CLI does.
+ */
+function failOnInput(ctx: ActionContext): string {
+  const raw = input(ctx, 'fail-on');
+  return raw === '' && (input(ctx, 'mode') || 'analyze') === 'comment' ? DEFAULT_FAIL_ON : raw;
+}
+
 /** I3: the `deep` input, `true` or `false` (empty is false); anything else is refused, never read as false. */
 function deepInput(ctx: ActionContext): boolean {
   const v = input(ctx, 'deep');
@@ -102,7 +115,7 @@ interface Checked {
 async function check(ctx: ActionContext, cwd: string, o: { base?: string; reportFile: string }): Promise<Checked> {
   const argv = ['check', '--format', 'json', '--output', o.reportFile];
   if (o.base !== undefined) argv.push('--base', o.base);
-  const failOn = input(ctx, 'fail-on');
+  const failOn = failOnInput(ctx);
   if (failOn !== '') argv.push(`--fail-on=${failOn}`);
   if (deepInput(ctx)) argv.push('--deep');
   const registry = input(ctx, 'registry');
@@ -139,13 +152,25 @@ async function analyze(ctx: ActionContext, cwd: string): Promise<number> {
 }
 
 function verdictFor(ctx: ActionContext, code: number, r: Report): Verdict {
-  const raw = input(ctx, 'fail-on');
+  const raw = failOnInput(ctx);
   const failOn = parseFailOn(raw === '' ? undefined : raw);
   const n = (k: number, what: string): string => `${k} ${what}${k === 1 ? '' : 's'}`;
   if (code === 1) return { state: 'failure', description: `${n(r.findings.filter((f) => failOn.has(f.kind)).length, 'finding')} match fail-on (${raw})` };
   if (code === 3) return { state: 'failure', description: 'analysis incomplete while fail-on is set' };
-  if (failOn.size === 0) return { state: 'success', description: `report only (fail-on not set): ${n(r.findings.length, 'finding')}` };
+  if (failOn.size === 0) return { state: 'success', description: `report only (fail-on: ${raw === '' ? 'not set' : raw}): ${n(r.findings.length, 'finding')}` };
   return { state: 'success', description: `no findings match fail-on (${raw})` };
+}
+
+/** A commit status description is at most 140 characters. */
+const MAX_STATUS = 140;
+const PIN_NOTE = '; scriptkitty.lock.json changed';
+
+/** I4: the status description, with the pin-file note kept whole when the rest must be clipped. */
+function statusDescription(main: string, pinChanged: boolean): string {
+  const tail = pinChanged ? PIN_NOTE : '';
+  const room = MAX_STATUS - tail.length;
+  const head = sanitizeText(main, Number.MAX_SAFE_INTEGER);
+  return `${head.length > room ? `${head.slice(0, room - 3)}...` : head}${tail}`;
 }
 
 async function comment(ctx: ActionContext, cwd: string): Promise<number> {
@@ -203,6 +228,8 @@ interface BaseResult {
   verdict: Verdict;
   report?: Report;
   body?: string;
+  /** Whether scriptkitty.lock.json differs from this base. */
+  pinChanged?: boolean;
 }
 
 const SEVERITY_ORDER: Record<string, number> = { error: 3, failure: 2, success: 1, pending: 0 };
@@ -245,9 +272,10 @@ async function commentVerified(
       continue;
     }
     const verdict = verdictFor(ctx, code, report);
-    const body = commentBody(report, { pinFileChanged: await pinFileChanged(cwd, baseSha), verdict, headSha: o.headSha, baseSha });
+    const pinChanged = await pinFileChanged(cwd, baseSha);
+    const body = commentBody(report, { pinFileChanged: pinChanged, verdict, headSha: o.headSha, baseSha });
     await addSummary(ctx, body);
-    results.set(baseSha, { baseSha, baseRef, code, verdict, report, body });
+    results.set(baseSha, { baseSha, baseRef, code, verdict, report, body, pinChanged });
   }
   // the gate: the worst verdict over all bases (error > failure > success); the first base wins ties
   let worst: BaseResult | undefined;
@@ -265,7 +293,12 @@ async function commentVerified(
       apiError(ctx, e);
     });
   }
-  const description = bases.size > 1 ? `base ${sanitizeText(decided.baseRef || decided.baseSha.slice(0, 12), 40)}: ${decided.verdict.description}` : decided.verdict.description;
+  // I4: the gate says when the pin file (the one self-approval path left, for CODEOWNERS to review) changed
+  const pinChanged = [...results.values()].some((r) => r.pinChanged === true);
+  const description = statusDescription(
+    bases.size > 1 ? `base ${sanitizeText(decided.baseRef || decided.baseSha.slice(0, 12), 40)}: ${decided.verdict.description}` : decided.verdict.description,
+    pinChanged,
+  );
   await o.status({ state: decided.verdict.state, description }).catch((e: unknown) => {
     posted = false;
     apiError(ctx, e);

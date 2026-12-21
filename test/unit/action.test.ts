@@ -314,10 +314,42 @@ describe('action: comment mode (stage 2)', () => {
     expect(r.requests).toHaveLength(0);
   });
 
-  it('report-only (no fail-on) posts success', async () => {
+  // I4 (R104): this used to be "report-only (no fail-on) posts success". Comment mode posts the merge gate, so a
+  // stage 2 written without fail-on was an always-green required check. Empty now means the bare default set
+  // (fail closed); `none` is the explicit report-only setting.
+  it('I4: an empty fail-on in comment mode means changed,new,unverifiable (fail closed)', async () => {
     const { gh, res } = await stage2({ prs: [7], failOn: '' });
+    expect(gh.statuses.map((s) => s.state)).toEqual(['failure']);
+    expect(gh.statuses[0]!.description).toContain('changed,new,unverifiable');
+    expect(res.outputs['exit-code']).toBe('1');
+    expect(res.code).toBe(1);
+  });
+
+  it('I4: fail-on none is the explicit report-only setting and posts success', async () => {
+    const { gh, res } = await stage2({ prs: [7], failOn: 'none' });
     expect(gh.statuses.map((s) => s.state)).toEqual(['success']);
+    expect(gh.statuses[0]!.description).toMatch(/^report only \(fail-on: none\)/);
     expect(res.code).toBe(0);
+  });
+
+  it('I4: the status description says when scriptkitty.lock.json changed, within 140 characters', async () => {
+    const pinHead = { 'scriptkitty.lock.json': serializePins(emptyPins()) };
+    const one = await stage2({ prs: [7], head: pinHead });
+    expect(one.gh.statuses[0]!.description).toMatch(/; scriptkitty\.lock\.json changed$/);
+    expect(one.gh.statuses[0]!.description.length).toBeLessThanOrEqual(140);
+    const quiet = await stage2({ prs: [7] });
+    expect(quiet.gh.statuses[0]!.description).not.toContain('scriptkitty.lock.json');
+    // a long base name is clipped, never the pin-file note
+    const long = await stage2({
+      prs: [7],
+      head: pinHead,
+      next: true,
+      more: ({ head: h, next }) => [{ number: 8, state: 'open', headSha: h, baseSha: next, baseRef: 'n'.repeat(200), baseRepo: REPO, headLabel: 'f:x' }],
+      pull: () => ({ baseRef: 'm'.repeat(200) }),
+    });
+    const d = long.gh.statuses[0]!.description;
+    expect(d.length).toBeLessThanOrEqual(140);
+    expect(d).toMatch(/; scriptkitty\.lock\.json changed$/);
   });
 
   it('a fork PR (empty pull_requests) is found by head label and sha', async () => {

@@ -51,7 +51,8 @@ fork never gets one:
      request, so it takes the worst result over all the bases: `error` (an analysis could not run), then
      `failure` (per `fail-on`), then `success`. When the pull requests have different bases, the description
      names the base branch that decided it. Without this, opening a second pull request with the same commit
-     against a cleaner branch could turn the gate green for the first one.
+     against a cleaner branch could turn the gate green for the first one. When `scriptkitty.lock.json` changed,
+     the description ends with `; scriptkitty.lock.json changed`.
 
 If a pull request deletes or renames stage 1, stage 2 never runs. No `scriptkitty` status is posted, so the
 required check stays pending and the pull request cannot merge. The gate fails closed.
@@ -200,7 +201,7 @@ The stage 2 job has `contents: read` to check out the head, `pull-requests: writ
 |---|---|---|
 | `mode` | `analyze` | `analyze` (stage 1, `pull_request`) or `comment` (stage 2, `workflow_run`). |
 | `base` | the pull request base SHA | Base commit for `analyze`. `comment` takes the base from the pull request via the API. |
-| `fail-on` | empty (report only) | Finding kinds that fail the check: `changed`, `new`, `unverifiable`, `pending`, `incomplete`, `any`, `none`. In stage 2 they decide the `scriptkitty` status. |
+| `fail-on` | empty | Finding kinds that fail the check: `changed`, `new`, `unverifiable`, `pending`, `incomplete`, `any`, `none`. In stage 2 they decide the `scriptkitty` status, and empty means `changed,new,unverifiable`, so a gate without `fail-on` fails closed; set `none` for a report-only status. In stage 1, empty is report only. |
 | `deep` | `false` | `true` passes `--deep`: every registry tarball is downloaded, whatever the lockfile and the registry manifest say. Entries the pull request adds or changes are downloaded either way. See [What `--deep` adds](usage.md#what---deep-adds). |
 | `registry` | empty | Default registry URL (`scriptkitty check --registry`). |
 | `report-path` | `scriptkitty-report.json` | JSON report, under `$RUNNER_TEMP`. |

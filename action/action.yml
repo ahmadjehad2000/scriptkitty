@@ -18,7 +18,7 @@ inputs:
     description: Base commit to compare against (analyze mode). Comment mode takes the base from the pull request via the API and ignores this.
     default: ${{ github.event.pull_request.base.sha }}
   fail-on:
-    description: Comma-separated finding kinds that fail the check (changed,new,unverifiable,pending,incomplete,any,none). Empty is report-only.
+    description: Comma-separated finding kinds that fail the check (changed,new,unverifiable,pending,incomplete,any,none). Empty is report-only in analyze mode; in comment mode (the merge gate) empty means changed,new,unverifiable and `none` is report-only.
     default: ''
   deep:
     description: true downloads every registry tarball (`scriptkitty check --deep`), ignoring the install-script hints of the lockfile and the registry manifest. Entries the pull request adds or changes are always checked this way.

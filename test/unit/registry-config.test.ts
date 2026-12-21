@@ -87,6 +87,18 @@ describe('authHeaderFor', () => {
     expect(d.ignoredEnv).toEqual(['A_B']);
   });
 
+  it('any unresolved reference voids the whole value, in either order', () => {
+    const env = { NPM_TOKEN: 'fake-token-1' };
+    for (const v of ['${OTHER}-${NPM_TOKEN}', '${NPM_TOKEN}-${OTHER}', '${NODE_AUTH_TOKEN}-${NPM_TOKEN}', '${NPM_TOKEN}-${NODE_AUTH_TOKEN}']) {
+      const c = load([`//npm.corp/:_authToken=${v}`], env);
+      expect(c.authHeaderFor('https://npm.corp/x')).toBeUndefined();
+    }
+    expect(load(['//npm.corp/:_authToken=${OTHER}-${NPM_TOKEN}'], env).ignoredEnv).toEqual(['OTHER']);
+    expect(load(['//npm.corp/:_authToken=${NPM_TOKEN}-${NODE_AUTH_TOKEN}'], env).missingEnv).toEqual(['NODE_AUTH_TOKEN']);
+    const ok = load(['//npm.corp/:_authToken=${NPM_TOKEN}-${NPM_TOKEN}'], env);
+    expect(ok.authHeaderFor('https://npm.corp/x')).toBe('Bearer fake-token-1-fake-token-1');
+  });
+
   it('never returns a token for another host', () => {
     const c = load(['//npm.corp/:_authToken=fake-token-2']);
     expect(c.authHeaderFor('https://registry.npmjs.org/x')).toBeUndefined();

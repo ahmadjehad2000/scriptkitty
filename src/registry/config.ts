@@ -60,24 +60,25 @@ export function loadRegistryConfig(opts: RegistryConfigOptions): RegistryConfig 
     if (ENV_NAME.test(t)) allowed.add(t);
   }
   const expand = (raw: string): string | undefined => {
-    let ok = true;
+    let ok = true; // sticky: any unresolved reference voids the whole value
     const out = raw.replace(ENV_REF, (_m, name: string) => {
-      ok = false;
       if (!ENV_NAME.test(name)) {
         const base = /^([A-Za-z0-9_]+)(:?[-+?=].*)?$/.exec(name);
         if (base?.[1] !== undefined) ignored.add(base[1]);
+        ok = false;
         return '';
       }
       if (!allowed.has(name)) {
         ignored.add(name);
+        ok = false;
         return '';
       }
       const v = opts.env[name];
       if (v === undefined || v === '') {
         missing.add(name);
+        ok = false;
         return '';
       }
-      ok = true;
       return v;
     });
     // An unterminated `${` is unrecognised syntax: leave the value unresolved.

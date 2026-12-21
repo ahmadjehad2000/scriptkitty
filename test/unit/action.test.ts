@@ -175,6 +175,23 @@ describe('action: analyze mode', () => {
     expect(existsSync(join(res.temp, 'scriptkitty-report.json'))).toBe(false);
   });
 
+  it('I3: deep: true passes --deep (an entry identical to the base whose lockfile calls it script-free is fingerprinted)', async () => {
+    const x = await repo();
+    // the head lockfile hides the script hint, and the base is the head itself: nothing the PR changed
+    const lock = readFileSync(join(x.dir, 'package-lock.json'), 'utf8');
+    writeFileSync(join(x.dir, 'package-lock.json'), lock.replace('"hasInstallScript": true', '"hasInstallScript": false'));
+    x.git('commit', '-q', '-am', 'hide the hint');
+    const self = x.git('rev-parse', 'HEAD');
+    const plain = await act({ dir: x.dir, inputs: { mode: 'analyze', base: self, registry: x.r.url } });
+    expect(plain.outputs).toMatchObject({ findings: '0', 'exit-code': '0' });
+    const deep = await act({ dir: x.dir, inputs: { mode: 'analyze', base: self, registry: x.r.url, deep: 'true' } });
+    expect(deep.outputs).toMatchObject({ findings: '1', 'exit-code': '0' });
+    expect(deep.summary).toContain('PENDING');
+    const bad = await act({ dir: x.dir, inputs: { mode: 'analyze', base: self, registry: x.r.url, deep: 'yes' } });
+    expect(bad.code).toBe(1);
+    expect(bad.err).toMatch(/deep must be true or false/);
+  });
+
   it('rejects an unknown mode', async () => {
     const { dir } = await repo();
     const res = await act({ dir, inputs: { mode: 'approve' } });
@@ -463,7 +480,7 @@ describe('workflows, recipes and action.yml', () => {
   it('action.yml runs the committed bundle on node24 with the documented inputs and outputs', () => {
     const a = parseYaml(read('action/action.yml')) as { runs: unknown; inputs: Record<string, unknown>; outputs: Record<string, unknown> };
     expect(a.runs).toEqual({ using: 'node24', main: 'dist/index.js' });
-    expect(Object.keys(a.inputs)).toEqual(['mode', 'base', 'fail-on', 'registry', 'report-path', 'sarif-path', 'github-token', 'pr-number', 'working-directory']);
+    expect(Object.keys(a.inputs)).toEqual(['mode', 'base', 'fail-on', 'deep', 'registry', 'report-path', 'sarif-path', 'github-token', 'pr-number', 'working-directory']);
     expect(Object.keys(a.outputs)).toEqual(['findings', 'high', 'exit-code']);
     expect(existsSync(join(root, 'action/dist/index.js'))).toBe(true);
   });

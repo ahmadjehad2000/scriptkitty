@@ -7,8 +7,9 @@
 #       SCRIPTKITTY_VERSION: "0.1.0"
 #       SCRIPTKITTY_SHA256: "<sha256 of scriptkitty-linux-x64 for that version>"
 #
-# Required: SCRIPTKITTY_SHA256. Optional: SCRIPTKITTY_FAIL_ON (a --fail-on list; makes the job blocking) and
-# SCRIPTKITTY_GITLAB_TOKEN (posts a merge request note; read the trust model in docs/gitlab.md first).
+# Required: SCRIPTKITTY_SHA256. Optional: SCRIPTKITTY_FAIL_ON (a --fail-on list; makes the job blocking),
+# SCRIPTKITTY_DEEP ("true" passes --deep: every registry tarball is downloaded) and SCRIPTKITTY_GITLAB_TOKEN (posts a
+# merge request note; read the trust model in docs/gitlab.md first).
 # The job never installs packages or runs package code. A merge request pipeline runs the merge request's own
 # .gitlab-ci.yml, so this job's result is not a tamper-proof merge gate on its own.
 #
@@ -53,6 +54,12 @@ scriptkitty:
       case "$SCRIPTKITTY_VERSION" in
         "" | *[!0-9A-Za-z.+-]*) echo "scriptkitty: SCRIPTKITTY_VERSION must be a version such as 0.1.0." >&2; exit 2 ;;
       esac
+      SK_DEEP=""
+      case "${SCRIPTKITTY_DEEP:-}" in
+        "" | false) ;;
+        true) SK_DEEP="--deep" ;;
+        *) echo "scriptkitty: SCRIPTKITTY_DEEP must be true or false." >&2; exit 2 ;;
+      esac
       SK_DIR="$(mktemp -d)"
       curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 \
         --output "$SK_DIR/scriptkitty-linux-x64" \
@@ -68,17 +75,23 @@ scriptkitty:
       if [ "${CI_PIPELINE_SOURCE:-}" != "merge_request_event" ]; then
         # Default branch: the base report the merge request Code Quality widget compares against. No --base, no
         # --fail-on, no note. The text report goes to the job log.
-        "$SK" check --format gitlab --output "$OUT/gl-code-quality-report.json" || status="$?"
-        "$SK" check --format text || :
+        set --
+        if [ -n "$SK_DEEP" ]; then set -- "$SK_DEEP"; fi
+        "$SK" check --format gitlab --output "$OUT/gl-code-quality-report.json" "$@" || status="$?"
+        "$SK" check --format text "$@" || :
         exit "$status"
       fi
       set --
-      if [ -n "${SCRIPTKITTY_FAIL_ON:-}" ]; then set -- "--fail-on=$SCRIPTKITTY_FAIL_ON"; fi
-      "$SK" check --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --format gitlab --output "$OUT/gl-code-quality-report.json" "$@" || status="$?"
+      if [ -n "$SK_DEEP" ]; then set -- "$SK_DEEP"; fi
+      if [ -n "${SCRIPTKITTY_FAIL_ON:-}" ]; then
+        "$SK" check --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --format gitlab --output "$OUT/gl-code-quality-report.json" "$@" "--fail-on=$SCRIPTKITTY_FAIL_ON" || status="$?"
+      else
+        "$SK" check --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --format gitlab --output "$OUT/gl-code-quality-report.json" "$@" || status="$?"
+      fi
       json=0
-      "$SK" check --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --format json --output "$OUT/scriptkitty-report.json" || json="$?"
+      "$SK" check --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --format json --output "$OUT/scriptkitty-report.json" "$@" || json="$?"
       # The findings in the job log, so they are visible without a token or a Code Quality base report.
-      "$SK" check --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --format text || :
+      "$SK" check --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --format text "$@" || :
       if [ -f "$OUT/scriptkitty-report.json" ]; then
         "$SK" gitlab-note --report "$OUT/scriptkitty-report.json" || echo "scriptkitty: the merge request note was not posted (see above)." >&2
       fi

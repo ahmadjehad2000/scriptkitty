@@ -123,6 +123,7 @@ instance. Treat the job log as the source that always works.
 | `SCRIPTKITTY_VERSION` | `0.1.0` | Release to download. Change it together with `SCRIPTKITTY_SHA256`. |
 | `SCRIPTKITTY_SHA256` | none (required) | SHA-256 of that release's `scriptkitty-linux-x64`. |
 | `SCRIPTKITTY_FAIL_ON` | empty | A `--fail-on` list, such as `changed,new,unverifiable`. When set, it is passed through and the job stops being `allow_failure`. |
+| `SCRIPTKITTY_DEEP` | empty | `true` passes `--deep` to every check: every registry tarball is downloaded, whatever the lockfile and the registry manifest say. Entries the merge request adds or changes are downloaded either way. Any value but `true`, `false` or empty fails the job. |
 | `SCRIPTKITTY_GITLAB_TOKEN` | empty | Opt-in token for the merge request note. Read [Trust model](#trust-model) first. |
 
 The template does not give `SCRIPTKITTY_SHA256` or `SCRIPTKITTY_FAIL_ON` a default value. A default on the job

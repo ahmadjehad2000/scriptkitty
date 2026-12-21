@@ -10862,6 +10862,7 @@ function approvedDeep(deep, pins, approvals) {
   let approved = new Set(approvals.map((a) => a.name));
   return (p) => deep || has4(pins.registry, p.name) || approved.has(p.name);
 }
+var entryIdentity = (p) => JSON.stringify([p.name, p.version, p.integrity ?? null, p.resolved ?? null, p.hasInstallScript]);
 async function analyzeSplit(pkgs, client, deepFor) {
   let [deepRun, plainRun] = await Promise.all([
     analyzeAll(pkgs, client, deepFor, { deep: !0 }),
@@ -10903,7 +10904,12 @@ async function runCheck(o) {
     let committed = await committedTree(o, h);
     h.pkgs = await applyBerryCache(h.pkgs, h.lockfiles, committed, o.base), h.pkgs = await applyCommittedNodeModules(h.pkgs, h.lockfiles, committed, o.base);
   }
-  let deepFor = approvedDeep(o.deep === !0, h.pins, approvals), analyzed = await analyzeHead(h.pkgs, o.client, deepFor), base = basePkgs === void 0 ? void 0 : await analyzeBase(basePkgs, analyzed, h.pins, o.client, deepFor), lockfilePms = Object.fromEntries(h.lockfiles.map((l) => [l.path, l.adapter.pm])), findings = diff({ head: analyzed, ...base !== void 0 ? { base } : {}, pins: h.pins, pmApprovals: approvals, lockfilePms }), count = (k) => findings.filter((f) => f.kind === k).length;
+  let approvedFor = approvedDeep(o.deep === !0, h.pins, approvals), headDeep = approvedFor, baseDeep = approvedFor;
+  if (basePkgs !== void 0) {
+    let inBase = new Set(basePkgs.map(entryIdentity)), changed = (p) => p.source === "registry" && !inBase.has(entryIdentity(p)), changedNames = new Set(h.pkgs.filter(changed).map((p) => p.name));
+    headDeep = (p) => approvedFor(p) || changed(p), baseDeep = (p) => approvedFor(p) || changedNames.has(p.name);
+  }
+  let analyzed = await analyzeHead(h.pkgs, o.client, headDeep), base = basePkgs === void 0 ? void 0 : await analyzeBase(basePkgs, analyzed, h.pins, o.client, baseDeep), lockfilePms = Object.fromEntries(h.lockfiles.map((l) => [l.path, l.adapter.pm])), findings = diff({ head: analyzed, ...base !== void 0 ? { base } : {}, pins: h.pins, pmApprovals: approvals, lockfilePms }), count = (k) => findings.filter((f) => f.kind === k).length;
   return {
     schemaVersion: 1,
     tool: { name: "scriptkitty", version: VERSION },
@@ -12704,6 +12710,12 @@ function outFile(ctx, cwd, name, fallback) {
     throw new ActionError(`${name} must be outside the checkout (it is resolved against RUNNER_TEMP)`);
   return file;
 }
+function deepInput(ctx) {
+  let v = input(ctx, "deep");
+  if (v !== "" && v !== "true" && v !== "false")
+    throw new ActionError("deep must be true or false");
+  return v === "true";
+}
 async function check2(ctx, cwd, o) {
   let argv = ["check", "--format", "json", "--output", o.reportFile];
   if (o.base !== void 0)
@@ -12711,6 +12723,8 @@ async function check2(ctx, cwd, o) {
   let failOn = input(ctx, "fail-on");
   if (failOn !== "")
     argv.push(`--fail-on=${failOn}`);
+  if (deepInput(ctx))
+    argv.push("--deep");
   let registry = input(ctx, "registry");
   if (registry !== "")
     argv.push("--registry", registry);
@@ -12828,7 +12842,9 @@ function apiError(ctx, e) {
 }
 async function runAction(ctx) {
   try {
-    let mode = input(ctx, "mode") || "analyze", cwd = path9.resolve(ctx.env.GITHUB_WORKSPACE || process.cwd(), input(ctx, "working-directory") || ".");
+    let mode = input(ctx, "mode") || "analyze";
+    deepInput(ctx);
+    let cwd = path9.resolve(ctx.env.GITHUB_WORKSPACE || process.cwd(), input(ctx, "working-directory") || ".");
     if (mode === "analyze")
       return await analyze(ctx, cwd);
     if (mode === "comment")

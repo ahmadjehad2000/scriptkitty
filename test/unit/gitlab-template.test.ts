@@ -282,6 +282,23 @@ describe.skipIf(process.platform === 'win32')('template script, run against a fa
     expect(lines[3]).toContain('gitlab-note --report');
   });
 
+  it('I3: SCRIPTKITTY_DEEP=true passes --deep to every check; any other non-empty value but false fails closed', () => {
+    const { log, env } = setup();
+    const r = runJob({ ...env, SCRIPTKITTY_SHA256: DIGEST, SCRIPTKITTY_DEEP: 'true' });
+    expect(r.status).toBe(0);
+    const lines = readLog(log, 'sk.log').filter((l) => l.includes('|check '));
+    expect(lines).toHaveLength(3);
+    for (const l of lines) expect(l).toMatch(/ --deep( |$)/);
+    const off = setup();
+    expect(runJob({ ...off.env, SCRIPTKITTY_SHA256: DIGEST, SCRIPTKITTY_DEEP: 'false' }).status).toBe(0);
+    for (const l of readLog(off.log, 'sk.log')) expect(l).not.toContain('--deep');
+    const bad = setup();
+    const b = runJob({ ...bad.env, SCRIPTKITTY_SHA256: DIGEST, SCRIPTKITTY_DEEP: 'yes' });
+    expect(b.status).toBe(2);
+    expect(b.stderr).toContain('SCRIPTKITTY_DEEP');
+    expect(readLog(bad.log, 'sk.log')).toEqual([]);
+  });
+
   it('a failing text run (the log copy) does not change the job result', () => {
     const { env } = setup();
     const failText = `${env['FAKE_SCRIPTKITTY']}.failtext`;

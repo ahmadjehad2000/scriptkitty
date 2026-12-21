@@ -127,7 +127,7 @@ Run it **before** any install step.
 **It does *not* catch**
 
 - Code loaded *by* the launched file (`require('./lib/x')`) is not hashed. Neither is runtime code, or bundler and test plugins. This is not malware analysis.
-- Install-time code the lockfile and the registry manifest don't mention. npm's `hasInstallScript: false` and a manifest without scripts are trusted, so a tarball whose own `package.json` disagrees slips through. `--deep` downloads every tarball and closes this gap.
+- Install-time code the lockfile and the registry manifest don't mention, in an entry the base already had. npm's `hasInstallScript: false` and a manifest without scripts are trusted there, so a tarball whose own `package.json` disagrees slips through. With `--base`, entries the PR adds or changes are always downloaded. `--deep` downloads every tarball and closes this gap (Action input `deep`, GitLab `SCRIPTKITTY_DEEP`).
 - Compromises that already existed when you ran `init`, because it inherits trust from your current approvals.
 - Install steps that run *before* scriptkitty in your pipeline, and installs that are not frozen. Use `npm ci`, `--frozen-lockfile` or `--immutable`. Otherwise the package manager may re-resolve past the lockfile.
 - A PR that edits both the lockfile **and** `scriptkitty.lock.json`. Use CODEOWNERS on the pin file. The PR comment and the MR note open with a warning when the pin file changed.

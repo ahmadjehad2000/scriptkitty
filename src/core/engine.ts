@@ -9,7 +9,8 @@
  *   counts only for entries of its own PM's lockfiles (I2), and with a base only for names the base
  *   already had (diff: "approved by name; not in base" is NEW_SCRIPTED).
  * - Analysed on head (R37): every entry except link/workspace (the project itself); pinned and
- *   approved names always with deep semantics, on the base too.
+ *   approved names always with deep semantics, on the base too. With a base (I3), so is every head
+ *   registry entry not identical to a base entry, and the base entries of those names.
  * - Base (R39, when given): lockfiles detected on the base itself and pooled; none at all means an
  *   empty base (everything is new), never "no base". The base is always read, so an unreachable
  *   base ref always fails. Base packages are analysed only for names whose head entry was
@@ -997,6 +998,13 @@ function approvedDeep(deep: boolean, pins: PinFile, approvals: PmApproval[]): (p
   return (p) => deep || has(pins.registry, p.name) || approved.has(p.name);
 }
 
+/**
+ * I3: what makes a head entry "the same as the base's": name, version, integrity, resolved URL, and (more
+ * conservative than R104 asks) the lockfile's script hint, since a PR that only flips it changes what is trusted.
+ */
+const entryIdentity = (p: ResolvedPackage): string =>
+  JSON.stringify([p.name, p.version, p.integrity ?? null, p.resolved ?? null, p.hasInstallScript]);
+
 /** analyzeAll over `pkgs`, deep where `deepFor` says so: one Analyzed per entry, in input order. */
 async function analyzeSplit(
   pkgs: ResolvedPackage[],
@@ -1075,9 +1083,23 @@ export async function runCheck(o: CheckOptions): Promise<Report> {
     // R70: so do committed node_modules trees, for every package manager but npm
     h.pkgs = await applyCommittedNodeModules(h.pkgs, h.lockfiles, committed, o.base);
   }
-  const deepFor = approvedDeep(o.deep === true, h.pins, approvals);
-  const analyzed = await analyzeHead(h.pkgs, o.client, deepFor);
-  const base = basePkgs === undefined ? undefined : await analyzeBase(basePkgs, analyzed, h.pins, o.client, deepFor);
+  const approvedFor = approvedDeep(o.deep === true, h.pins, approvals);
+  let headDeep = approvedFor;
+  let baseDeep = approvedFor;
+  if (basePkgs !== undefined) {
+    // I3 (R104): the lockfile's script hint (npm `hasInstallScript`) and the registry manifest are the PR's to
+    // edit, and npm runs node-gyp for an on-disk binding.gyp whatever they say. So every head registry entry that
+    // is not identical to a base entry is analysed with deep semantics (its tarball is always read); the cost
+    // follows the PR's lockfile diff. Base entries of those names are analysed deep too, so the comparison is like
+    // with like.
+    const inBase = new Set(basePkgs.map(entryIdentity));
+    const changed = (p: ResolvedPackage): boolean => p.source === 'registry' && !inBase.has(entryIdentity(p));
+    const changedNames = new Set(h.pkgs.filter(changed).map((p) => p.name));
+    headDeep = (p) => approvedFor(p) || changed(p);
+    baseDeep = (p) => approvedFor(p) || changedNames.has(p.name);
+  }
+  const analyzed = await analyzeHead(h.pkgs, o.client, headDeep);
+  const base = basePkgs === undefined ? undefined : await analyzeBase(basePkgs, analyzed, h.pins, o.client, baseDeep);
   const lockfilePms = Object.fromEntries(h.lockfiles.map((l) => [l.path, l.adapter.pm] as const));
   const findings = diff({ head: analyzed, ...(base !== undefined ? { base } : {}), pins: h.pins, pmApprovals: approvals, lockfilePms });
   const count = (k: FindingKind): number => findings.filter((f) => f.kind === k).length;

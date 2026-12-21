@@ -201,6 +201,7 @@ The stage 2 job has `contents: read` to check out the head, `pull-requests: writ
 | `mode` | `analyze` | `analyze` (stage 1, `pull_request`) or `comment` (stage 2, `workflow_run`). |
 | `base` | the pull request base SHA | Base commit for `analyze`. `comment` takes the base from the pull request via the API. |
 | `fail-on` | empty (report only) | Finding kinds that fail the check: `changed`, `new`, `unverifiable`, `pending`, `incomplete`, `any`, `none`. In stage 2 they decide the `scriptkitty` status. |
+| `deep` | `false` | `true` passes `--deep`: every registry tarball is downloaded, whatever the lockfile and the registry manifest say. Entries the pull request adds or changes are downloaded either way. See [What `--deep` adds](usage.md#what---deep-adds). |
 | `registry` | empty | Default registry URL (`scriptkitty check --registry`). |
 | `report-path` | `scriptkitty-report.json` | JSON report, under `$RUNNER_TEMP`. |
 | `sarif-path` | `scriptkitty.sarif` | SARIF (analyze), under `$RUNNER_TEMP`. |

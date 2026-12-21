@@ -86,6 +86,13 @@ function outFile(ctx: ActionContext, cwd: string, name: string, fallback: string
   return file;
 }
 
+/** I3: the `deep` input, `true` or `false` (empty is false); anything else is refused, never read as false. */
+function deepInput(ctx: ActionContext): boolean {
+  const v = input(ctx, 'deep');
+  if (v !== '' && v !== 'true' && v !== 'false') throw new ActionError('deep must be true or false');
+  return v === 'true';
+}
+
 interface Checked {
   code: number;
   report?: Report;
@@ -97,6 +104,7 @@ async function check(ctx: ActionContext, cwd: string, o: { base?: string; report
   if (o.base !== undefined) argv.push('--base', o.base);
   const failOn = input(ctx, 'fail-on');
   if (failOn !== '') argv.push(`--fail-on=${failOn}`);
+  if (deepInput(ctx)) argv.push('--deep');
   const registry = input(ctx, 'registry');
   if (registry !== '') argv.push('--registry', registry);
   let report: Report | undefined;
@@ -274,6 +282,7 @@ function apiError(ctx: ActionContext, e: unknown): void {
 export async function runAction(ctx: ActionContext): Promise<number> {
   try {
     const mode = input(ctx, 'mode') || 'analyze';
+    deepInput(ctx);
     const cwd = path.resolve(ctx.env['GITHUB_WORKSPACE'] || process.cwd(), input(ctx, 'working-directory') || '.');
     if (mode === 'analyze') return await analyze(ctx, cwd);
     if (mode === 'comment') return await comment(ctx, cwd);

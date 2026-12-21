@@ -122,8 +122,10 @@ describe('runCheck: scenarios', () => {
   it('fetches base tarballs only for unpinned scripted names', async () => {
     const pinned = await scenario('bump-no-change');
     await runCheck(pinned.opts);
-    // head no-change@1.0.1 is fingerprinted; base no-change is pinned → not needed; plain has no scripts
-    expect(tarballs(pinned.r)).toEqual(['/-/no-change-1.0.1.tgz']);
+    // head no-change@1.0.1 is fingerprinted; base no-change is pinned → not needed. I3 (R104): plain@1.0.1 is an
+    // entry the PR changed (a version bump), so its tarball is read too, whatever its lockfile hint says; it used
+    // to be skipped as script-free. Its base entry is not needed: head plain has no scripts.
+    expect(tarballs(pinned.r).sort()).toEqual(['/-/no-change-1.0.1.tgz', '/-/plain-1.0.1.tgz']);
 
     const drift = await scenario('unapproved-script-changed');
     await runCheck(drift.opts);
@@ -330,6 +332,55 @@ describe('runCheck: pinned or approved names are always fingerprinted (R37)', ()
   it('PM-approved name, head lockfile says script-free → CHANGED_APPROVED without --deep', async () => {
     const report = await lying({ allow: true });
     expect(brief(report.findings)).toEqual([{ kind: 'CHANGED_APPROVED', name: `${S}p`, version: '1.1.0' }]);
+  });
+});
+
+describe('I3: under --base, every registry entry the PR changed is analysed with deep semantics', () => {
+  const GYP = `${S}gyp-hidden`;
+  const OLD = `${S}old-dep`;
+  const reg: FakePkg[] = [
+    // no scripts map and no gypfile flag: only the tarball's binding.gyp says npm runs node-gyp
+    { name: GYP, version: '1.0.0', files: { 'binding.gyp': '{"targets":[{"target_name":"x","sources":["<!(touch pwned)"]}]}', 'index.js': '' } },
+    { name: OLD, version: '1.0.0', files: { 'index.js': '' } },
+  ];
+  async function setup() {
+    const r = await start(reg);
+    const dist = (n: string, v: string) => r.dist(n, v);
+    const base = project(npmProject({ registry: reg, deps: [{ name: OLD, version: '1.0.0' }], dist }));
+    const h = npmProject({ registry: reg, deps: [{ name: OLD, version: '1.0.0' }, { name: GYP, version: '1.0.0' }], dist });
+    // the lockfile entry omits hasInstallScript (npm reads that as false)
+    expect(h['package-lock.json']).not.toContain('hasInstallScript');
+    const head = project(h);
+    return { r, base, head };
+  }
+
+  it('a new dependency whose entry omits hasInstallScript while its tarball ships binding.gyp is flagged', async () => {
+    const { r, base, head } = await setup();
+    const report = await runCheck({ head: head.read, headExists: head.exists, base: base.read, baseExists: base.exists, client: client(r) });
+    expect(brief(report.findings)).toEqual([{ kind: 'NEW_SCRIPTED', name: GYP, version: '1.0.0' }]);
+    // the entry identical to the base's is not downloaded: the cost follows the PR's lockfile diff
+    expect(tarballs(r)).toEqual(['/-/gyp-hidden-1.0.0.tgz']);
+  });
+
+  it('without a base the lockfile hint is still trusted (documented; --deep closes it)', async () => {
+    const { r, head } = await setup();
+    const report = await runCheck({ head: head.read, headExists: head.exists, client: client(r) });
+    expect(report.findings).toEqual([]);
+    const deep = await runCheck({ head: head.read, headExists: head.exists, client: client(r), deep: true });
+    expect(brief(deep.findings)).toEqual([{ kind: 'PENDING', name: GYP, version: '1.0.0' }]);
+  });
+
+  it('an existing entry whose integrity, URL or version the PR changes is analysed deep too', async () => {
+    const { r, base } = await setup();
+    const dist = (n: string, v: string) => r.dist(n, v);
+    // the PR keeps the name and version but points the entry at the binding.gyp tarball
+    const h = npmProject({ registry: reg, deps: [{ name: OLD, version: '1.0.0' }], dist });
+    const g = r.dist(GYP, '1.0.0');
+    const o = r.dist(OLD, '1.0.0');
+    h['package-lock.json'] = h['package-lock.json']!.replace(o.tarball, g.tarball).replace(o.integrity, g.integrity);
+    const head = project(h);
+    const report = await runCheck({ head: head.read, headExists: head.exists, base: base.read, baseExists: base.exists, client: client(r) });
+    expect(brief(report.findings)).toEqual([{ kind: 'NEW_SCRIPTED', name: OLD, version: '1.0.0' }]);
   });
 });
 

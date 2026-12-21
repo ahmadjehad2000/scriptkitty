@@ -55,7 +55,8 @@ scriptkitty check --base origin/main --fail-on
 - **`--fail-on[=list]`** makes findings fail the run. On its own it means `changed,new,unverifiable`. The list
   can name `changed`, `new`, `unverifiable`, `pending`, `incomplete`, `any` or `none`.
 - **`--deep`** downloads every registry tarball. Without it, a package that the lockfile or the registry manifest
-  says has no install scripts is not downloaded. See [What `--deep` adds](#what---deep-adds).
+  says has no install scripts is not downloaded, unless `--base` is given and the pull request added or changed
+  it. See [What `--deep` adds](#what---deep-adds).
 - **`--offline`** uses only the local cache. A package missing from it is `INCOMPLETE`.
 - **`--registry <url>`** sets the default registry. **`--lockfile <path>`** analyses only that lockfile.
 - **`--format text|json|sarif|gitlab`** and **`--output <file>`** choose the report format and where it goes.
@@ -141,4 +142,13 @@ stored by integrity and checked against it again on every read, because the cach
 By default scriptkitty downloads a tarball only when the lockfile or the registry manifest says the package has
 install scripts. An npm lockfile entry with no `hasInstallScript`, or a manifest without install scripts, is
 trusted. A tarball whose own `package.json` disagrees, or that ships a `binding.gyp` npm would build, slips
-through. `--deep` downloads and reads every registry tarball. It is slower and closes that gap.
+through.
+
+With `--base`, that trust covers only entries the base already had. Every registry entry that the pull request adds
+or changes (name, version, integrity, URL or script hint) is downloaded and read whatever its hint says, and so are
+the base entries of the same name. The cost follows the pull request's lockfile diff. Without a base, the hints
+decide.
+
+`--deep` downloads and reads every registry tarball, including the ones the base already had. It is slower and
+closes the gap for those too. In CI, set the Action's `deep: true` input or the GitLab variable
+`SCRIPTKITTY_DEEP: "true"`.

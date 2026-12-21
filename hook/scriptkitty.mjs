@@ -10857,6 +10857,7 @@ function approvedDeep(deep, pins, approvals) {
   let approved = new Set(approvals.map((a) => a.name));
   return (p) => deep || has4(pins.registry, p.name) || approved.has(p.name);
 }
+var entryIdentity = (p) => JSON.stringify([p.name, p.version, p.integrity ?? null, p.resolved ?? null, p.hasInstallScript]);
 async function analyzeSplit(pkgs, client, deepFor) {
   let [deepRun, plainRun] = await Promise.all([
     analyzeAll(pkgs, client, deepFor, { deep: !0 }),
@@ -10898,7 +10899,12 @@ async function runCheck(o) {
     let committed = await committedTree(o, h);
     h.pkgs = await applyBerryCache(h.pkgs, h.lockfiles, committed, o.base), h.pkgs = await applyCommittedNodeModules(h.pkgs, h.lockfiles, committed, o.base);
   }
-  let deepFor = approvedDeep(o.deep === !0, h.pins, approvals), analyzed = await analyzeHead(h.pkgs, o.client, deepFor), base = basePkgs === void 0 ? void 0 : await analyzeBase(basePkgs, analyzed, h.pins, o.client, deepFor), lockfilePms = Object.fromEntries(h.lockfiles.map((l) => [l.path, l.adapter.pm])), findings = diff({ head: analyzed, ...base !== void 0 ? { base } : {}, pins: h.pins, pmApprovals: approvals, lockfilePms }), count = (k) => findings.filter((f) => f.kind === k).length;
+  let approvedFor = approvedDeep(o.deep === !0, h.pins, approvals), headDeep = approvedFor, baseDeep = approvedFor;
+  if (basePkgs !== void 0) {
+    let inBase = new Set(basePkgs.map(entryIdentity)), changed = (p) => p.source === "registry" && !inBase.has(entryIdentity(p)), changedNames = new Set(h.pkgs.filter(changed).map((p) => p.name));
+    headDeep = (p) => approvedFor(p) || changed(p), baseDeep = (p) => approvedFor(p) || changedNames.has(p.name);
+  }
+  let analyzed = await analyzeHead(h.pkgs, o.client, headDeep), base = basePkgs === void 0 ? void 0 : await analyzeBase(basePkgs, analyzed, h.pins, o.client, baseDeep), lockfilePms = Object.fromEntries(h.lockfiles.map((l) => [l.path, l.adapter.pm])), findings = diff({ head: analyzed, ...base !== void 0 ? { base } : {}, pins: h.pins, pmApprovals: approvals, lockfilePms }), count = (k) => findings.filter((f) => f.kind === k).length;
   return {
     schemaVersion: 1,
     tool: { name: "scriptkitty", version: VERSION },

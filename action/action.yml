@@ -20,6 +20,9 @@ inputs:
   fail-on:
     description: Comma-separated finding kinds that fail the check (changed,new,unverifiable,pending,incomplete,any,none). Empty is report-only.
     default: ''
+  deep:
+    description: true downloads every registry tarball (`scriptkitty check --deep`), ignoring the install-script hints of the lockfile and the registry manifest. Entries the pull request adds or changes are always checked this way.
+    default: 'false'
   registry:
     description: Default registry URL, as `scriptkitty check --registry`.
     default: ''

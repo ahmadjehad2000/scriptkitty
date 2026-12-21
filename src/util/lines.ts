@@ -13,27 +13,45 @@ export function quoteClip(s: string, max = 80): string {
   return JSON.stringify(clipped);
 }
 
-const KEY_RE = /^[ \t]*("(?:[^"\\\n]|\\.)*")[ \t]*:[ \t]*\{/gm;
-
 /**
- * One linear pass: 1-based line of the first `"<key>": {` occurrence for every object-valued key.
- * Keys are decoded with JSON.parse; first occurrence wins.
+ * One linear, regex-free pass: 1-based line of the first `"<key>": {` occurrence (key at line start,
+ * after spaces/tabs) for every object-valued key. Keys are decoded with JSON.parse; first wins.
  */
 export function objectKeyLines(content: string): Map<string, number> {
   const out = new Map<string, number>();
+  const n = content.length;
+  const blank = (i: number): number => {
+    while (i < n && (content[i] === ' ' || content[i] === '\t')) i++;
+    return i;
+  };
   let line = 1;
-  let pos = 0;
-  KEY_RE.lastIndex = 0;
-  for (let m = KEY_RE.exec(content); m !== null; m = KEY_RE.exec(content)) {
-    for (let i = content.indexOf('\n', pos); i >= 0 && i < m.index; i = content.indexOf('\n', i + 1)) line++;
-    pos = m.index;
-    let k: unknown;
-    try {
-      k = JSON.parse(m[1]!);
-    } catch {
-      continue;
+  let i = 0;
+  while (i < n) {
+    let eol = content.indexOf('\n', i);
+    if (eol < 0) eol = n;
+    let j = blank(i);
+    if (content[j] === '"') {
+      const start = j;
+      j++;
+      while (j < eol && content[j] !== '"') j += content[j] === '\\' ? 2 : 1;
+      if (j < eol) {
+        const lit = content.slice(start, j + 1);
+        j = blank(j + 1);
+        if (content[j] === ':') {
+          j = blank(j + 1);
+          if (content[j] === '{') {
+            try {
+              const k: unknown = JSON.parse(lit);
+              if (typeof k === 'string' && !out.has(k)) out.set(k, line);
+            } catch {
+              /* skip */
+            }
+          }
+        }
+      }
     }
-    if (typeof k === 'string' && !out.has(k)) out.set(k, line);
+    i = eol + 1;
+    line++;
   }
   return out;
 }

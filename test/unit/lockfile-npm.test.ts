@@ -105,6 +105,18 @@ describe('npm adapter', () => {
     expect(p).toHaveLength(1);
   });
 
+  it('10 MiB line-leading string or key does not throw and is fast', () => {
+    const big = 'a'.repeat(10 * 1024 * 1024);
+    for (const text of [
+      `{"lockfileVersion":3,"packages":{"node_modules/x":{"version":"1.0.0"}},\n"junk":[\n  "${big}"\n]}`,
+      `{\n"lockfileVersion":3,\n"packages":{"node_modules/x":{"version":"1.0.0"}},\n"${big}": {}\n}`,
+    ]) {
+      const t = Date.now();
+      expect(npmAdapter.parse(text, 'p')).toHaveLength(1);
+      expect(Date.now() - t).toBeLessThan(1000);
+    }
+  });
+
   it('quoteClip clips and quotes', () => {
     expect(quoteClip('a\nb')).toBe('"a\\nb"');
     expect(quoteClip('x'.repeat(100))).toBe('"' + 'x'.repeat(80) + '…"');

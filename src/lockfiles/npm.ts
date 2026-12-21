@@ -69,7 +69,12 @@ export const npmAdapter: LockfileAdapter = {
     }
     if (!isObj(doc.packages)) throw new LockfileError(`${lockfilePath}: "packages" is not an object`);
     const pkgs = doc.packages;
-    const lines = objectKeyLines(content);
+    let lines = new Map<string, number>();
+    try {
+      lines = objectKeyLines(content);
+    } catch {
+      // line numbers are cosmetic
+    }
     const out: ResolvedPackage[] = [];
     for (const [key, raw] of Object.entries(pkgs)) {
       if (key === '') continue;

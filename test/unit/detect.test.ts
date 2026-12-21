@@ -8,37 +8,38 @@ import { fsExists, fsReader } from '../../src/util/fsread.js';
 import { UsageError } from '../../src/core/model.js';
 
 const mem = (files: Record<string, string>) => async (p: string) => files[p];
+const det = (files: Record<string, string>) => detectLockfiles(mem(files), async (p) => files[p] !== undefined);
 const LOCK = '{"lockfileVersion":3,"packages":{}}';
 
 describe('detectLockfiles', () => {
   it('picks npm', async () => {
-    const r = await detectLockfiles(mem({ 'package-lock.json': LOCK }));
+    const r = await det({ 'package-lock.json': LOCK });
     expect(r.map((x) => [x.path, x.adapter.pm])).toEqual([['package-lock.json', 'npm']]);
   });
   it('shrinkwrap wins over package-lock', async () => {
-    const r = await detectLockfiles(mem({ 'package-lock.json': LOCK, 'npm-shrinkwrap.json': LOCK }));
+    const r = await det({ 'package-lock.json': LOCK, 'npm-shrinkwrap.json': LOCK });
     expect(r.map((x) => x.path)).toEqual(['npm-shrinkwrap.json']);
   });
   it('bun.lockb alone is an error with remedy', async () => {
-    await expect(detectLockfiles(mem({ 'bun.lockb': 'x' }))).rejects.toThrow(/bun install --save-text-lockfile/);
+    await expect(det({ 'bun.lockb': 'x' })).rejects.toThrow(/bun install --save-text-lockfile/);
   });
   it('bun.lockb beside another lockfile is still an error; with bun.lock it is fine', async () => {
-    await expect(detectLockfiles(mem({ 'package-lock.json': LOCK, 'bun.lockb': 'x' }))).rejects.toThrow(/bun install --save-text-lockfile/);
-    await expect(detectLockfiles(mem({ 'package-lock.json': LOCK, 'bun.lockb': 'x', 'bun.lock': '{}' }))).rejects.toThrow(/unsupported lockfile format: "bun.lock"/);
+    await expect(det({ 'package-lock.json': LOCK, 'bun.lockb': 'x' })).rejects.toThrow(/bun install --save-text-lockfile/);
+    await expect(det({ 'package-lock.json': LOCK, 'bun.lockb': 'x', 'bun.lock': '{}' })).rejects.toThrow(/unsupported lockfile format: "bun.lock"/);
   });
   it('a listed lockfile with no accepting adapter fails closed', async () => {
-    await expect(detectLockfiles(mem({ 'package-lock.json': LOCK, 'deno.lock': '{}' }))).rejects.toThrow(/unsupported lockfile format: "deno.lock"/);
+    await expect(det({ 'package-lock.json': LOCK, 'deno.lock': '{}' })).rejects.toThrow(/unsupported lockfile format: "deno.lock"/);
   });
   it('no lockfile', async () => {
-    await expect(detectLockfiles(mem({}))).rejects.toThrow(/no supported lockfile found/);
-    await expect(detectLockfiles(mem({}))).rejects.toBeInstanceOf(LockfileError);
+    await expect(det({})).rejects.toThrow(/no supported lockfile found/);
+    await expect(det({})).rejects.toBeInstanceOf(LockfileError);
   });
   it('uses registered adapters, sniffing by accepts()', async () => {
     const berry = { pm: 'yarn-berry' as const, filenames: ['yarn.lock'], accepts: (c: string) => c.includes('__metadata:'), parse: () => [] };
     registerAdapter(berry);
-    const r = await detectLockfiles(mem({ 'yarn.lock': '__metadata:\n  version: 8' }));
+    const r = await det({ 'yarn.lock': '__metadata:\n  version: 8' });
     expect(r[0]?.adapter.pm).toBe('yarn-berry');
-    await expect(detectLockfiles(mem({ 'yarn.lock': '# classic' }))).rejects.toThrow(/unsupported lockfile format: "yarn.lock"/);
+    await expect(det({ 'yarn.lock': '# classic' })).rejects.toThrow(/unsupported lockfile format: "yarn.lock"/);
   });
 });
 

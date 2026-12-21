@@ -22,7 +22,7 @@ const ORDER = [
 
 export async function detectLockfiles(
   read: ReadFile,
-  exists: (relPath: string) => Promise<boolean> = async (p) => (await read(p)) !== undefined,
+  exists: (relPath: string) => Promise<boolean>,
 ): Promise<{ path: string; adapter: LockfileAdapter; content: string }[]> {
   const out: { path: string; adapter: LockfileAdapter; content: string }[] = [];
   // Bun reads bun.lockb when bun.lock is absent, so it is authoritative regardless of other lockfiles.

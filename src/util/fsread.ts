@@ -49,7 +49,14 @@ export function fsExists(root: string): (relPath: string) => Promise<boolean> {
   rootReal.catch(() => undefined);
   return async (relPath) => {
     const real = await resolveInside(rootAbs, rootReal, relPath);
-    return real !== undefined && (await fs.stat(real)).isFile();
+    if (real === undefined) return false;
+    try {
+      return (await fs.stat(real)).isFile();
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+      throw new UsageError(`cannot stat ${quoteClip(relPath)}: ${code ?? 'error'}`);
+    }
   };
 }
 

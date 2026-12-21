@@ -1,6 +1,7 @@
 /**
  * Read files as of a git revision (the `--base` side of a check). Only `git` is spawned, via
- * execFile (no shell); user strings are validated before they reach its argv.
+ * execFile (no shell) of an absolute path found by locateGit (I1); user strings are validated before they reach
+ * its argv.
  *
  * The ref is resolved once to a commit SHA (`rev-parse --verify --quiet <ref>^{commit}`); an
  * unknown ref is a usage error that points at shallow CI checkouts (Review Focus 5) rather than a
@@ -11,6 +12,9 @@
  */
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
+import { access, realpath, stat } from 'node:fs/promises';
+import * as path from 'node:path';
 import { UsageError } from '../core/model.js';
 import { checkRel, MAX_FILE_BYTES, type DigestFile, type DirEntry, type GitlinkOf, type LinkTarget, type ReadFile } from './fsread.js';
 import { quoteClip } from './lines.js';
@@ -31,9 +35,104 @@ interface Run {
   stderr: string;
 }
 
-function git(cwd: string, args: string[]): Promise<Run> {
+/** File-system lookups locateGit makes (injectable so the Windows rules are testable anywhere). */
+export interface GitLookupFs {
+  /** A regular file the current user may execute (on Windows: a regular file). */
+  isExecutableFile(p: string): Promise<boolean>;
+  realpath(p: string): Promise<string>;
+  exists(p: string): Promise<boolean>;
+}
+
+const realFs: GitLookupFs = {
+  async isExecutableFile(p) {
+    try {
+      if (!(await stat(p)).isFile()) return false;
+      if (process.platform === 'win32') return true;
+      await access(p, fsConstants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  realpath: (p) => realpath(p),
+  async exists(p) {
+    try {
+      await stat(p);
+      return true;
+    } catch {
+      return false;
+    }
+  },
+};
+
+/**
+ * I1 (R104): the absolute path of the git executable to run for a checkout in `cwd`. execFile('git', { cwd }) would
+ * let the checkout choose it: libuv on Windows looks in `cwd` before PATH (adding `.com`, then `.exe`), and execvp
+ * on POSIX searches `cwd` for an empty or `.` PATH entry. Only absolute PATH entries count, and each is skipped when
+ * it (by realpath) or the git found in it lies inside the checkout: the nearest ancestor of `cwd` (inclusive) with
+ * a `.git` entry, and `cwd` itself. Windows: `git.com` then `git.exe` (execFile cannot run `git.cmd` without a
+ * shell), PATH read case-insensitively. None → a usage error; git is never looked up any other way.
+ */
+export async function locateGit(o: { platform: NodeJS.Platform; cwd: string; env: Record<string, string | undefined>; fs?: GitLookupFs }): Promise<string> {
+  const win = o.platform === 'win32';
+  const P = win ? path.win32 : path.posix;
+  const fs = o.fs ?? realFs;
+  let pathVar: string | undefined;
+  for (const [k, v] of Object.entries(o.env)) if ((win ? k.toUpperCase() : k) === 'PATH' && v !== undefined) pathVar = v;
+  const canon = async (p: string): Promise<string> => {
+    const r = await fs.realpath(p).catch(() => P.resolve(p));
+    return win ? r.toLowerCase() : r;
+  };
+  const cwd = P.resolve(o.cwd);
+  const roots = [await canon(cwd)];
+  for (let d = cwd; ; d = P.dirname(d)) {
+    if (await fs.exists(P.join(d, '.git'))) {
+      roots.push(await canon(d));
+      break;
+    }
+    if (P.dirname(d) === d) break;
+  }
+  const inside = (p: string): boolean =>
+    roots.some((r) => {
+      const rel = P.relative(r, p);
+      return rel === '' || (!rel.startsWith('..') && !P.isAbsolute(rel));
+    });
+  const names = win ? ['git.com', 'git.exe'] : ['git'];
+  for (const dir of (pathVar ?? '').split(win ? ';' : ':')) {
+    const d = win ? dir.replace(/^"(.*)"$/, '$1') : dir;
+    if (d === '' || !P.isAbsolute(d) || (win && !/^[A-Za-z]:[\\/]|^[\\/]{2}/.test(d))) continue;
+    if (inside(await canon(d))) continue;
+    for (const n of names) {
+      const file = P.join(d, n);
+      if (!(await fs.isExecutableFile(file))) continue;
+      if (inside(await canon(file))) continue;
+      return file;
+    }
+  }
+  throw new UsageError('cannot find git: no absolute PATH entry outside the checkout holds a git executable');
+}
+
+const located = new Map<string, Promise<string>>();
+
+/** locateGit for this process, once per (PATH, cwd). */
+function gitPath(cwd: string): Promise<string> {
+  const key = `${process.env['PATH'] ?? process.env['Path'] ?? ''}\0${cwd}`;
+  let p = located.get(key);
+  if (p === undefined) {
+    p = locateGit({ platform: process.platform, cwd, env: process.env });
+    // a failed lookup is not cached: PATH or the file system may change
+    p.catch(() => located.delete(key));
+    located.set(key, p);
+  }
+  return p;
+}
+
+async function git(cwd: string, args: string[]): Promise<Run> {
+  const exe = await gitPath(cwd);
   return new Promise((resolve, reject) => {
-    execFile('git', args, { cwd, maxBuffer: MAX_BUFFER, encoding: 'buffer', windowsHide: true }, (err, stdout, stderr) => {
+    // I1: an absolute executable path, so neither cwd nor a relative PATH entry can choose the program;
+    // cwd stays the checkout, so git's own repository discovery and relative paths are unchanged
+    execFile(exe, args, { cwd, maxBuffer: MAX_BUFFER, encoding: 'buffer', windowsHide: true }, (err, stdout, stderr) => {
       const errText = stderr.toString('utf8');
       if (err === null) return resolve({ code: 0, stdout, stderr: errText });
       const code = (err as NodeJS.ErrnoException).code as unknown;

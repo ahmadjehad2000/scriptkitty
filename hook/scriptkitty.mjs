@@ -5898,8 +5898,8 @@ var require_public_api = __commonJS(function(exports) {
 
 // src/cli.ts
 import { randomBytes as randomBytes2 } from "node:crypto";
-import { readFile as readFile2, rename as rename2, rm as rm2, stat as stat2, writeFile as writeFile2 } from "node:fs/promises";
-import * as path7 from "node:path";
+import { readFile as readFile2, rename as rename2, rm as rm2, stat as stat3, writeFile as writeFile2 } from "node:fs/promises";
+import * as path8 from "node:path";
 
 // src/core/engine.ts
 import * as path5 from "node:path";
@@ -11226,10 +11226,79 @@ function fsReader(root, opts = {}) {
 // src/util/git.ts
 import { execFile } from "node:child_process";
 import { createHash as createHash5 } from "node:crypto";
-var REF_RE = /^[A-Za-z0-9._/@^~{}-]+$/, OID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/, MAX_BUFFER = 67108864;
-function git(cwd, args) {
+import { constants as fsConstants } from "node:fs";
+import { access, realpath as realpath2, stat as stat2 } from "node:fs/promises";
+import * as path7 from "node:path";
+var REF_RE = /^[A-Za-z0-9._/@^~{}-]+$/, OID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/, MAX_BUFFER = 67108864, realFs = {
+  async isExecutableFile(p) {
+    try {
+      if (!(await stat2(p)).isFile())
+        return !1;
+      if (process.platform === "win32")
+        return !0;
+      return await access(p, fsConstants.X_OK), !0;
+    } catch {
+      return !1;
+    }
+  },
+  realpath: (p) => realpath2(p),
+  async exists(p) {
+    try {
+      return await stat2(p), !0;
+    } catch {
+      return !1;
+    }
+  }
+};
+async function locateGit(o) {
+  let win = o.platform === "win32", P = win ? path7.win32 : path7.posix, fs = o.fs ?? realFs, pathVar;
+  for (let [k, v] of Object.entries(o.env))
+    if ((win ? k.toUpperCase() : k) === "PATH" && v !== void 0)
+      pathVar = v;
+  let canon = async (p) => {
+    let r = await fs.realpath(p).catch(() => P.resolve(p));
+    return win ? r.toLowerCase() : r;
+  }, cwd = P.resolve(o.cwd), roots = [await canon(cwd)];
+  for (let d = cwd;; d = P.dirname(d)) {
+    if (await fs.exists(P.join(d, ".git"))) {
+      roots.push(await canon(d));
+      break;
+    }
+    if (P.dirname(d) === d)
+      break;
+  }
+  let inside = (p) => roots.some((r) => {
+    let rel = P.relative(r, p);
+    return rel === "" || !rel.startsWith("..") && !P.isAbsolute(rel);
+  }), names = win ? ["git.com", "git.exe"] : ["git"];
+  for (let dir of (pathVar ?? "").split(win ? ";" : ":")) {
+    let d = win ? dir.replace(/^"(.*)"$/, "$1") : dir;
+    if (d === "" || !P.isAbsolute(d) || win && !/^[A-Za-z]:[\\/]|^[\\/]{2}/.test(d))
+      continue;
+    if (inside(await canon(d)))
+      continue;
+    for (let n of names) {
+      let file = P.join(d, n);
+      if (!await fs.isExecutableFile(file))
+        continue;
+      if (inside(await canon(file)))
+        continue;
+      return file;
+    }
+  }
+  throw new UsageError("cannot find git: no absolute PATH entry outside the checkout holds a git executable");
+}
+var located = /* @__PURE__ */ new Map;
+function gitPath(cwd) {
+  let key = `${process.env.PATH ?? process.env.Path ?? ""}\x00${cwd}`, p = located.get(key);
+  if (p === void 0)
+    p = locateGit({ platform: process.platform, cwd, env: process.env }), p.catch(() => located.delete(key)), located.set(key, p);
+  return p;
+}
+async function git(cwd, args) {
+  let exe = await gitPath(cwd);
   return new Promise((resolve, reject) => {
-    execFile("git", args, { cwd, maxBuffer: MAX_BUFFER, encoding: "buffer", windowsHide: !0 }, (err, stdout, stderr) => {
+    execFile(exe, args, { cwd, maxBuffer: MAX_BUFFER, encoding: "buffer", windowsHide: !0 }, (err, stdout, stderr) => {
       let errText = stderr.toString("utf8");
       if (err === null)
         return resolve({ code: 0, stdout, stderr: errText });
@@ -11521,7 +11590,7 @@ function mrNoteBody(r, o) {
 }
 
 // src/registry/cache.ts
-import { constants as fsConstants, mkdir, open as open2, rename, rm, writeFile } from "node:fs/promises";
+import { constants as fsConstants2, mkdir, open as open2, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join as join2 } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -11534,7 +11603,7 @@ function createFsCache(dir, maxBytes = 209715200) {
     async get(key) {
       let file = join2(dir, sha256Hex(key)), fh;
       try {
-        let flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+        let flags = fsConstants2.O_RDONLY | (fsConstants2.O_NOFOLLOW ?? 0) | (fsConstants2.O_NONBLOCK ?? 0);
         fh = await open2(file, flags);
         let st = await fh.stat();
         if (!st.isFile())
@@ -11572,7 +11641,7 @@ function createFsCache(dir, maxBytes = 209715200) {
 }
 
 // src/registry/config.ts
-import { readFile, realpath as realpath2 } from "node:fs/promises";
+import { readFile, realpath as realpath3 } from "node:fs/promises";
 import { homedir as homedir2 } from "node:os";
 import { join as join3, resolve as resolve2, sep as sep2 } from "node:path";
 var DEFAULT_REGISTRY = "https://registry.npmjs.org/", ENV_REF = /\$\{([^}]*)\}/g, ENV_NAME = /^[A-Za-z0-9_]+$/, DEFAULT_ALLOWED_ENV = ["NPM_TOKEN", "NODE_AUTH_TOKEN", "NPM_AUTH_TOKEN", "YARN_NPM_AUTH_TOKEN"];
@@ -11663,7 +11732,7 @@ function loadRegistryConfig(opts) {
   };
   return Object.defineProperty(config, "toString", { value: () => "[RegistryConfig]", enumerable: !1 }), config;
 }
-var realOr = (p) => realpath2(p).catch(() => resolve2(p)), nonEmpty2 = (s) => s === void 0 || s === "" ? void 0 : s;
+var realOr = (p) => realpath3(p).catch(() => resolve2(p)), nonEmpty2 = (s) => s === void 0 || s === "" ? void 0 : s;
 async function isInside(file, dir) {
   let [f, d] = await Promise.all([realOr(file), realOr(dir)]);
   return f === d || f.startsWith(d.endsWith(sep2) ? d : d + sep2);
@@ -12201,18 +12270,18 @@ function noMatch(what, name) {
   return new UsageError(`${what}: ${q3(name)}${hint}`);
 }
 async function atomicWrite(dir, name, text, label) {
-  let tmp = path7.join(dir, `.${name}.${randomBytes2(6).toString("hex")}.tmp`);
+  let tmp = path8.join(dir, `.${name}.${randomBytes2(6).toString("hex")}.tmp`);
   try {
-    await writeFile2(tmp, text, { mode: 420, flag: "wx" }), await rename2(tmp, path7.join(dir, name));
+    await writeFile2(tmp, text, { mode: 420, flag: "wx" }), await rename2(tmp, path8.join(dir, name));
   } catch (e) {
     throw await rm2(tmp, { force: !0 }), new UsageError(`cannot write ${label}: ${errCode(e)}`);
   }
 }
 var errCode = (e) => e.code ?? "error";
 async function baseLockfileReader(io, file, head, headExists, lockfile) {
-  let abs = path7.resolve(io.cwd, file), content;
+  let abs = path8.resolve(io.cwd, file), content;
   try {
-    if ((await stat2(abs)).size > MAX_FILE_BYTES)
+    if ((await stat3(abs)).size > MAX_FILE_BYTES)
       throw new UsageError(`--base-lockfile ${q3(file)} is too large`);
     content = await readFile2(abs, "utf8");
   } catch (e) {
@@ -12240,9 +12309,9 @@ async function check(io, a, deps) {
   let failOn = parseFailOn(a.flags.get("fail-on")), baseRef = str3(a, "base"), baseFile = str3(a, "base-lockfile");
   if (baseRef !== void 0 && baseFile !== void 0)
     throw new UsageError("--base and --base-lockfile cannot be used together");
-  let lockfile = str3(a, "lockfile"), output = str3(a, "output"), outAbs = output === void 0 ? void 0 : path7.resolve(io.cwd, output);
+  let lockfile = str3(a, "lockfile"), output = str3(a, "output"), outAbs = output === void 0 ? void 0 : path8.resolve(io.cwd, output);
   if (output !== void 0 && outAbs !== void 0) {
-    if (!await stat2(path7.dirname(outAbs)).then((st) => st.isDirectory(), () => !1))
+    if (!await stat3(path8.dirname(outAbs)).then((st) => st.isDirectory(), () => !1))
       throw new UsageError(`cannot write --output ${q3(output)}: parent directory does not exist`);
   }
   let head = fsReader(io.cwd), headExists = fsExists(io.cwd), base, projectRead = head;
@@ -12269,7 +12338,7 @@ async function check(io, a, deps) {
   if (output === void 0 || outAbs === void 0)
     io.stdout(text);
   else
-    await atomicWrite(path7.dirname(outAbs), path7.basename(outAbs), text, `--output ${q3(output)}`);
+    await atomicWrite(path8.dirname(outAbs), path8.basename(outAbs), text, `--output ${q3(output)}`);
   return exitCode(report.findings, failOn);
 }
 var writePins = (io, pins) => atomicWrite(io.cwd, PIN_FILENAME, serializePins(pins), PIN_FILENAME), id = (a) => `${t(a.pkg.name)}@${t(a.pkg.version)}`, where = (a) => `${t(a.pkg.lockfile)}${a.pkg.line !== void 0 ? `:${a.pkg.line}` : ""}`;
@@ -12383,9 +12452,9 @@ async function gitlabNote(io, a, deps) {
     throw new UsageError("gitlab-note needs CI_API_V4_URL");
   if (projectId === void 0 || projectId === "")
     throw new UsageError("gitlab-note needs CI_PROJECT_ID");
-  let abs = path7.resolve(io.cwd, file), text;
+  let abs = path8.resolve(io.cwd, file), text;
   try {
-    if ((await stat2(abs)).size > MAX_FILE_BYTES)
+    if ((await stat3(abs)).size > MAX_FILE_BYTES)
       throw new UsageError(`--report ${q3(file)} is too large`);
     text = await readFile2(abs, "utf8");
   } catch (e) {

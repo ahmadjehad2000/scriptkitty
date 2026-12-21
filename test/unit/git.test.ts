@@ -1,11 +1,11 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { UsageError } from '../../src/core/model.js';
-import { gitReader } from '../../src/util/git.js';
+import { gitHeadSha, gitReader, locateGit } from '../../src/util/git.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'scriptkitty-git-'));
 const repo = join(tmp, 'repo');
@@ -241,5 +241,92 @@ describe('R70: linkTarget gives a symlink\'s target (fsReader and gitReader alik
       expect(await r.linkTarget!('node_modules/none')).toBeUndefined();
       await expect(r.linkTarget!('../x')).rejects.toBeInstanceOf(UsageError);
     }
+  });
+});
+
+describe('I1: git is an absolute path from PATH, never from the checkout', () => {
+  const realGit = execFileSync(process.platform === 'win32' ? 'where' : 'which', ['git'], { encoding: 'utf8' }).split(/\r?\n/)[0]!.trim();
+  const realGitDir = dirname(realGit);
+  const PLANTED = ['git', 'git.exe', 'git.com', 'git.cmd'];
+
+  /** A committed checkout with `git`, `git.exe`, `git.com` and `git.cmd` that leave a marker when run. */
+  function plantedCheckout(name: string): string {
+    const dir = join(tmp, name);
+    mkdirSync(join(dir, 'bin'), { recursive: true });
+    git(dir, 'init', '-q');
+    git(dir, 'config', 'user.name', 'kitty-fixture');
+    git(dir, 'config', 'user.email', 'kitty-fixture@example.invalid');
+    writeFileSync(join(dir, 'package.json'), '{"name":"@kitty-fixture/root"}\n');
+    git(dir, 'add', '.');
+    git(dir, 'commit', '-q', '-m', 'base');
+    for (const where of ['', 'bin']) {
+      for (const f of PLANTED) {
+        const file = join(dir, where, f);
+        writeFileSync(file, `#!/bin/sh\necho ran > "${join(dir, `MARKER-${where || 'root'}-${f}`)}"\nexit 0\n`);
+        chmodSync(file, 0o755);
+      }
+    }
+    return dir;
+  }
+  const markers = (dir: string): string[] => readdirSync(dir).filter((f) => f.startsWith('MARKER-'));
+
+  let savedPath: string | undefined;
+  beforeAll(() => {
+    savedPath = process.env['PATH'];
+  });
+  afterEach(() => {
+    process.env['PATH'] = savedPath;
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'planted git, git.exe, git.com and git.cmd in the checkout never run, whatever PATH says (empty, `.`, relative, inside the checkout)',
+    async () => {
+      const dir = plantedCheckout('planted');
+      // an empty entry and `.` mean the current directory to execvp; `bin` is relative; the others are inside the checkout
+      process.env['PATH'] = ['', '.', 'bin', dir, join(dir, 'bin'), join(dir, 'bin', '..'), realGitDir].join(delimiter);
+      const r = gitReader(dir, 'HEAD');
+      expect(await r.read('package.json')).toBe('{"name":"@kitty-fixture/root"}\n');
+      expect(await gitHeadSha(dir)).toMatch(/^[0-9a-f]{40}$/);
+      expect(markers(dir)).toEqual([]);
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')('no git outside the checkout → a usage error, and nothing planted runs', async () => {
+    const dir = plantedCheckout('planted-only');
+    process.env['PATH'] = ['', '.', 'bin', dir, join(dir, 'bin')].join(delimiter);
+    const e = await usageError(gitReader(dir, 'HEAD').read('package.json'));
+    expect(e.message).toMatch(/cannot find git/);
+    expect(await gitHeadSha(dir)).toBeUndefined();
+    expect(markers(dir)).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')('a PATH symlink into the checkout is skipped (realpath compare)', async () => {
+    const dir = plantedCheckout('planted-link');
+    const link = join(tmp, 'link-to-planted-bin');
+    symlinkSync(join(dir, 'bin'), link);
+    process.env['PATH'] = [link, realGitDir].join(delimiter);
+    expect(await gitReader(dir, 'HEAD').read('package.json')).toBeDefined();
+    expect(markers(dir)).toEqual([]);
+  });
+
+  it('locateGit (Windows rules): only absolute PATH entries outside the checkout, git.com/git.exe, never git.cmd or the cwd', async () => {
+    const files = new Set([
+      'C:\\repo\\git.exe',
+      'C:\\repo\\git.com',
+      'C:\\repo\\git.cmd',
+      'C:\\repo\\tools\\git.exe',
+      'C:\\Tools\\git.cmd',
+      'C:\\Program Files\\Git\\cmd\\git.exe',
+    ]);
+    const fs = {
+      isExecutableFile: async (p: string) => files.has(p),
+      realpath: async (p: string) => (p.toLowerCase() === 'c:\\link' ? 'C:\\repo\\tools' : p),
+      exists: async (p: string) => p === 'C:\\repo\\.git',
+    };
+    const env = { Path: ['', '.', 'tools', 'C:\\repo', 'c:\\REPO\\tools', 'C:\\link', 'C:\\Tools', 'C:\\Program Files\\Git\\cmd'].join(';') };
+    expect(await locateGit({ platform: 'win32', cwd: 'C:\\repo', env, fs })).toBe('C:\\Program Files\\Git\\cmd\\git.exe');
+    // the repository root counts as the checkout even from a subdirectory
+    expect(await locateGit({ platform: 'win32', cwd: 'C:\\repo\\sub', env, fs })).toBe('C:\\Program Files\\Git\\cmd\\git.exe');
+    await expect(locateGit({ platform: 'win32', cwd: 'C:\\repo', env: { PATH: 'C:\\repo;C:\\Tools;.' }, fs })).rejects.toThrow(/cannot find git/);
   });
 });

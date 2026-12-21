@@ -15,7 +15,11 @@ import { LockfileError, type LockfileAdapter } from './types.js';
 const HEADER = '# yarn lockfile v1';
 const HEX40 = /^[0-9a-f]{40}$/i;
 const CODELOAD = /^https:\/\/codeload\.github\.com\/[^/?#]+\/[^/?#]+\/tar\.gz\/([^/?#]+)$/i;
-const URL_RANGE = /^(https?:|git\+|git:|file:|link:|github:|gitlab:|bitbucket:)/i;
+// yarn 1.22.22 (resolvers/index.js, exotics in this order): git, tarball, github, file, link, gitlab, gist,
+// bitbucket; `isVersion` is a case-sensitive startsWith / regex on the range.
+const GIT_MATCHERS = [/^git:/, /^git\+.+:/, /^ssh:/, /^https?:.+\.git$/, /^https?:.+\.git#.+/];
+const GIT_HOSTS = ['github.com', 'gitlab.com', 'bitbucket.com', 'bitbucket.org'];
+const GITHUB_SHORTHAND = /^[^:@%/\s.-][^:@%/\s]*[/][^:@\s/%]+(?:#.*)?$/;
 const SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 const NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/i;
 // R49: a field name is only accepted when it is one yarn writes; yarn reads `name`, `registry` etc. into its
@@ -224,7 +228,7 @@ export function parseYarnV1(content: string, path = 'yarn.lock'): Record<string,
 const validName = (n: string): boolean => n.length <= 214 && NAME.test(n);
 
 /** `name@range`, with an `npm:` alias resolved to the real package name. */
-function specifierName(spec: string): { name: string; range: string } | undefined {
+function specifierName(spec: string): { name: string; range: string; raw: string } | undefined {
   const at = spec.indexOf('@', 1);
   if (at < 1) return undefined;
   const name = spec.slice(0, at);
@@ -235,9 +239,32 @@ function specifierName(spec: string): { name: string; range: string } | undefine
     const rat = real.indexOf('@', 1);
     const rname = rat < 0 ? real : real.slice(0, rat);
     if (!validName(rname)) return undefined;
-    return { name: rname, range: rat < 0 ? '' : real.slice(rat + 1) };
+    return { name: rname, range: rat < 0 ? '' : real.slice(rat + 1), raw: range };
   }
-  return { name, range };
+  return { name, range, raw: range };
+}
+
+type RangeKind = 'git' | 'tarball' | 'file' | 'link' | 'other';
+
+/** How yarn 1.22.22 routes a dependency range (`npm:` aliases go to the npm resolver). */
+function rangeKind(raw: string): RangeKind {
+  if (raw.startsWith('npm:')) return 'other';
+  if (GIT_MATCHERS.some((m) => m.test(raw))) return 'git';
+  if (/^https?:/.test(raw)) {
+    try {
+      const u = new URL(raw);
+      if (GIT_HOSTS.includes(u.hostname) && u.pathname.split('/').filter((x) => x !== '').length === 2) return 'git';
+    } catch {
+      // not a URL
+    }
+  }
+  if (raw.startsWith('http://') || raw.startsWith('https://')) return 'tarball';
+  if (!raw.includes('@') && (raw.endsWith('.tgz') || raw.endsWith('.tar.gz'))) return raw.startsWith('file:') ? 'file' : 'tarball';
+  if (raw.startsWith('github:') || GITHUB_SHORTHAND.test(raw)) return 'git';
+  if (raw.startsWith('file:')) return 'file';
+  if (raw.startsWith('link:')) return 'link';
+  if (raw.startsWith('gitlab:') || raw.startsWith('gist:') || raw.startsWith('bitbucket:')) return 'git';
+  return 'other';
 }
 
 /** True when the URL path ends with the registry layout `/<name>/-/<basename>-<version>.tgz`. */
@@ -262,9 +289,7 @@ export const yarnClassicAdapter: LockfileAdapter = {
       const bad = (what: string): LockfileError =>
         new LockfileError(`${lockfilePath}:${h.line}: entry ${quoteClip(h.specifiers[0]!)} ${what}`);
       let name: string | undefined;
-      let urlRange = false;
-      let fileCount = 0;
-      let linkCount = 0;
+      const kinds = new Set<RangeKind>();
       const localRanges = new Set<string>();
       const headerNames = new Set<string>();
       for (const spec of h.specifiers) {
@@ -274,10 +299,8 @@ export const yarnClassicAdapter: LockfileAdapter = {
         if (name !== undefined && name !== sn.name) throw bad('has specifiers for different package names');
         name = sn.name;
         headerNames.add(sn.name);
-        if (URL_RANGE.test(sn.range)) urlRange = true;
-        if (/^file:/i.test(sn.range)) fileCount++;
-        else if (/^link:/i.test(sn.range)) linkCount++;
-        localRanges.add(sn.range);
+        kinds.add(rangeKind(sn.raw));
+        localRanges.add(sn.raw);
       }
       for (const [f, v] of Object.entries(h.fields)) {
         const isBlock = typeof v !== 'string';
@@ -304,12 +327,15 @@ export const yarnClassicAdapter: LockfileAdapter = {
       let source: Source;
       let resolved: string | undefined;
       let commit: string | undefined;
+      // R50: 'file' / 'link' only when yarn itself treats EVERY specifier in the header as that protocol
+      // (case-sensitive), and `resolved`, when present, agrees. Never from `resolved` alone.
+      const only = kinds.size === 1 ? [...kinds][0]! : undefined;
+      const mismatch = (): LockfileError => bad('has a "resolved" that does not match how yarn routes its specifiers');
       if (rawResolved === undefined) {
         // R48/N1: without `resolved`, EVERY specifier must be file: (or every one link:), else yarn would
         // resolve the registry ones from the packument without any pin.
-        const n = h.specifiers.length;
-        if (fileCount === n) source = 'file';
-        else if (linkCount === n) source = 'link';
+        if (only === 'file') source = 'file';
+        else if (only === 'link') source = 'link';
         else throw bad('has no "resolved"');
         if (localRanges.size !== 1) throw bad('has different file:/link: ranges and no "resolved"');
         resolved = [...localRanges][0]!;
@@ -322,19 +348,26 @@ export const yarnClassicAdapter: LockfileAdapter = {
           if (HEX40.test(frag)) url = rawResolved.slice(0, hash);
         }
         resolved = url;
-        const lower = url.toLowerCase();
         const cl = CODELOAD.exec(url);
-        if (lower.startsWith('file:')) source = 'file';
-        else if (lower.startsWith('link:')) source = 'link';
-        else if (cl) {
-          source = 'git';
-          if (HEX40.test(cl[1]!)) commit = cl[1]!.toLowerCase();
-        } else if (lower.startsWith('git+') || lower.startsWith('git://')) {
-          source = 'git';
-          if (frag !== undefined && HEX40.test(frag)) commit = frag.toLowerCase();
+        if (url.startsWith('file:')) {
+          if (only !== 'file' || localRanges.size !== 1 || !localRanges.has(url)) throw mismatch();
+          source = 'file';
+        } else if (url.startsWith('link:')) {
+          if (only !== 'link' || localRanges.size !== 1 || !localRanges.has(url) || hash >= 0) throw mismatch();
+          source = 'link';
+        } else if (kinds.has('file') || kinds.has('link')) {
+          throw mismatch();
+        } else if (cl || url.startsWith('git+') || url.startsWith('git://')) {
+          if (only === 'git') {
+            source = 'git';
+            if (cl) {
+              if (HEX40.test(cl[1]!)) commit = cl[1]!.toLowerCase();
+            } else if (frag !== undefined && HEX40.test(frag)) commit = frag.toLowerCase();
+          } else if (only === 'tarball' && cl) source = 'tarball';
+          else throw mismatch();
         } else if (!SCHEME.test(url)) {
           throw bad('has an unsupported "resolved" URL');
-        } else if (/^https?:\/\//i.test(url) && !urlRange && registryLayout(url, name!, version)) {
+        } else if (/^https?:\/\//.test(url) && only === 'other' && registryLayout(url, name!, version)) {
           source = 'registry';
         } else source = 'tarball';
       }

@@ -30,6 +30,10 @@ function check(text: string): boolean {
   for (const b of blocks) for (const s of b.specifiers) expect(plain(y.object[s])).toEqual(plain(b.fields));
   expect(pkgs).toHaveLength(blocks.length);
   pkgs.forEach((p, i) => {
+    // R50: local sources only when every specifier is that protocol, case-sensitively
+    if (p.source === 'link' || p.source === 'file') {
+      for (const sp of blocks[i]!.specifiers) expect(sp.slice(sp.indexOf('@', 1) + 1).startsWith(`${p.source}:`)).toBe(true);
+    }
     const f = blocks[i]!.fields;
     expect(p.version).toBe(f['version']);
     if (f['integrity'] !== undefined) expect(p.integrity).toBe(f['integrity']);
@@ -43,7 +47,7 @@ const tok = fc.constantFrom(
   '"', '\\', '\\\\', ',', ':', ': ', ' ', '  ', '    ', '      ', '\t', '\r', '\r\n', '\n', '\n\n', '@', '#', '# c', "'", '?', '- ',
   'version', 'resolved', 'integrity', 'uid', 'name', 'dependencies', 'optionalDependencies',
   '@kitty-fixture/x', '@kitty-fixture/x@^1', '@kitty-fixture/y@~2', 'npm:', '__proto__', 'constructor', 'true', 'false', 'trueish', '1', '1.0.0', '0.0.0',
-  'https://r.example/@kitty-fixture/x/-/x-1.0.0.tgz', 'file:../x', 'link:../x', 'git+ssh://h/r.git', 'sha512-AAAA==', 'sha512-A sha1-B', '<<<<<<<', '=======', '>>>>>>>', '|||||||',
+  'https://r.example/@kitty-fixture/x/-/x-1.0.0.tgz', 'file:../x', 'link:../x', 'FILE:../x', 'Link:../x', '@kitty-fixture/x@file:../x', '@kitty-fixture/x@link:../x', 'https://codeload.github.com/o/r/tar.gz/0123456789abcdef0123456789abcdef01234567', 'git+ssh://h/r.git', 'sha512-AAAA==', 'sha512-A sha1-B', '<<<<<<<', '=======', '>>>>>>>', '|||||||',
 );
 const q = (s: string): string => JSON.stringify(s);
 const validLine = fc.constantFrom(
@@ -82,7 +86,7 @@ describe('yarn classic differential fuzz (R49 oracle: yarn 1.22.22)', () => {
   });
 
   it('single-character mutations of a valid file', () => {
-    const valid = `${H}"@kitty-fixture/x@^1", "@kitty-fixture/x@~1.2":\n  version "1.0.0"\n  resolved "https://r.example/@kitty-fixture/x/-/x-1.0.0.tgz#0123456789abcdef0123456789abcdef01234567"\n  integrity sha512-AAAA==\n  dependencies:\n    "@kitty-fixture/y" "^1"\n\n"@kitty-fixture/y@^1":\n  version "1.0.0"\n  resolved "file:../y"\n`;
+    const valid = `${H}"@kitty-fixture/x@^1", "@kitty-fixture/x@~1.2":\n  version "1.0.0"\n  resolved "https://r.example/@kitty-fixture/x/-/x-1.0.0.tgz#0123456789abcdef0123456789abcdef01234567"\n  integrity sha512-AAAA==\n  dependencies:\n    "@kitty-fixture/y" "^1"\n\n"@kitty-fixture/y@file:../y":\n  version "1.0.0"\n  resolved "file:../y"\n`;
     expect(check(valid)).toBe(true);
     fc.assert(
       fc.property(fc.nat(valid.length), fc.nat(3), fc.string({ maxLength: 3 }), tok, (at, del, ins, t) => {

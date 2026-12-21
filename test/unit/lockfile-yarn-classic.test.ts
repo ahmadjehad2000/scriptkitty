@@ -91,7 +91,7 @@ describe('yarn classic adapter', () => {
   });
 
   it('accepts CRLF files, blank lines and comments between blocks', () => {
-    const body = `# yarn lockfile v1\r\n\r\n"@kitty-fixture/x@^1":\r\n  version "1.0.0"\r\n${R.replace('\n', '\r\n')}\r\n# note\r\n\r\n"@kitty-fixture/y@^1":\r\n  version "2.0.0"\r\n  resolved "file:../y"\r\n`;
+    const body = `# yarn lockfile v1\r\n\r\n"@kitty-fixture/x@^1":\r\n  version "1.0.0"\r\n${R.replace('\n', '\r\n')}\r\n# note\r\n\r\n"@kitty-fixture/y@file:../y":\r\n  version "2.0.0"\r\n  resolved "file:../y"\r\n`;
     expect(parse(body).map((p) => p.name)).toEqual(['@kitty-fixture/x', '@kitty-fixture/y']);
   });
 
@@ -125,8 +125,8 @@ describe('yarn classic adapter', () => {
   });
 
   describe('classification', () => {
-    const src = (resolved: string, version = '1.0.0') =>
-      parse(entry('"@kitty-fixture/x@^1"', `  version "${version}"\n  resolved "${resolved}"\n`))[0]!;
+    const src = (resolved: string, range = '^1', version = '1.0.0') =>
+      parse(entry(`"@kitty-fixture/x@${range}"`, `  version "${version}"\n  resolved "${resolved}"\n`))[0]!;
     it('registry layout only', () => {
       expect(src('https://r.example/@kitty-fixture/x/-/x-1.0.0.tgz').source).toBe('registry');
       expect(src('https://r.example/pre/@kitty-fixture/x/-/x-1.0.0.tgz#' + SHA).resolved).toBe('https://r.example/pre/@kitty-fixture/x/-/x-1.0.0.tgz');
@@ -138,16 +138,49 @@ describe('yarn classic adapter', () => {
       const p = parse(entry('"@kitty-fixture/x@https://r.example/@kitty-fixture/x/-/x-1.0.0.tgz"', `  version "1.0.0"\n  resolved "https://r.example/@kitty-fixture/x/-/x-1.0.0.tgz"\n`))[0]!;
       expect(p.source).toBe('tarball');
     });
-    it('git commit only when 40-hex, lowercased', () => {
-      expect(src(`https://codeload.github.com/o/r/tar.gz/${SHA.toUpperCase()}`)).toMatchObject({ source: 'git', commit: SHA });
-      expect(src('https://codeload.github.com/o/r/tar.gz/main')).toMatchObject({ source: 'git' });
-      expect(src('https://codeload.github.com/o/r/tar.gz/main').commit).toBeUndefined();
-      expect(src(`git://example.invalid/r.git#${SHA}`)).toMatchObject({ source: 'git', commit: SHA });
-      expect(src('git+ssh://git@example.invalid/r.git#abc').commit).toBeUndefined();
+    it('git commit only when 40-hex, lowercased (git-ish header ranges)', () => {
+      const cl = (sha: string) => `https://codeload.github.com/o/r/tar.gz/${sha}`;
+      expect(src(cl(SHA.toUpperCase()), 'o/r#main')).toMatchObject({ source: 'git', commit: SHA });
+      expect(src(cl('main'), 'github:o/r')).toMatchObject({ source: 'git' });
+      expect(src(cl('main'), 'github:o/r').commit).toBeUndefined();
+      expect(src(`git://example.invalid/r.git#${SHA}`, 'git://example.invalid/r.git')).toMatchObject({ source: 'git', commit: SHA });
+      expect(src('git+ssh://git@example.invalid/r.git#abc', 'git+ssh://git@example.invalid/r.git#abc').commit).toBeUndefined();
     });
-    it('file and link', () => {
-      expect(src('file:../x').source).toBe('file');
-      expect(src('link:../x').source).toBe('link');
+    it('file and link need matching header ranges', () => {
+      expect(src('file:../x', 'file:../x').source).toBe('file');
+      expect(src(`file:../x.tgz#${SHA}`, 'file:../x.tgz')).toMatchObject({ source: 'file', resolved: 'file:../x.tgz' });
+      expect(src('link:../x', 'link:../x').source).toBe('link');
+    });
+    describe('R50: local sources only from the protocol grammar, case-sensitively, never from resolved alone', () => {
+      const body = (r?: string) => `  version "1.0.1"\n${r === undefined ? '' : `  resolved "${r}"\n`}  integrity sha512-EVIL==\n`;
+      const cases: [string, string, string | undefined, RegExp][] = [
+        ['link: resolved under a semver range', '^1.0.0', 'link:../evil.tgz', /resolved/],
+        ['file: resolved under a semver range', '^1.0.0', 'file:../evil.tgz', /resolved/],
+        ['file: resolved under a dist-tag range', 'latest', 'file:../evil.tgz', /resolved/],
+        ['link: resolved with a file: range', 'file:../a', 'link:../a', /resolved/],
+        ['file: resolved with a link: range', 'link:../a', 'file:../a', /resolved/],
+        ['https resolved with a link: range', 'link:../a', 'https://evil.invalid/a.tgz', /resolved/],
+        ['https resolved with a file: range', 'file:../a', 'https://evil.invalid/a.tgz', /resolved/],
+        ['file: resolved with a different path', 'file:../a', 'file:../b', /resolved/],
+        ['git resolved (codeload) under a semver range', '^1.0.0', 'https://codeload.github.com/o/r/tar.gz/' + SHA, /resolved/],
+        ['git+ssh resolved under a semver range', '^1.0.0', 'git+ssh://git@example.invalid/r.git#' + SHA, /resolved/],
+        ['git:// resolved under a file: range', 'file:../a', 'git://example.invalid/r.git#' + SHA, /resolved/],
+        ['git resolved under a link: range', 'link:../a', 'https://codeload.github.com/o/r/tar.gz/' + SHA, /resolved/],
+        ['upper-case Link: range without resolved', 'Link:../a', undefined, /no "resolved"/],
+        ['upper-case FILE: range without resolved', 'FILE:../a', undefined, /no "resolved"/],
+        ['upper-case FILE: range with a file: resolved', 'FILE:../a', 'file:../a', /resolved/],
+        ['upper-case LINK: resolved under a link: range', 'link:../a', 'LINK:../a', /resolved/],
+        ['alias of a local protocol without resolved', 'npm:@kitty-fixture/a@file:../a', undefined, /no "resolved"/],
+      ];
+      for (const [label, range, resolved, re] of cases) {
+        it(`refuses ${label}`, () => err(entry(`"@kitty-fixture/x@${range}"`, body(resolved)), re));
+      }
+      it('a registry-range header never yields a link or file source', () => {
+        for (const r of ['https://r.example/x.tgz', 'FILE:../x', 'LINK:../x', 'ftp://r.example/x.tgz']) {
+          const p = parse(entry('"@kitty-fixture/x@^1.0.0"', body(r)))[0]!;
+          expect(['link', 'file']).not.toContain(p.source);
+        }
+      });
     });
     it('unusable resolved', () => err(entry('"@kitty-fixture/x@^1"', '  version "1.0.0"\n  resolved "just-text"\n'), /unsupported "resolved" URL/));
     it('missing resolved on a registry range', () => err(entry('"@kitty-fixture/x@^1"', '  version "1.0.0"\n'), /no "resolved"/));

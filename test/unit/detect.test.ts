@@ -81,4 +81,17 @@ describe('fsReader', () => {
   it('does not follow symlinks out of root', async () => {
     await expect(read('sub/link.txt')).rejects.toBeInstanceOf(UsageError);
   });
+  it('R52: list names a directory\'s entries with their kind; missing or a file → undefined', async () => {
+    const byName = (es: { name: string; kind: string }[] | undefined) => Object.fromEntries((es ?? []).map((e) => [e.name, e.kind]));
+    expect(byName(await read.list!(''))).toMatchObject({ 'a.txt': 'file', sub: 'dir' });
+    expect(byName(await read.list!('sub'))).toEqual({ 'link.txt': 'other' });
+    expect(await read.list!('nope')).toBeUndefined();
+    expect(await read.list!('a.txt')).toBeUndefined();
+  });
+  it('R52: list rejects unsafe paths and directories that resolve outside the root', async () => {
+    symlinkSync(outside, join(root, 'outdir'));
+    for (const p of ['/etc', '../x', 'a/../../x', 'a\\b', 'a\0b', 'outdir']) {
+      await expect(read.list!(p)).rejects.toBeInstanceOf(UsageError);
+    }
+  });
 });

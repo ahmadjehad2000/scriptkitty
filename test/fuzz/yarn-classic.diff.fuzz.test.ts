@@ -182,7 +182,8 @@ describe('yarn classic differential fuzz (R49 oracle: yarn 1.22.22)', () => {
         seen.add(k);
         const why = `${JSON.stringify(r)}: yarn ${y}, adapter ${k}`;
         if (k === 'ambiguous') return;
-        if (k === 'git') expect(y !== null && GIT_RESOLVERS.has(y), why).toBe(true);
+        if (k === 'git') expect(y, why).toBe('GitResolver');
+        if (k === 'hosted-git') expect(y !== null && y !== 'GitResolver' && GIT_RESOLVERS.has(y), why).toBe(true);
         if (k === 'tarball') expect(y === 'TarballResolver' && !r.startsWith('file:'), why).toBe(true);
         if (k === 'file' || k === 'link') expect(localRoute(r), why).toBe(k);
         // 'other': yarn's npm resolver, directly or through the `npm:` / `yarn:` alias protocols
@@ -190,6 +191,6 @@ describe('yarn classic differential fuzz (R49 oracle: yarn 1.22.22)', () => {
       }),
       { numRuns: 6000 },
     );
-    expect([...seen].sort()).toEqual(['ambiguous', 'file', 'git', 'link', 'other', 'tarball']);
+    expect([...seen].sort()).toEqual(['ambiguous', 'file', 'git', 'hosted-git', 'link', 'other', 'tarball']);
   });
 });

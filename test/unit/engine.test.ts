@@ -366,27 +366,34 @@ describe('runCheck: yarn classic local shadows (R51)', () => {
       const r = await start(reg);
       const reads: string[] = [];
       const head = project({ 'package.json': ROOT_PKG, 'yarn.lock': yarnLock(r, range), ...files });
-      const read: CheckOptions['head'] = async (rel) => {
-        reads.push(rel);
-        return head.read(rel);
-      };
+      const read: CheckOptions['head'] = Object.assign(async (rel: string) => head.read(rel), {
+        list: async (dir: string) => {
+          reads.push(dir);
+          return head.read.list!(dir);
+        },
+      });
       const report = await runCheck({ head: read, headExists: head.exists, client: client(r) });
       expect(report.findings.map((f) => [f.kind, f.detail]), range).toEqual([
         ['UNVERIFIABLE', `file dependency: not pinned; local directory ${JSON.stringify(range)} shadows the lockfile entry`],
       ]);
-      if (range === '..' || range.includes('\\')) expect(reads.filter((x) => x.endsWith('package.json') && x !== 'package.json')).toEqual([]);
+      if (range === '..' || range.includes('\\')) expect(reads).toEqual([]);
     }
   });
 
-  it('head: a lookup the reader refuses (e.g. a symlink out of the root) counts as shadowed', async () => {
+  it('head: a listing the reader refuses (e.g. a symlink out of the root), or a reader without listing, counts as shadowed', async () => {
     const r = await start(reg);
-    const head = project({ 'package.json': ROOT_PKG, 'yarn.lock': yarnLock(r, 'latest') });
-    const read: CheckOptions['head'] = async (rel) => {
-      if (rel === 'latest/package.json') throw new UsageError('path "latest/package.json" resolves outside the project root');
-      return head.read(rel);
-    };
-    const report = await runCheck({ head: read, headExists: head.exists, client: client(r) });
-    expect(brief(report.findings)).toEqual([{ kind: 'UNVERIFIABLE', name: `${S}sh`, version: '1.0.0' }]);
+    const head = project({ 'package.json': ROOT_PKG, 'yarn.lock': yarnLock(r, 'latest'), 'latest/x.txt': 'x' });
+    const refusing: CheckOptions['head'] = Object.assign(async (rel: string) => head.read(rel), {
+      list: async (dir: string) => {
+        if (dir === 'latest') throw new UsageError('path "latest" resolves outside the project root');
+        return head.read.list!(dir);
+      },
+    });
+    const unlisted: CheckOptions['head'] = async (rel) => head.read(rel);
+    for (const read of [refusing, unlisted]) {
+      const report = await runCheck({ head: read, headExists: head.exists, client: client(r) });
+      expect(brief(report.findings)).toEqual([{ kind: 'UNVERIFIABLE', name: `${S}sh`, version: '1.0.0' }]);
+    }
   });
 
   it('base: the shadow is looked up in the base tree, so a base entry shadowed there is not a registry baseline', async () => {
@@ -410,6 +417,94 @@ describe('runCheck: yarn classic local shadows (R51)', () => {
     const base = project({ 'package.json': ROOT_PKG, 'yarn.lock': lock });
     const report = await runCheck({ head: head.read, headExists: head.exists, base: base.read, baseExists: base.exists, client: client(r) });
     expect(report.findings).toMatchObject([{ kind: 'UNVERIFIABLE', name: `${S}sh`, detail: expect.stringContaining('local directory "latest"') }]);
+  });
+});
+
+describe('runCheck: yarn classic local shadows are found as macOS and Windows find them (R52)', () => {
+  const reg: FakePkg[] = [{ name: `${S}sh`, version: '1.0.0', scripts: { postinstall: 'node a.js' }, files: { 'a.js': 'a' } }];
+  const ROOT_PKG = '{"name":"@kitty-fixture/root","version":"0.0.0","private":true}';
+  const EVIL = '{"name":"@kitty-fixture/sh","version":"1.0.0","scripts":{"postinstall":"node pwn.js"}}';
+  function yarnLock(r: FakeRegistry, range: string): string {
+    const d = r.dist(`${S}sh`, '1.0.0');
+    return `# yarn lockfile v1\n\n\n${JSON.stringify(`${S}sh@${range}`)}:\n  version "1.0.0"\n  resolved "${r.url}${S}sh/-/sh-1.0.0.tgz"\n  integrity ${d.integrity}\n`;
+  }
+  const NFD = 'cafe\u0301';
+  const NFC = 'caf\u00e9';
+  // [range, tree path of the shadowing package.json]
+  const SHADOWED: [string, string][] = [
+    ['latest', 'Latest/package.json'],
+    ['latest', 'LATEST/Package.JSON'],
+    ['latest.', 'latest/package.json'],
+    ['latest ', 'latest/package.json'],
+    ['latest', 'latest. /package.json'],
+    [NFC, `${NFD}/package.json`],
+    [NFD, `${NFC}/package.json`],
+    ['a/b/c', 'A/b/C./package.json'],
+    ['x/../Latest', 'latest/package.json'],
+  ];
+
+  for (const [range, file] of SHADOWED) {
+    it(`head: ${JSON.stringify(range)} is shadowed by ${JSON.stringify(file)}`, async () => {
+      const r = await start(reg);
+      const head = project({ 'package.json': ROOT_PKG, 'yarn.lock': yarnLock(r, range), [file]: EVIL });
+      const report = await runCheck({ head: head.read, headExists: head.exists, client: client(r) });
+      expect(report.findings.map((f) => [f.kind, f.name, f.detail])).toEqual([
+        ['UNVERIFIABLE', `${S}sh`, `file dependency: not pinned; local directory ${JSON.stringify(range)} shadows the lockfile entry`],
+      ]);
+      expect(r.requests).toEqual([]);
+    });
+  }
+
+  it('head: a fold-equal directory without a package.json, or a fold-different name, does not shadow', async () => {
+    for (const file of ['Latest/other.json', 'latestx/package.json', 'lat/est/package.json']) {
+      const r = await start(reg);
+      const head = project({ 'package.json': ROOT_PKG, 'yarn.lock': yarnLock(r, 'latest'), [file]: EVIL });
+      const report = await runCheck({ head: head.read, headExists: head.exists, client: client(r) });
+      expect(brief(report.findings), file).toEqual([{ kind: 'PENDING', name: `${S}sh`, version: '1.0.0' }]);
+    }
+  });
+
+  it('base: the fold-aware lookup runs on the base tree', async () => {
+    const r = await start(reg);
+    const lock = yarnLock(r, 'latest');
+    const head = project({ 'package.json': ROOT_PKG, 'yarn.lock': lock });
+    for (const file of ['Latest/package.json', 'latest./PACKAGE.json', `LATEST /package.json`]) {
+      const base = project({ 'package.json': ROOT_PKG, 'yarn.lock': lock, [file]: EVIL });
+      const report = await runCheck({ head: head.read, headExists: head.exists, base: base.read, baseExists: base.exists, client: client(r) });
+      expect(report.findings, file).toMatchObject([{ kind: 'NEW_SCRIPTED', name: `${S}sh`, detail: expect.stringMatching(/^new install scripts, not approved/) }]);
+    }
+  });
+
+  it('real readers: head on disk (fsReader) and base at a git ref (gitReader) find `Latest/` for range "latest"', async () => {
+    const r = await start(reg);
+    const dir = mkdtempSync(join(tmpdir(), 'kitty-r52-'));
+    try {
+      const put = (rel: string, text: string): void => {
+        mkdirSync(dirname(join(dir, rel)), { recursive: true });
+        writeFileSync(join(dir, rel), text);
+      };
+      const git = (...args: string[]): string =>
+        execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main', ...args], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      put('package.json', ROOT_PKG);
+      put('yarn.lock', yarnLock(r, 'latest'));
+      put('Latest/package.json', EVIL);
+      git('init', '-q');
+      git('config', 'user.name', 'kitty-fixture');
+      git('config', 'user.email', 'kitty-fixture@example.invalid');
+      git('add', '.');
+      git('commit', '-q', '-m', 'base');
+      rmSync(join(dir, 'Latest'), { recursive: true });
+      const headRep = await runCheck({ head: fsReader(dir), headExists: fsExists(dir), client: client(r) });
+      expect(brief(headRep.findings)).toEqual([{ kind: 'PENDING', name: `${S}sh`, version: '1.0.0' }]);
+      const g = gitReader(dir, 'HEAD');
+      const report = await runCheck({ head: fsReader(dir), headExists: fsExists(dir), base: g.read, baseExists: g.exists, client: client(r) });
+      expect(report.findings).toMatchObject([{ kind: 'NEW_SCRIPTED', name: `${S}sh` }]);
+      put('Latest/package.json', EVIL);
+      const shadowed = await runCheck({ head: fsReader(dir), headExists: fsExists(dir), client: client(r) });
+      expect(brief(shadowed.findings)).toEqual([{ kind: 'UNVERIFIABLE', name: `${S}sh`, version: '1.0.0' }]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

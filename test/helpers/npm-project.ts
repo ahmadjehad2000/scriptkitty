@@ -133,10 +133,22 @@ export function pointAtRegistry(
   return json(doc);
 }
 
+/** In-memory tree: `read`, `exists`, and `read.list` (directories are the prefixes of the file keys). */
 export function memReader(files: Files): { read: ReadFile; exists: (rel: string) => Promise<boolean> } {
   const has = (rel: string): boolean => Object.prototype.hasOwnProperty.call(files, rel);
+  const list = async (dir: string): Promise<{ name: string; kind: 'dir' | 'file' | 'other' }[] | undefined> => {
+    const pre = dir === '' ? '' : `${dir}/`;
+    const seen = new Map<string, 'dir' | 'file'>();
+    for (const k of Object.keys(files)) {
+      if (!k.startsWith(pre)) continue;
+      const rest = k.slice(pre.length);
+      const i = rest.indexOf('/');
+      seen.set(i < 0 ? rest : rest.slice(0, i), i < 0 ? 'file' : 'dir');
+    }
+    return seen.size === 0 ? undefined : [...seen].map(([name, kind]) => ({ name, kind }));
+  };
   return {
-    read: async (rel) => (has(rel) ? files[rel] : undefined),
+    read: Object.assign(async (rel: string) => (has(rel) ? files[rel] : undefined), { list }),
     exists: async (rel) => has(rel),
   };
 }

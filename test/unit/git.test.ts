@@ -147,6 +147,35 @@ describe('gitReader', () => {
     }
   });
 
+  it('R52: read.list names a tree\'s entries at the ref with their kind; missing or a blob → undefined', async () => {
+    const g = gitReader(repo, 'HEAD');
+    const byName = (es: { name: string; kind: string }[] | undefined) => Object.fromEntries((es ?? []).map((e) => [e.name, e.kind]));
+    expect(byName(await g.read.list!(''))).toEqual({ 'package.json': 'file', 'later.txt': 'file', sub: 'dir' });
+    expect(byName(await g.read.list!('sub'))).toEqual({ dir: 'dir' });
+    expect(byName(await g.read.list!('sub/dir'))).toEqual({ 'inner.txt': 'file' });
+    expect(byName(await gitReader(repo, first).read.list!(''))).toEqual({ 'package.json': 'file', sub: 'dir' });
+    expect(await g.read.list!('nope')).toBeUndefined();
+    expect(await g.read.list!('package.json')).toBeUndefined();
+    // relative to a cwd inside the repository
+    expect(byName(await gitReader(join(repo, 'sub'), 'HEAD').read.list!(''))).toEqual({ dir: 'dir' });
+    for (const p of ['/etc', '../x', 'a\\b', 'a\0b']) await usageError(g.read.list!(p));
+  });
+
+  it.skipIf(process.platform === 'win32')('R52: read.list reports a symlink at the ref as kind "other"', async () => {
+    const dir = join(tmp, 'listlinks');
+    mkdirSync(dir);
+    git(dir, 'init', '-q');
+    git(dir, 'config', 'user.name', 'kitty-fixture');
+    git(dir, 'config', 'user.email', 'kitty-fixture@example.invalid');
+    mkdirSync(join(dir, 'real'));
+    writeFileSync(join(dir, 'real', 'package.json'), '{}');
+    symlinkSync('real', join(dir, 'Latest'));
+    git(dir, 'add', '.');
+    git(dir, 'commit', '-q', '-m', 'links');
+    const es = await gitReader(dir, 'HEAD').read.list!('');
+    expect(Object.fromEntries((es ?? []).map((e) => [e.name, e.kind]))).toEqual({ Latest: 'other', real: 'dir' });
+  });
+
   it('outside a git repository → UsageError', async () => {
     const plain = mkdtempSync(join(tmp, 'plain-'));
     await usageError(gitReader(plain, 'HEAD').read('package.json'));

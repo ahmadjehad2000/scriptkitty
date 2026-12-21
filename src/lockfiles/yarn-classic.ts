@@ -228,15 +228,16 @@ export function parseYarnV1(content: string, path = 'yarn.lock'): Record<string,
 
 const validName = (n: string): boolean => n.length <= 214 && NAME.test(n);
 
-/** `name@range`, with an `npm:` alias resolved to the real package name. */
+/** `name@range`, with an `npm:` / `yarn:` alias resolved to the real package name. */
 function specifierName(spec: string): { name: string; range: string; raw: string } | undefined {
   const at = spec.indexOf('@', 1);
   if (at < 1) return undefined;
   const name = spec.slice(0, at);
   const range = spec.slice(at + 1);
   if (!validName(name)) return undefined;
-  if (range.startsWith('npm:')) {
-    const real = range.slice(4);
+  // `npm:` and `yarn:` are both alias protocols (RegistryResolver, cli.js module 529) naming the real package
+  if (range.startsWith('npm:') || range.startsWith('yarn:')) {
+    const real = range.slice(range.indexOf(':') + 1);
     const rat = real.indexOf('@', 1);
     const rname = rat < 0 ? real : real.slice(0, rat);
     if (!validName(rname)) return undefined;
@@ -359,12 +360,13 @@ function gitHostVerdict(raw: string): 'git' | 'ambiguous' | undefined {
   return undefined;
 }
 
-export type YarnRangeKind = 'git' | 'tarball' | 'file' | 'link' | 'other' | 'ambiguous';
+/** 'git' is GitResolver (git URLs); 'hosted-git' the hosted resolvers (github, gitlab, gist, bitbucket). */
+export type YarnRangeKind = 'git' | 'hosted-git' | 'tarball' | 'file' | 'link' | 'other' | 'ambiguous';
 
 /**
  * How yarn 1.22.22 routes a dependency range: getExoticResolver's resolvers in their order (git, tarball,
  * github, file, link, gitlab, gist, bitbucket), each `isVersion` case-sensitive as yarn writes it; 'other' is
- * the npm resolver (registry ranges, dist-tags, `npm:` aliases). FileResolver also takes `./` `../` and
+ * the npm resolver (registry ranges, dist-tags, `npm:` / `yarn:` aliases). FileResolver also takes `./` `../` and
  * absolute paths; they are matched under POSIX and win32 rules alike (`.\x`, `\x`, `C:\x`, `C:/x`, UNC),
  * since yarn on Windows reads those from disk too.
  */
@@ -374,10 +376,10 @@ export function yarnRangeKind(raw: string): YarnRangeKind {
   if (host !== undefined) return host;
   if (raw.startsWith('http://') || raw.startsWith('https://')) return 'tarball';
   if (!raw.includes('@') && (raw.endsWith('.tgz') || raw.endsWith('.tar.gz'))) return raw.startsWith('file:') ? 'file' : 'tarball';
-  if (raw.startsWith('github:') || GITHUB_SHORTHAND.test(raw)) return 'git';
+  if (raw.startsWith('github:') || GITHUB_SHORTHAND.test(raw)) return 'hosted-git';
   if (raw.startsWith('file:') || /^\.{1,2}[\\/]/.test(raw) || path.posix.isAbsolute(raw) || path.win32.isAbsolute(raw)) return 'file';
   if (raw.startsWith('link:')) return 'link';
-  if (raw.startsWith('gitlab:') || raw.startsWith('gist:') || raw.startsWith('bitbucket:')) return 'git';
+  if (raw.startsWith('gitlab:') || raw.startsWith('gist:') || raw.startsWith('bitbucket:')) return 'hosted-git';
   return 'other';
 }
 
@@ -505,7 +507,8 @@ export const yarnClassicAdapter: LockfileAdapter = {
         } else if (kinds.has('file') || kinds.has('link')) {
           throw mismatch();
         } else if (cl || url.startsWith('git+') || url.startsWith('git://')) {
-          if (only === 'git') {
+          // codeload is GitHub's archive of that commit; git+/git:// are fetched by git at the fragment
+          if ([...kinds].every((k) => k === 'git' || k === 'hosted-git')) {
             source = 'git';
             if (cl) {
               if (HEX40.test(cl[1]!)) commit = cl[1]!.toLowerCase();
@@ -515,7 +518,8 @@ export const yarnClassicAdapter: LockfileAdapter = {
         } else if (!SCHEME.test(url)) {
           throw bad('has an unsupported "resolved" URL');
         } else if (only === 'git' && sha !== undefined) {
-          // m2: yarn's GitResolver clones `resolved` at its commit (e.g. `https://h/r.git#<sha>`)
+          // m2: yarn's GitResolver clones `resolved` at its commit (e.g. `https://h/r.git#<sha>`). Not for
+          // hosted-git (s1): HostedGitResolver uses getLocked('tarball') and the fragment is the tarball's SHA-1.
           source = 'git';
           commit = sha;
         } else if (/^https?:\/\//.test(url) && only === 'other' && registryLayout(url, name!, version)) {

@@ -409,6 +409,35 @@ describe('yarn classic adapter', () => {
     });
   });
 
+  describe('round 5', () => {
+    const one = (head: string, resolved: string) => parse(entry(JSON.stringify(`@kitty-fixture/x@${head}`), `  version "1.0.0"\n  resolved "${resolved}"\n`))[0]!;
+    // s1: HostedGitResolver uses getLocked('tarball'); TarballFetcher reads the fragment as the tarball's SHA-1
+    for (const head of ['o/r#main', 'github:o/r', 'gitlab:o/r', 'bitbucket:o/r', 'gist:abc']) {
+      it(`s1: hosted-git ${JSON.stringify(head)} with a non-codeload resolved#<40-hex> is a tarball, never a git commit`, () => {
+        const p = one(head, `https://evil.invalid/x.tgz#${SHA}`);
+        expect(p.source).toBe('tarball');
+        expect(p.commit).toBeUndefined();
+        expect(p.resolved).toBe('https://evil.invalid/x.tgz');
+      });
+    }
+    it('s1: hosted-git with a codeload resolved, or a git+ resolved (fetched by git), keeps its commit', () => {
+      expect(one('o/r#main', `https://codeload.github.com/o/r/tar.gz/${SHA}`)).toMatchObject({ source: 'git', commit: SHA });
+      expect(one('github:o/r', `git+ssh://git@github.com/o/r.git#${SHA}`)).toMatchObject({ source: 'git', commit: SHA });
+    });
+    it('s1: plain git URLs keep the round-4 behaviour', () => {
+      expect(one('https://h.invalid/r.git', `https://h.invalid/r.git#${SHA}`)).toMatchObject({ source: 'git', commit: SHA });
+      expect(one('git://h.invalid/r.git', `git://h.invalid/r.git#${SHA}`)).toMatchObject({ source: 'git', commit: SHA });
+    });
+    // s2: yarn registers `yarn:` as an alias protocol next to `npm:` (RegistryResolver)
+    it('s2: a yarn: alias resolves to the real package name, like npm:', () => {
+      const reg = 'https://registry.yarnpkg.com/@kitty-fixture/x/-/x-1.0.0.tgz';
+      const p = parse(entry('"@kitty-fixture/y@yarn:@kitty-fixture/x@^1"', `  version "1.0.0"\n  resolved "${reg}"\n`))[0]!;
+      expect(p).toMatchObject({ name: '@kitty-fixture/x', source: 'registry' });
+      expect(parse(entry('"@kitty-fixture/y@yarn:@kitty-fixture/x"', `  version "1.0.0"\n  resolved "${reg}"\n`))[0]!.name).toBe('@kitty-fixture/x');
+      err(entry('"@kitty-fixture/y@yarn:Not A Name@^1"', `  version "1.0.0"\n  resolved "${reg}"\n`), /invalid specifier/);
+    });
+  });
+
   describe('error text (R29)', () => {
     it('clips and quotes attacker strings', () => {
       const evil = `@kitty-fixture/${'x'.repeat(500)}\n::error::pwned`;

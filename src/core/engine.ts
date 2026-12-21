@@ -12,15 +12,16 @@
  *   base ref always fails. Base packages are analysed only for names whose head entry was
  *   fingerprinted and has no registry pin: the PM-approved comparison and the NEW_SCRIPTED /
  *   PENDING / R31 decisions need base digests, pinned names never do.
- * - Local shadows (R51): an entry whose `localShadow` directory has a package.json in the same tree as
- *   its lockfile (head tree for head, base tree for base) becomes a `file` entry before anything else.
+ * - Local shadows (R51/R52): an entry whose `localShadow` directory has a package.json in the same tree as
+ *   its lockfile (head tree for head, base tree for base), matched as macOS and Windows match names,
+ *   becomes a `file` entry before anything else.
  */
 import * as path from 'node:path';
 import { readApprovals } from '../approvals/index.js';
 import { BinaryLockfileError, detectLockfiles } from '../lockfiles/detect.js';
 import { LockfileError, NoLockfileError, type LockfileAdapter } from '../lockfiles/types.js';
 import type { RegistryClient } from '../registry/client.js';
-import type { ReadFile } from '../util/fsread.js';
+import type { DirEntry, ReadFile } from '../util/fsread.js';
 import { quoteClip } from '../util/lines.js';
 import { VERSION } from '../version.js';
 import { diff } from './diff.js';
@@ -89,33 +90,60 @@ async function loadHead(o: { head: ReadFile; headExists: Exists; lockfile?: stri
 }
 
 /**
- * R51: the package manager installs `<dir>` instead of an entry when `<dir>/package.json` exists (Yarn 1's
- * normalizeRange turns the range into `file:<dir>`). Each `localShadow` dir is looked up with `read`, the
- * reader of the tree the lockfile came from, relative to the lockfile's directory. A hit makes the entry
- * `source: 'file'`, `resolved: file:<dir>` (no integrity or commit: nothing in the lockfile pins it) and
- * keeps only the shadowing dirs in `localShadow`; a miss drops the field. A dir the reader cannot look up
- * safely (outside the root, absolute, backslash, NUL) or refuses (UsageError) counts as a hit without
- * further checks: yarn would still read it from disk, and a false hit only adds a finding.
+ * R52 fold: how macOS (case-insensitive, normalization-insensitive) and Windows (case-insensitive, trailing
+ * dots and spaces dropped) compare one path segment.
+ */
+const fold = (s: string): string => s.normalize('NFC').toLowerCase().replace(/[. ]+$/, '');
+const PACKAGE_JSON = 'package.json';
+
+/**
+ * R51/R52: the package manager installs `<dir>` instead of an entry when `<dir>/package.json` exists (Yarn 1's
+ * normalizeRange turns the range into `file:<dir>`), and yarn on macOS or Windows finds it case- and
+ * normalization-insensitively, ignoring trailing dots and spaces. Each `localShadow` dir, relative to the
+ * lockfile's directory, is walked segment by segment with `read.list` (the listing of the tree the lockfile
+ * came from): an entry fold-equal to the segment is followed when it is a directory, and a fold-equal
+ * `package.json` of any kind in the last one is a hit. A hit makes the entry `source: 'file'`,
+ * `resolved: file:<dir>` (no integrity or commit: nothing in the lockfile pins it), keeping only the
+ * shadowing dirs in `localShadow`; a miss drops the field. Counted as a hit without further checks (yarn
+ * would still read it from disk, and a false hit only adds a finding): a dir the reader cannot look up
+ * safely (outside the root, absolute, backslash, NUL, a segment that folds to nothing), a fold-equal entry
+ * that is neither a directory nor a file (a symlink), a listing the reader refuses (UsageError), and a
+ * reader without `list`.
  */
 async function resolveLocalShadows(pkgs: ResolvedPackage[], read: ReadFile): Promise<ResolvedPackage[]> {
-  const cache = new Map<string, Promise<boolean>>();
-  const shadowed = (lockfile: string, dir: string): Promise<boolean> => {
-    const rel = path.posix.join(path.posix.dirname(lockfile), dir, 'package.json');
-    if (dir.includes('\\') || dir.includes('\0') || path.posix.isAbsolute(dir) || rel === '..' || rel.startsWith('../')) {
-      return Promise.resolve(true);
+  const list = read.list;
+  const listings = new Map<string, Promise<DirEntry[] | undefined | 'refused'>>();
+  const listing = (rel: string): Promise<DirEntry[] | undefined | 'refused'> => {
+    let l = listings.get(rel);
+    if (l === undefined) {
+      l = list!(rel).catch((e: unknown) => {
+        if (e instanceof UsageError) return 'refused' as const;
+        throw e;
+      });
+      listings.set(rel, l);
     }
-    let hit = cache.get(rel);
-    if (hit === undefined) {
-      hit = read(rel).then(
-        (text) => text !== undefined,
-        (e: unknown) => {
-          if (e instanceof UsageError) return true;
-          throw e;
-        },
-      );
-      cache.set(rel, hit);
+    return l;
+  };
+  const walk = async (rel: string, segs: string[]): Promise<boolean> => {
+    const entries = await listing(rel);
+    if (entries === 'refused') return true;
+    if (entries === undefined) return false;
+    if (segs.length === 0) return entries.some((e) => fold(e.name) === PACKAGE_JSON);
+    const want = fold(segs[0]!);
+    for (const e of entries) {
+      if (fold(e.name) !== want || e.kind === 'file') continue;
+      if (e.kind === 'other') return true;
+      if (await walk(rel === '' ? e.name : `${rel}/${e.name}`, segs.slice(1))) return true;
     }
-    return hit;
+    return false;
+  };
+  const shadowed = async (lockfile: string, dir: string): Promise<boolean> => {
+    const rel = path.posix.join(path.posix.dirname(lockfile), dir);
+    if (dir.includes('\\') || dir.includes('\0') || path.posix.isAbsolute(dir) || rel === '..' || rel.startsWith('../')) return true;
+    if (list === undefined) return true;
+    const segs = rel === '.' ? [] : rel.split('/');
+    if (segs.some((g) => fold(g) === '')) return true;
+    return walk('', segs);
   };
   return Promise.all(
     pkgs.map(async (pkg) => {

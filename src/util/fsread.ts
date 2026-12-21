@@ -1,10 +1,23 @@
 import * as fs from 'node:fs/promises';
-import { constants } from 'node:fs';
+import { constants, type Dirent } from 'node:fs';
 import * as path from 'node:path';
 import { UsageError } from '../core/model.js';
 import { quoteClip } from './lines.js';
 
-export type ReadFile = (relPath: string) => Promise<string | undefined>;
+/** One directory entry: a directory, a regular file, or anything else (symlink, submodule, device...). */
+export interface DirEntry {
+  name: string;
+  kind: 'dir' | 'file' | 'other';
+}
+
+/**
+ * R52: the entries of a directory of the same tree a ReadFile reads (`''` is the root), or undefined when
+ * there is no directory there. Same path rules as reading; throws UsageError on an unsafe path.
+ */
+export type ListDir = (relDir: string) => Promise<DirEntry[] | undefined>;
+
+/** Read a file of a tree; `list`, when the tree can be listed, names a directory's entries. */
+export type ReadFile = ((relPath: string) => Promise<string | undefined>) & { list?: ListDir };
 
 export const MAX_FILE_BYTES = 50 * 1024 * 1024;
 
@@ -61,13 +74,29 @@ export function fsExists(root: string): (relPath: string) => Promise<boolean> {
   };
 }
 
-/** Read files under `root`. Rejects escaping paths and symlinks pointing outside root. Missing file → undefined. */
+/**
+ * Read files under `root`. Rejects escaping paths and symlinks pointing outside root. Missing file → undefined.
+ * `list` reads a directory under root (realpath inside root, like read; a symlinked entry is kind 'other').
+ */
 export function fsReader(root: string, opts: { maxBytes?: number } = {}): ReadFile {
   const maxBytes = opts.maxBytes ?? MAX_FILE_BYTES;
   const rootAbs = path.resolve(root);
   const rootReal = fs.realpath(rootAbs);
   rootReal.catch(() => undefined);
-  return async (relPath: string) => {
+  const list: ListDir = async (relDir) => {
+    const real = relDir === '' ? await rootReal : await resolveInside(rootAbs, rootReal, relDir);
+    if (real === undefined) return undefined;
+    let ents: Dirent[];
+    try {
+      ents = await fs.readdir(real, { withFileTypes: true });
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+      throw new UsageError(`cannot list ${quoteClip(relDir)}: ${code ?? 'error'}`);
+    }
+    return ents.map((d) => ({ name: d.name, kind: d.isDirectory() ? 'dir' : d.isFile() ? 'file' : 'other' }));
+  };
+  const read = async (relPath: string): Promise<string | undefined> => {
     const real = await resolveInside(rootAbs, rootReal, relPath);
     if (real === undefined) return undefined;
     // Open the resolved path without following a final-component symlink, then stat and read the
@@ -100,4 +129,5 @@ export function fsReader(root: string, opts: { maxBytes?: number } = {}): ReadFi
       await fh.close();
     }
   };
+  return Object.assign(read, { list });
 }

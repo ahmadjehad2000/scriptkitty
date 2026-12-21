@@ -259,7 +259,10 @@ async function baseLockfileReader(
   }
   const detected = new Set(names);
   return {
-    read: async (rel) => (detected.has(rel) ? content : undefined),
+    // The base tree is just this lockfile: its root lists only it, there are no directories (R52).
+    read: Object.assign(async (rel: string) => (detected.has(rel) ? content : undefined), {
+      list: async (dir: string) => (dir === '' ? names.map((name) => ({ name, kind: 'file' as const })) : undefined),
+    }),
     exists: async (rel) => detected.has(rel),
   };
 }

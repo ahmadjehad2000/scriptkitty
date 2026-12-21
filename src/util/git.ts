@@ -11,7 +11,7 @@
  */
 import { execFile } from 'node:child_process';
 import { UsageError } from '../core/model.js';
-import { checkRel, MAX_FILE_BYTES, type ReadFile } from './fsread.js';
+import { checkRel, MAX_FILE_BYTES, type DirEntry, type ReadFile } from './fsread.js';
 import { quoteClip } from './lines.js';
 
 export interface GitReader {
@@ -87,22 +87,45 @@ export function gitReader(cwd: string, ref: string): GitReader {
     return undefined;
   }
 
+  /** R52: the entries of the tree at `rel` ('' = cwd) at the ref; undefined when that is not a tree. */
+  async function list(rel: string): Promise<DirEntry[] | undefined> {
+    if (rel !== '') checkRel(rel);
+    const { sha, prefix } = await resolveRef();
+    const dir = rel === '' ? prefix : `${prefix}${rel}/`;
+    const args = ['--literal-pathspecs', 'ls-tree', '-z', '--full-tree', sha];
+    if (dir !== '') args.push('--', dir);
+    const r = await git(cwd, args);
+    if (r.code !== 0) throw new UsageError(`cannot list ${quoteClip(rel)} at base ref: ${firstLine(r.stderr)}`);
+    const out: DirEntry[] = [];
+    for (const rec of r.stdout.toString('utf8').split('\0')) {
+      const tab = rec.indexOf('\t');
+      if (tab < 0) continue;
+      const p = rec.slice(tab + 1);
+      if (!p.startsWith(dir) || p.length === dir.length || p.slice(dir.length).includes('/')) continue;
+      const [mode = '', type = ''] = rec.slice(0, tab).split(/ +/);
+      out.push({ name: p.slice(dir.length), kind: type === 'tree' ? 'dir' : type === 'blob' && mode !== '120000' ? 'file' : 'other' });
+    }
+    return out.length === 0 ? undefined : out;
+  }
+
+  async function read(rel: string): Promise<string | undefined> {
+    const e = await entry(rel);
+    if (e === undefined || e.type !== 'blob') return undefined;
+    if (e.mode === '120000') throw new UsageError(`cannot read ${quoteClip(rel)} at base ref: symbolic link`);
+    if (!OID_RE.test(e.oid)) throw new UsageError(`cannot read ${quoteClip(rel)} at base ref: unexpected git output`);
+    if (!(e.size <= MAX_FILE_BYTES)) throw new UsageError(`file too large: ${quoteClip(rel)}`);
+    const r = await git(cwd, ['cat-file', 'blob', e.oid]);
+    if (r.code !== 0) throw new UsageError(`cannot read ${quoteClip(rel)} at base ref: ${firstLine(r.stderr)}`);
+    if (r.stdout.length > MAX_FILE_BYTES) throw new UsageError(`file too large: ${quoteClip(rel)}`);
+    return r.stdout.toString('utf8');
+  }
+
   return {
+    read: Object.assign(read, { list }),
     async exists(rel) {
       // A symlink is not a file read() would return, so it does not exist either.
       const e = await entry(rel);
       return e !== undefined && e.type === 'blob' && e.mode !== '120000';
-    },
-    async read(rel) {
-      const e = await entry(rel);
-      if (e === undefined || e.type !== 'blob') return undefined;
-      if (e.mode === '120000') throw new UsageError(`cannot read ${quoteClip(rel)} at base ref: symbolic link`);
-      if (!OID_RE.test(e.oid)) throw new UsageError(`cannot read ${quoteClip(rel)} at base ref: unexpected git output`);
-      if (!(e.size <= MAX_FILE_BYTES)) throw new UsageError(`file too large: ${quoteClip(rel)}`);
-      const r = await git(cwd, ['cat-file', 'blob', e.oid]);
-      if (r.code !== 0) throw new UsageError(`cannot read ${quoteClip(rel)} at base ref: ${firstLine(r.stderr)}`);
-      if (r.stdout.length > MAX_FILE_BYTES) throw new UsageError(`file too large: ${quoteClip(rel)}`);
-      return r.stdout.toString('utf8');
     },
   };
 }

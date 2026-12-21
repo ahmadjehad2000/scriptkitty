@@ -795,6 +795,13 @@ describe.skipIf(BUN === undefined)('bun.lock differential against real Bun (R61,
 
 if (BUN === undefined) {
   describe('bun.lock differential against real Bun (R61, R62)', () => {
-    it.skip('NOT RUN: `bun` is not on PATH (install Bun 1.4.x to run the real-Bun differential)', () => {});
+    // .github/workflows/runtimes.yml sets SCRIPTKITTY_REQUIRE_BUN=1: there a missing `bun` fails instead of skipping.
+    if (process.env['SCRIPTKITTY_REQUIRE_BUN'] === '1') {
+      it('`bun` is on PATH (SCRIPTKITTY_REQUIRE_BUN=1)', () => {
+        expect.fail('SCRIPTKITTY_REQUIRE_BUN=1 but `bun` is not on PATH, so the real-Bun differential cannot run');
+      });
+    } else {
+      it.skip('NOT RUN: `bun` is not on PATH (install Bun 1.4.x to run the real-Bun differential)', () => {});
+    }
   });
 }

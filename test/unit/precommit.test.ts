@@ -7,15 +7,16 @@
  * instead. These tests pin the hook definition, the packaging, and the bundle run on its own (no node_modules).
  */
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { builtinModules } from 'node:module';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 import { startFakeRegistry, type FakePkg, type FakeRegistry } from '../fake-registry/server.js';
 import { npmProject, type Files } from '../helpers/npm-project.js';
+import { findPinnedBun } from '../helpers/bun-env.js';
 import type { Dep } from '../scenarios.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -188,7 +189,7 @@ describe('hook/scriptkitty.mjs', () => {
     expect(t).toContain('// node_modules/yaml/dist/');
   });
 
-  const bun = findBun();
+  const bun = findPinnedBun();
   it.skipIf(bun === undefined)('matches a fresh bundle:hook build of the sources (with the pinned bun 1.4.4 only)', () => {
     const out = join(newDir('rebuild'), 'scriptkitty.mjs');
     execFileSync(bun!, ['build', 'hook/src/main.ts', '--target=node', '--outfile', out, '--minify-syntax'], { cwd: root, stdio: 'pipe' });
@@ -298,17 +299,4 @@ function write(dir: string, files: Files): void {
     mkdirSync(dirname(join(dir, rel)), { recursive: true });
     writeFileSync(join(dir, rel), body);
   }
-}
-
-function findBun(): string | undefined {
-  const exe = process.platform === 'win32' ? 'bun.exe' : 'bun';
-  const dirs = [...(process.env['PATH'] ?? '').split(delimiter), join(process.env['HOME'] ?? '', '.bun', 'bin')];
-  // Only the pinned Bun reproduces the committed bytes; any other (or none) skips, and dist-check covers CI.
-  for (const d of dirs) {
-    const p = join(d, exe);
-    if (d === '' || !existsSync(p)) continue;
-    const v = spawnSync(p, ['--version'], { encoding: 'utf8' });
-    return v.status === 0 && v.stdout.trim() === '1.4.4' ? p : undefined;
-  }
-  return undefined;
 }

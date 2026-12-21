@@ -283,3 +283,24 @@ export async function gitHeadSha(cwd: string): Promise<string | undefined> {
   const sha = r.stdout.toString('utf8').trim();
   return r.code === 0 && OID_RE.test(sha) ? sha : undefined;
 }
+
+/**
+ * M2: the tracked files under `cwd` (paths relative to it, `/`-separated) whose base name is one of `names`, outside
+ * any `node_modules` directory, or undefined when git cannot list them (no git, not a work tree). Read-only: the
+ * index is listed with core.fsmonitor off, so no hook or helper runs.
+ */
+export async function trackedLockfiles(cwd: string, names: readonly string[]): Promise<string[] | undefined> {
+  let r: Run;
+  try {
+    r = await git(cwd, ['-c', 'core.fsmonitor=false', 'ls-files', '-z', '--', ...names.map((n) => `*${n}`)]);
+  } catch (e) {
+    if (e instanceof UsageError) return undefined;
+    throw e;
+  }
+  if (r.code !== 0) return undefined;
+  const want = new Set(names);
+  return r.stdout
+    .toString('utf8')
+    .split('\0')
+    .filter((p) => p !== '' && want.has(p.slice(p.lastIndexOf('/') + 1)) && !p.split('/').includes('node_modules'));
+}

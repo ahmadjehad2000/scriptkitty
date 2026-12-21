@@ -1,5 +1,7 @@
 import { UsageError } from './model.js';
 import type { Analyzed, ResolvedPackage, Source } from './model.js';
+import { LockfileError } from '../lockfiles/types.js';
+import { parseJsonc } from '../util/jsonc.js';
 
 export const PIN_FILENAME = 'scriptkitty.lock.json';
 
@@ -114,8 +116,9 @@ function parseEntry(v: unknown, path: string): PinEntry {
 }
 
 /**
- * Strictly validate and parse a pin file. Duplicate JSON keys are not detected:
- * JSON.parse keeps the last occurrence.
+ * Strictly validate and parse a pin file. M6: a duplicate key at any depth is refused (JSON.parse would keep the
+ * last occurrence, so a reviewer could approve one value and the tool read another); this file is the trust anchor
+ * CODEOWNERS reviews.
  */
 export function parsePins(text: string): PinFile {
   let raw: unknown;
@@ -123,6 +126,12 @@ export function parsePins(text: string): PinFile {
     raw = JSON.parse(text);
   } catch {
     throw new PinFileError(`${PIN_FILENAME}: not valid JSON`);
+  }
+  try {
+    parseJsonc(text, { json: true });
+  } catch (e) {
+    if (e instanceof LockfileError) throw new PinFileError(`${PIN_FILENAME}: ${e.message}`);
+    throw e;
   }
   if (!isPlainObject(raw)) throw new PinFileError('$: expected an object');
   checkKeys(raw, ['version', 'registry', 'sources'], '$');

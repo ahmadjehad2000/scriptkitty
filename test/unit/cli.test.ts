@@ -394,6 +394,28 @@ describe('check', () => {
     });
   });
 
+  it('M2: notes tracked lockfiles the run did not analyse (nested projects), never ones under node_modules', async () => {
+    const { r, dir } = await project(SCENARIOS['bump-adds-postinstall'].registry, [{ name: ADDS, version: '1.1.0' }]);
+    write(dir, {
+      'tools/site/package-lock.json': '{}\n',
+      'apps/web/pnpm-lock.yaml': 'lockfileVersion: 9.0\n',
+      'node_modules/@kitty-fixture/x/yarn.lock': '\n',
+      'not-a-yarn.lock': '\n',
+    });
+    const git = gitInit(dir);
+    git('add', '-f', '.');
+    git('commit', '-q', '-m', 'all');
+    const res = await run(['check', ...reg(r)], { cwd: dir });
+    expect(res.code).toBe(0);
+    const notes = res.err.split('\n').filter((l) => l.includes('did not analyse'));
+    expect(notes).toEqual([
+      'note: lockfiles in this repository that this run did not analyse (scriptkitty reads the lockfiles at the root only): apps/web/pnpm-lock.yaml, tools/site/package-lock.json',
+    ]);
+    // outside a git repository nothing is noted
+    const plain = await project(SCENARIOS['bump-adds-postinstall'].registry, [{ name: ADDS, version: '1.1.0' }], { files: { 'tools/package-lock.json': '{}\n' } });
+    expect((await run(['check', ...reg(plain.r)], { cwd: plain.dir })).err).not.toContain('not analyse');
+  });
+
   it('--lockfile selects a detected lockfile; an undetected one → exit 2', async () => {
     const { r, dir } = await gitScenario('bump-adds-postinstall');
     expect((await run(['check', '--lockfile', 'package-lock.json', ...reg(r)], { cwd: dir })).code).toBe(0);
@@ -533,6 +555,35 @@ describe('approve / revoke', () => {
     expect(res.code).toBe(0);
     expect(res.err).toContain('launched files unknown; approving pins the whole tarball');
     expect(parsePins(readFileSync(join(dir, PIN), 'utf8')).registry[pkg.name]![0]!.opaque).toBe(true);
+  });
+
+  it('M5: approve and explain warn when a remote tarball source pin binds only its URL (no integrity, no content id)', async () => {
+    const T = `${S}remote-tgz`;
+    const lock = (integrity?: string): string =>
+      `${JSON.stringify({
+        name: 'm5',
+        version: '1.0.0',
+        lockfileVersion: 3,
+        requires: true,
+        packages: {
+          '': { name: 'm5', version: '1.0.0', dependencies: { [T]: 'https://tarballs.kitty-fixture.invalid/remote-tgz.tgz' } },
+          [`node_modules/${T}`]: { version: '1.0.0', resolved: 'https://tarballs.kitty-fixture.invalid/remote-tgz.tgz', ...(integrity !== undefined ? { integrity } : {}) },
+        },
+      })}\n`;
+    const dir = newDir('m5');
+    write(dir, { 'package.json': '{"name":"m5","version":"1.0.0"}\n', 'package-lock.json': lock() });
+    const a = await run(['approve', T], { cwd: dir });
+    expect(a.code).toBe(0);
+    expect(a.err).toMatch(/^warning: .*remote-tgz@1\.0\.0: no integrity in the lockfile; the pin binds only the URL, whose content can change/m);
+    expectInert(a.err);
+    const e = await run(['explain', T], { cwd: dir });
+    expect(e.code).toBe(0);
+    expect(e.err).toMatch(/^warning: .*remote-tgz@1\.0\.0: no integrity in the lockfile; the pin binds only the URL/m);
+    // with an integrity the pin binds the content: no warning
+    const dir2 = newDir('m5-sri');
+    write(dir2, { 'package.json': '{"name":"m5","version":"1.0.0"}\n', 'package-lock.json': lock(`sha512-${'A'.repeat(86)}==`) });
+    expect((await run(['approve', T], { cwd: dir2 })).err).not.toContain('binds only the URL');
+    expect((await run(['explain', T], { cwd: dir2 })).err).not.toContain('binds only the URL');
   });
 
   it('approve pins a git dependency by commit; a mutable git ref → exit 2', async () => {

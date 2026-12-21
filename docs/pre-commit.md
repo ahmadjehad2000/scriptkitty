@@ -10,8 +10,9 @@ Every variant below runs the same command:
 scriptkitty check --base HEAD --offline --fail-on
 ```
 
-- `--base HEAD` compares against the last commit. The working tree's lockfiles are the head; the
-  `scriptkitty.lock.json` and package-manager approvals in `HEAD` are the base approvals.
+- `--base HEAD` compares against the last commit. The working tree's lockfiles are the head, and the
+  package-manager approvals in `HEAD` are the base approvals. Pins come from the working tree's
+  `scriptkitty.lock.json`, as in every run, so an `approve` you have not committed yet already counts.
 - `--fail-on` with no list means `changed,new,unverifiable`.
 - `--offline` reads only the local cache and never touches the network, so the hook stays fast and works on a
   plane. See [The cache and exit code 3](#the-cache-and-exit-code-3).
@@ -68,6 +69,10 @@ Other `check` options can follow the list.
 Run the hook by hand with `pre-commit run scriptkitty --all-files`.
 
 ## husky
+
+This is for local hooks only. Do not run this copy in CI on pull requests: it comes from the pull request's own
+lockfile, so the pull request would pick its checker. CI uses the [Action](github-action.md), the
+[GitLab template](gitlab.md) or a [verified binary](runtimes.md#verifying-a-binary).
 
 Install scriptkitty as an exact-pinned dev dependency, so the lockfile fixes the version the hook runs:
 `npm install --save-dev --save-exact scriptkitty`. Then add this to `.husky/pre-commit`:

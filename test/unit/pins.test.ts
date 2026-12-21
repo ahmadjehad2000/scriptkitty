@@ -254,6 +254,24 @@ describe('parsePins validation', () => {
     expect(() => parsePins('null')).toThrow(PinFileError);
   });
 
+  it('M6: rejects a duplicate key at any depth (JSON.parse would keep the last one silently)', () => {
+    const one = `{"digest":"${D1}","firstVersion":"1.0.0","approvedAt":"${NOW.toISOString()}"}`;
+    const cases = [
+      // a second registry map replaces the reviewed one
+      `{"version":1,"registry":{"@kitty-fixture/a":[${one}]},"sources":{},"registry":{}}`,
+      // the same package twice: the later list wins
+      `{"version":1,"registry":{"@kitty-fixture/a":[${one}],"@kitty-fixture/a":[]},"sources":{}}`,
+      // a field twice inside an entry
+      `{"version":1,"registry":{"@kitty-fixture/a":[{"digest":"${D1}","digest":"${'e'.repeat(64)}","firstVersion":"1.0.0","approvedAt":"${NOW.toISOString()}"}]},"sources":{}}`,
+      `{"version":1,"registry":{},"sources":{"g":{"source":"git","ref":"abc","ref":"def"}}}`,
+    ];
+    for (const text of cases) {
+      expect(() => JSON.parse(text)).not.toThrow();
+      expect(() => parsePins(text), text).toThrow(PinFileError);
+      expect(() => parsePins(text), text).toThrow(/duplicate key/);
+    }
+  });
+
   it('rejects wrong version', () => {
     bad((o) => (o.version = 2), /version/);
     bad((o) => delete o.version, /version/);

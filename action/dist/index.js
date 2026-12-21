@@ -8358,6 +8358,9 @@ function registerAdapter(adapter) {
   if (!adapters.includes(adapter))
     adapters.push(adapter);
 }
+function registeredAdapters() {
+  return [...adapters];
+}
 registerAdapter(npmAdapter);
 registerAdapter(pnpmAdapter);
 registerAdapter(yarnClassicAdapter);
@@ -9133,6 +9136,13 @@ function parsePins(text) {
     raw = JSON.parse(text);
   } catch {
     throw new PinFileError(`${PIN_FILENAME}: not valid JSON`);
+  }
+  try {
+    parseJsonc(text, { json: !0 });
+  } catch (e) {
+    if (e instanceof LockfileError)
+      throw new PinFileError(`${PIN_FILENAME}: ${e.message}`);
+    throw e;
   }
   if (!isPlainObject(raw))
     throw new PinFileError("$: expected an object");
@@ -11457,6 +11467,20 @@ async function gitHeadSha(cwd) {
   let sha = r.stdout.toString("utf8").trim();
   return r.code === 0 && OID_RE.test(sha) ? sha : void 0;
 }
+async function trackedLockfiles(cwd, names) {
+  let r;
+  try {
+    r = await git(cwd, ["-c", "core.fsmonitor=false", "ls-files", "-z", "--", ...names.map((n) => `*${n}`)]);
+  } catch (e) {
+    if (e instanceof UsageError)
+      return;
+    throw e;
+  }
+  if (r.code !== 0)
+    return;
+  let want = new Set(names);
+  return r.stdout.toString("utf8").split("\x00").filter((p) => p !== "" && want.has(p.slice(p.lastIndexOf("/") + 1)) && !p.split("/").includes("node_modules"));
+}
 
 // src/integrations/github.ts
 var COMMENT_MARKER = "<!-- scriptkitty -->", STATUS_CONTEXT = "scriptkitty", MAX_COMMENT_CHARS = 65000, OID_RE2 = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/, REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, PER_PAGE = 100, MAX_PAGES = 100, TIMEOUT_MS = 30000;
@@ -12498,6 +12522,11 @@ async function check(io, a, deps) {
     deep: bool(a, "deep")
   });
   deps.onReport?.(report), emit(io.stderr, report.findings.filter((f) => f.kind === "INCOMPLETE" && f.detail.startsWith("integrity: integrity mismatch")).map((f) => `error: ${t(f.name)}@${t(f.version ?? "")} (${t(f.lockfile ?? "")}${f.line !== void 0 ? `:${f.line}` : ""}): tarball integrity mismatch: the bytes served do not match the lockfile integrity (possible tampering)`));
+  let analysed = new Set(report.lockfiles.map((l) => l.path)), names = [.../* @__PURE__ */ new Set([...registeredAdapters().flatMap((x) => x.filenames), "bun.lockb"])], missed = (await trackedLockfiles(io.cwd, names) ?? []).filter((p) => !analysed.has(p)).sort();
+  if (missed.length > 0) {
+    let shown = missed.slice(0, 10).map((p) => sanitizeText(p, 200)), more = missed.length > shown.length ? ` and ${missed.length - shown.length} more` : "";
+    emit(io.stderr, [`note: lockfiles in this repository that this run did not analyse (scriptkitty reads the lockfiles at the root only): ${shown.join(", ")}${more}`]);
+  }
   let color = output === void 0 && io.isTTY === !0 && !io.env.NO_COLOR, text = format === "json" ? renderJson(report) : format === "sarif" ? renderSarif(report) : format === "gitlab" ? renderGitlab(report) : renderText(report, { color });
   if (output === void 0 || outAbs === void 0)
     io.stdout(text);
@@ -12505,7 +12534,16 @@ async function check(io, a, deps) {
     await atomicWrite(path8.dirname(outAbs), path8.basename(outAbs), text, `--output ${q3(output)}`);
   return exitCode(report.findings, failOn);
 }
-var writePins = (io, pins) => atomicWrite(io.cwd, PIN_FILENAME, serializePins(pins), PIN_FILENAME), id = (a) => `${t(a.pkg.name)}@${t(a.pkg.version)}`, where = (a) => `${t(a.pkg.lockfile)}${a.pkg.line !== void 0 ? `:${a.pkg.line}` : ""}`;
+var writePins = (io, pins) => atomicWrite(io.cwd, PIN_FILENAME, serializePins(pins), PIN_FILENAME), id = (a) => `${t(a.pkg.name)}@${t(a.pkg.version)}`;
+function mutableSourceWarning(a) {
+  let p = a.pkg;
+  if (p.source !== "tarball" || p.integrity !== void 0 && p.integrity !== "" || p.contentId !== void 0)
+    return;
+  if (p.resolved === void 0 || !/^https?:\/\//i.test(p.resolved))
+    return;
+  return `warning: ${id(a)}: no integrity in the lockfile; the pin binds only the URL, whose content can change`;
+}
+var where = (a) => `${t(a.pkg.lockfile)}${a.pkg.line !== void 0 ? `:${a.pkg.line}` : ""}`;
 async function init(io, a, deps) {
   let head = fsReader(io.cwd), client = await makeClient(io, a, head, deps), { pins, pending } = await runInit({ head, headExists: fsExists(io.cwd), client, now: /* @__PURE__ */ new Date, deep: bool(a, "deep"), machine: await machineConfig(io) });
   await writePins(io, pins);
@@ -12533,6 +12571,9 @@ async function approve(io, a, deps) {
   for (let x of done) {
     if (x.fp?.opaque === !0)
       warn.push(`warning: ${id(x)}: launched files unknown; approving pins the whole tarball`);
+    let mutable = mutableSourceWarning(x);
+    if (mutable !== void 0)
+      warn.push(mutable);
     lines.add(`approved ${id(x)} ${x.fp !== void 0 ? `digest ${x.fp.digest.slice(0, 12)}` : `${x.pkg.source} source`}`);
   }
   return emit(io.stderr, [...new Set(warn)]), emit(io.stdout, [...lines]), 0;
@@ -12599,7 +12640,7 @@ async function explain(io, a, deps) {
   let name = a.positionals[0], head = fsReader(io.cwd), client = await makeClient(io, a, head, deps), { analyzed, pins } = await analyzeNames({ head, headExists: fsExists(io.cwd), client, names: [name], machine: await machineConfig(io) });
   if (analyzed.length === 0)
     throw noMatch("not in the lockfile", name);
-  return emit(io.stdout, analyzed.flatMap((x) => explainEntry(x, pins))), 0;
+  return emit(io.stderr, [...new Set(analyzed.map(mutableSourceWarning).filter((w) => w !== void 0))]), emit(io.stdout, analyzed.flatMap((x) => explainEntry(x, pins))), 0;
 }
 async function gitlabNote(io, a, deps) {
   let file = str3(a, "report");

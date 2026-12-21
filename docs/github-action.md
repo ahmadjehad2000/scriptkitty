@@ -7,6 +7,9 @@ Stage 2 runs it again where the pull request cannot reach, then comments on the 
 Neither stage installs packages or runs package code. scriptkitty reads lockfiles and git, and fetches registry
 tarballs to fingerprint their install scripts.
 
+> **Not released yet.** There is no release and no Action tag, so there is no release commit SHA to pin yet. The
+> recipes below work once the first release exists.
+
 ## Quick start
 
 1. Copy [`scriptkitty-analyze.yml`](../.github/workflows/examples/scriptkitty-analyze.yml) and
@@ -81,6 +84,18 @@ required code-owner review of that file (step 4 above).
   scanning resolves them from the root. `working-directory` defaults to the workspace root.
 - **Output files go to `$RUNNER_TEMP`**, outside the checkout. `report-path` and `sarif-path` are resolved against
   it, and a path inside the checkout is refused.
+- **One run per project.** Only the lockfiles in `working-directory` are read. A nested project (for example
+  `docs/site/package-lock.json`) that a later step installs is not checked: add one more stage 1 and stage 2 step
+  for it with its own `working-directory`. The run prints a note naming tracked lockfiles it did not analyse.
+- **Use the Action, never the pull request's own copy.** Do not run scriptkitty in CI from a dev dependency: that
+  copy comes from the pull request's lockfile and needs an install first, so the pull request picks its checker.
+- **GitHub-hosted runners for fork pull requests.** A pull request chooses the tarball URLs scriptkitty fetches. On
+  a self-hosted runner that can reach internal hosts, that is a probe whose errors land in the comment. See
+  [SECURITY.md](../SECURITY.md#known-limitations).
+- **Zero-install Yarn Berry repositories** (a committed `.yarn/cache`): every dependency update changes committed
+  cache zips. Those are `UNVERIFIABLE` and cannot be pinned, so each such pull request fails the
+  `changed,new,unverifiable` gate until a maintainer reviews it and overrides the check. Plan for that before you
+  require the status.
 
 ## Pinning the action
 

@@ -35,11 +35,12 @@ In GitHub, open **Settings → Rules → Rulesets → New ruleset → New tag ru
   pushes**.
 - **Bypass list:** only the maintainers who may release, as a role or a team.
 
-The ruleset controls who can create a release tag, and stops anyone moving or deleting a published one. As defence
-in depth, `build` also fails unless the tagged commit is an ancestor of `main`. It fetches `main` explicitly and
-runs `git merge-base --is-ancestor`. That catches a tag on an unmerged commit, but not a tag pushed by someone who
-can also push to `main`. The fetch has no credentials, so it assumes the repository is public. Attestations that
-anyone can verify need a public repository anyway.
+The ruleset is the control: it decides who can create a release tag, and stops anyone moving or deleting a
+published one. `build` also fails unless the tagged commit is an ancestor of `main` (it fetches `main` without
+credentials and runs `git merge-base --is-ancestor`). That only stops an accidental tag, such as one on an
+unmerged commit. It is not a security control: anyone allowed to create the tag can choose a commit that is
+already on `main`. The unauthenticated fetch assumes the repository is public, which attestations that anyone can
+verify need anyway.
 
 ### 2. Environment `release`
 

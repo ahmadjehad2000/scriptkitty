@@ -29,7 +29,7 @@ import {
 import { exitCode, parseFailOn } from './core/policy.js';
 import { pinFileChanged } from './integrations/github.js';
 import { GitLabApiError, mrNoteBody, upsertMrNote } from './integrations/gitlab.js';
-import { detectLockfiles } from './lockfiles/detect.js';
+import { detectLockfiles, registeredAdapters } from './lockfiles/detect.js';
 import { LockfileError } from './lockfiles/types.js';
 import { defaultCacheDir, createFsCache } from './registry/cache.js';
 import { createRegistryClient, type ClientOptions, type RegistryClient } from './registry/client.js';
@@ -42,7 +42,7 @@ import { sanitizeText } from './report/sanitize.js';
 import { guardLine, renderText } from './report/text.js';
 import { validateReport } from './report/validate.js';
 import { fsExists, fsReader, MAX_FILE_BYTES, type ReadFile } from './util/fsread.js';
-import { gitHeadReader, gitReader } from './util/git.js';
+import { gitHeadReader, gitReader, trackedLockfiles } from './util/git.js';
 import { quoteClip } from './util/lines.js';
 import { VERSION } from './version.js';
 
@@ -352,6 +352,15 @@ async function check(io: Io, a: Args, deps: Deps): Promise<number> {
           `error: ${t(f.name)}@${t(f.version ?? '')} (${t(f.lockfile ?? '')}${f.line !== undefined ? `:${f.line}` : ''}): tarball integrity mismatch: the bytes served do not match the lockfile integrity (possible tampering)`,
       ),
   );
+  // M2: a nested project's lockfile (installed by a later CI step) is not analysed: say so rather than pass silently
+  const analysed = new Set(report.lockfiles.map((l) => l.path));
+  const names = [...new Set([...registeredAdapters().flatMap((x) => x.filenames), 'bun.lockb'])];
+  const missed = ((await trackedLockfiles(io.cwd, names)) ?? []).filter((p) => !analysed.has(p)).sort();
+  if (missed.length > 0) {
+    const shown = missed.slice(0, 10).map((p) => sanitizeText(p, 200));
+    const more = missed.length > shown.length ? ` and ${missed.length - shown.length} more` : '';
+    emit(io.stderr, [`note: lockfiles in this repository that this run did not analyse (scriptkitty reads the lockfiles at the root only): ${shown.join(', ')}${more}`]);
+  }
   const color = output === undefined && io.isTTY === true && !io.env['NO_COLOR'];
   const text =
     format === 'json'
@@ -369,6 +378,17 @@ async function check(io: Io, a: Args, deps: Deps): Promise<number> {
 const writePins = (io: Io, pins: PinFile): Promise<void> => atomicWrite(io.cwd, PIN_FILENAME, serializePins(pins), PIN_FILENAME);
 
 const id = (a: Analyzed): string => `${t(a.pkg.name)}@${t(a.pkg.version)}`;
+
+/**
+ * M5: a remote tarball whose lockfile entry has neither integrity nor a content id is pinned by its URL alone (as R34
+ * refuses for mutable git refs): whoever serves that URL can change what it installs without voiding the pin.
+ */
+function mutableSourceWarning(a: Analyzed): string | undefined {
+  const p = a.pkg;
+  if (p.source !== 'tarball' || (p.integrity !== undefined && p.integrity !== '') || p.contentId !== undefined) return undefined;
+  if (p.resolved === undefined || !/^https?:\/\//i.test(p.resolved)) return undefined;
+  return `warning: ${id(a)}: no integrity in the lockfile; the pin binds only the URL, whose content can change`;
+}
 const where = (a: Analyzed): string => `${t(a.pkg.lockfile)}${a.pkg.line !== undefined ? `:${a.pkg.line}` : ''}`;
 
 async function init(io: Io, a: Args, deps: Deps): Promise<number> {
@@ -419,6 +439,8 @@ async function approve(io: Io, a: Args, deps: Deps): Promise<number> {
   const lines = new Set<string>();
   for (const x of done) {
     if (x.fp?.opaque === true) warn.push(`warning: ${id(x)}: launched files unknown; approving pins the whole tarball`);
+    const mutable = mutableSourceWarning(x);
+    if (mutable !== undefined) warn.push(mutable);
     lines.add(`approved ${id(x)} ${x.fp !== undefined ? `digest ${x.fp.digest.slice(0, 12)}` : `${x.pkg.source} source`}`);
   }
   emit(io.stderr, [...new Set(warn)]);
@@ -498,6 +520,7 @@ async function explain(io: Io, a: Args, deps: Deps): Promise<number> {
   const client = await makeClient(io, a, head, deps);
   const { analyzed, pins } = await analyzeNames({ head, headExists: fsExists(io.cwd), client, names: [name], machine: await machineConfig(io) });
   if (analyzed.length === 0) throw noMatch('not in the lockfile', name);
+  emit(io.stderr, [...new Set(analyzed.map(mutableSourceWarning).filter((w): w is string => w !== undefined))]);
   emit(io.stdout, analyzed.flatMap((x) => explainEntry(x, pins)));
   return 0;
 }

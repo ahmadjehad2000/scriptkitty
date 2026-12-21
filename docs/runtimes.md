@@ -14,13 +14,17 @@ them. Every way runs the same CLI with the same arguments and exit codes. Whiche
 | [Deno](#deno) | Deno 2.x | Deno projects, or a run with least privilege |
 | [Release binary](#release-binaries) | nothing | CI images without Node, the [GitLab template](gitlab.md), and `approve` for [pre-commit users](#pre-commit-users-approving-a-package) |
 
-CI on every push covers each way: `ci.yml` (Node 20, 22, 24 on Linux and Windows), and `runtimes.yml`. In
+CI on every push covers each way: `ci.yml` runs the unit suite on Node 22 and 24 on Linux and Windows, and only a
+`--version` smoke test on Node 20 (the test runner needs Node 22), and `runtimes.yml`. In
 `runtimes.yml`, the unit suite runs on the Bun runtime. Then the CLI on Bun, the compiled linux-x64 binary, and
 the CLI on Deno with the flags below must each report what Node reports for the same fixture.
 
 ## Node.js
 
-Install scriptkitty as an exact-pinned dev dependency, so your lockfile fixes the version you run:
+Install scriptkitty as an exact-pinned dev dependency, so your lockfile fixes the version you run. That is for
+your own machine. In CI on a pull request, that copy comes from the pull request's own lockfile and needs an
+install first, so the pull request would pick its checker: use the [Action](github-action.md), the
+[GitLab template](gitlab.md) or a [verified binary](#verifying-a-binary).
 
 ```sh
 npm install --save-dev --save-exact scriptkitty
@@ -56,7 +60,7 @@ deno run --no-config --no-prompt \
 
 | Flag | Why scriptkitty needs it | Without it |
 |---|---|---|
-| `--no-config` | Deno ignores the checkout's `deno.json`, `deno.lock` and project `.npmrc`. Without it, the checkout's `.npmrc` decides which registry Deno downloads scriptkitty itself from. It does not change what scriptkitty reads: scriptkitty still reads the project's `.npmrc` itself. | Deno takes its own settings from the checkout. |
+| `--no-config` | Deno ignores the checkout's `deno.json`, `deno.lock` and project `.npmrc`. Without it, the checkout's `.npmrc` decides which registry Deno downloads scriptkitty itself from, and a checkout `deno.json` with `"nodeModulesDir": "manual"` makes `deno run npm:scriptkitty` run the checkout's `node_modules` copy: code the pull request controls (verified with Deno 2.9.9). It does not change what scriptkitty reads: scriptkitty still reads the project's `.npmrc` itself. | Deno takes its own settings, and possibly scriptkitty itself, from the checkout. |
 | `--no-prompt` | A missing permission fails at once instead of asking. | Deno asks on a terminal. |
 | `--allow-read` | Lockfiles, `package.json`, `.npmrc`, approvals, `~/.npmrc`, the cache. | Exit 2: "cannot read the user npm config". |
 | `--allow-env` | `.npmrc` names the variables that hold registry tokens, and the npm, Yarn and Bun environment settings change the registry. | Exit 1, Deno's `NotCapable` error. |

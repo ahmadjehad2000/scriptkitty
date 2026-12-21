@@ -129,7 +129,18 @@ diffs stay small. A registry package can have several approved digests, each wit
 at, the time, and your note. A non-registry package is pinned by its exact commit or integrity.
 
 The file holds the approvals, so a pull request that edits it can approve its own install scripts. Require a code
-owner review for it.
+owner review for it. A file with a duplicate key is refused, so what the reviewer read is what scriptkitty reads.
+
+A source pin binds what the lockfile records. A remote tarball with neither an integrity nor a content id is pinned
+by its URL alone, whose content can change; `approve` and `explain` warn about it. A `file:` source is pinned by
+its path: its content is in your repository and shows in the pull request diff.
+
+### Zero-install Yarn Berry
+
+In a zero-install repository (a committed `.yarn/cache`), every dependency update changes committed cache zips.
+Those are `UNVERIFIABLE` and cannot be pinned yet, so each such pull request fails the documented
+`changed,new,unverifiable` gate until a maintainer reviews it and overrides the check. Plan for that before you
+require the gate; pins that record artifact digests are planned.
 
 ## Cache
 

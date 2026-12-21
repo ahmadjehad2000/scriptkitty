@@ -12,6 +12,9 @@ tarballs to fingerprint their install scripts.
 **Read [Trust model](#trust-model) before relying on the job's result.** In a merge request pipeline, the job
 result alone is not a tamper-proof merge gate.
 
+> **Not released yet.** There are no release binaries yet, so there is no `SCRIPTKITTY_SHA256` to set and the job
+> fails closed. The template works once the first release exists.
+
 ## Quick start
 
 1. Get the expected SHA-256 of `scriptkitty-linux-x64` for the version you pin. See
@@ -194,8 +197,11 @@ If you still want the merge request note:
 - Do not use a personal access token or a group token, and do not give the token a higher role. A leaked token
   then acts only in this one project and only until it expires, with Reporter rights: read the code and issues,
   comment, and label.
-- Merge requests from forks run their pipeline in the fork, without your project's variables, so they get no
-  note. The Code Quality report still works there.
+- Merge requests from forks normally run their pipeline in the fork, without your project's variables, so they
+  get no note. But a project member can run a fork merge request's pipeline **in the parent project** (Run
+  pipeline on the merge request). That pipeline runs the fork's code and `.gitlab-ci.yml` with your project's
+  variables, `SCRIPTKITTY_GITLAB_TOKEN` and registry tokens included. Only do that after reviewing the fork's
+  changes.
 
 ### How the note is written
 
@@ -220,6 +226,16 @@ If you still want the merge request note:
   into the checkout would change what it reads.
 - **Use frozen installs everywhere else in CI**: `npm ci`, `pnpm install --frozen-lockfile`,
   `yarn install --immutable`, `bun install --frozen-lockfile`, `deno install --frozen`.
+- **Only the root's lockfiles are read.** A nested project (for example `docs/site/package-lock.json`) that a later
+  job installs is not checked. The job log notes tracked lockfiles the run did not analyse.
+- **Use the template's verified binary, never the merge request's own copy** of scriptkitty (a dev dependency
+  comes from the merge request's lockfile, so the merge request would pick its checker).
+- **Runners for fork merge requests.** A merge request chooses the tarball URLs scriptkitty fetches. On a runner
+  that can reach internal hosts, that is a probe whose errors land in the note and the report. See
+  [SECURITY.md](../SECURITY.md#known-limitations).
+- **Zero-install Yarn Berry projects** (a committed `.yarn/cache`): every dependency update changes committed
+  cache zips, which are `UNVERIFIABLE` and cannot be pinned, so each such merge request fails a
+  `changed,new,unverifiable` gate until a maintainer reviews it.
 
 ## Testing and limits
 

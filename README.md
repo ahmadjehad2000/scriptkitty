@@ -130,7 +130,10 @@ Run it **before** any install step.
 - Install-time code the lockfile and the registry manifest don't mention, in an entry the base already had. npm's `hasInstallScript: false` and a manifest without scripts are trusted there, so a tarball whose own `package.json` disagrees slips through. With `--base`, entries the PR adds or changes are always downloaded. `--deep` downloads every tarball and closes this gap (Action input `deep`, GitLab `SCRIPTKITTY_DEEP`).
 - Compromises that already existed when you ran `init`, because it inherits trust from your current approvals.
 - Install steps that run *before* scriptkitty in your pipeline, and installs that are not frozen. Use `npm ci`, `--frozen-lockfile` or `--immutable`. Otherwise the package manager may re-resolve past the lockfile.
-- A PR that edits both the lockfile **and** `scriptkitty.lock.json`. Use CODEOWNERS on the pin file. The PR comment and the MR note open with a warning when the pin file changed.
+- A PR that edits both the lockfile **and** `scriptkitty.lock.json`. Use CODEOWNERS on the pin file. The PR comment, the MR note and the `scriptkitty` status say when the pin file changed, and a pin file with a duplicate key is refused.
+- Your own project's and workspace members' lifecycle scripts (`postinstall` in your `package.json`). They are your code, in the PR diff.
+- Yarn Berry's `yarnPath` release and plugins: vendored `.cjs` files that every `yarn` command runs. A PR can swap them. Put `.yarn/releases` and `.yarn/plugins` under CODEOWNERS.
+- Lockfiles outside the root. Only the root's lockfiles are read, so a nested project installed by a later CI step passes. The CLI notes tracked lockfiles it skipped; run it once per project (`working-directory`).
 
 **Trusting the result**
 
@@ -140,10 +143,10 @@ Run it **before** any install step.
 
 **Network use**
 
-- It fetches package manifests from the registry your config names, and tarballs from the lockfile's URL, and nothing else. The CI integrations also call the GitHub or GitLab API to comment.
-- The tarball URL comes from the lockfile, so a PR chooses which URL gets fetched. That request carries no credentials unless it goes to your registry.
+- It fetches package manifests from the registry your config names, and tarballs from the lockfile's URL (or the manifest's `dist.tarball` when the lockfile has none), following redirects. The CI integrations also call the GitHub or GitLab API to comment.
+- The tarball URL comes from the lockfile, so a PR chooses which URL gets fetched. That request carries no credentials unless it goes to your registry. On a self-hosted runner that can reach internal hosts, that makes it a probe, and the error details land in the PR comment. See [SECURITY.md](SECURITY.md#known-limitations).
 - It sends auth tokens only to the registry host they are configured for. It follows redirects by hand, so tokens never leave that origin.
-- The only process it spawns is `git`. `--offline` uses the local cache only and never touches the network.
+- The only process it spawns is `git`, by absolute path from a `PATH` entry outside the checkout, never a `git` the checkout ships. `--offline` uses the local cache only and never touches the network.
 
 ## Status
 

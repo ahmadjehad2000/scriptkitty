@@ -4,7 +4,8 @@
  * Controller rulings (binding; they supersede the plan's Task 7 "Rules" where they differ):
  * - Non-registry source → `{scripted: 'unknown'}`, no network (also when `deep`).
  * - Gate (R23), `deep` false: lockfile `hasInstallScript === false` → `{scripted: false}`, no network.
- *   `'unknown'` → fetch the manifest; download if it has install scripts or `gypfile: true` (R28),
+ *   `'unknown'` → fetch the manifest; download if it has install scripts, `gypfile: true` (R28) or
+ *   `hasInstallScript: true` (R76: the registry's flag, which Deno counts even without a scripts map),
  *   else `{scripted: false}`. Lockfile hasInstallScript:false and script-less manifests are trusted
  *   unless --deep; npm runs node-gyp for an on-disk binding.gyp regardless (the manifest is only a
  *   hint: a tarball whose package.json disagrees slips through here; `deep` closes that gap).
@@ -190,7 +191,10 @@ export async function analyzePackage(pkg: ResolvedPackage, client: RegistryClien
         const urlOk = lockUrl === undefined || (lp !== undefined && mp !== undefined && lp === mp);
         forcedMismatch = !(integrityOk && urlOk);
       }
-      if (!forcedMismatch && !hasScripts(extractInstallScripts(manifest)) && manifest.gypfile !== true) return { pkg, scripted: false };
+      // R28/R76: a gypfile or the registry's hasInstallScript flag (Deno runs scripts on it) also opens the gate
+      if (!forcedMismatch && !hasScripts(extractInstallScripts(manifest)) && manifest.gypfile !== true && manifest.hasInstallScript !== true) {
+        return { pkg, scripted: false };
+      }
     } else if (lockUrl === undefined || lockIntegrity === undefined) {
       manifest = await client.manifest(pkg.name, pkg.version);
     }

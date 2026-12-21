@@ -7,6 +7,8 @@ export interface Manifest {
   version: string;
   scripts?: Record<string, string>;
   gypfile?: boolean;
+  /** R76: the registry's own "this version has install scripts" flag (abbreviated manifests carry it alone). */
+  hasInstallScript?: boolean;
   dist?: { tarball: string; integrity?: string };
 }
 
@@ -281,6 +283,7 @@ export function createRegistryClient(cfg: RegistryConfig, opts: ClientOptions = 
       m.scripts = scripts;
     }
     if (typeof j['gypfile'] === 'boolean') m.gypfile = j['gypfile'];
+    if (j['hasInstallScript'] === true) m.hasInstallScript = true;
     const d = j['dist'];
     if (isRecord(d) && typeof d['tarball'] === 'string') {
       m.dist = { tarball: d['tarball'] };

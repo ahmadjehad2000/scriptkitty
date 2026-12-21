@@ -359,6 +359,24 @@ describe('analyzePackage', () => {
       expect(paths(r).some(isTarball)).toBe(true);
     });
 
+    it('unknown + manifest hasInstallScript:true without scripts → downloads and fingerprints the tarball (R76)', async () => {
+      // an abbreviated-style manifest: the registry's flag, no scripts map (Deno counts the flag; probe18 c)
+      const r = await start([
+        {
+          name: '@kitty-fixture/hc',
+          version: '1.0.0',
+          scripts: { postinstall: 'node hc.js' },
+          advertisedScripts: {},
+          fields: { hasInstallScript: true },
+          files: { 'hc.js': 'hc' },
+        },
+      ]);
+      const a = await analyzePackage(locked(r, '@kitty-fixture/hc', '1.0.0', { hasInstallScript: 'unknown' }), client(r));
+      expect(a.scripted).toBe(true);
+      expect(a.fp!.scripts).toEqual({ postinstall: 'node hc.js' });
+      expect(paths(r).some(isTarball)).toBe(true);
+    });
+
     it('manifest vs tarball differing only in line endings is not a mismatch', async () => {
       const r = await start([
         {

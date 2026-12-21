@@ -34,6 +34,7 @@ interface Hook {
 }
 const hooks = parse(read('.pre-commit-hooks.yaml')) as Hook[];
 const hook = hooks[0]!;
+const warmHook = hooks[1]!;
 const pkg = JSON.parse(read('package.json')) as {
   bin: Record<string, string>;
   files: string[];
@@ -56,7 +57,7 @@ afterAll(async () => {
 
 describe('.pre-commit-hooks.yaml', () => {
   it('defines exactly the scriptkitty hook (R97a: language script, the committed bundle, no npm install)', () => {
-    expect(hooks).toHaveLength(1);
+    expect(hooks).toHaveLength(2);
     expect(hook).toEqual({
       id: 'scriptkitty',
       name: 'scriptkitty',
@@ -66,6 +67,21 @@ describe('.pre-commit-hooks.yaml', () => {
       files: '(^|/)(package-lock\\.json|npm-shrinkwrap\\.json|pnpm-lock\\.yaml|yarn\\.lock|bun\\.lock|deno\\.lock|scriptkitty\\.lock\\.json)$',
       pass_filenames: false,
     });
+  });
+
+  it('R99: defines the manual scriptkitty-warm-cache hook: the same bundle, online, no --fail-on, always run', () => {
+    expect(warmHook).toEqual({
+      id: 'scriptkitty-warm-cache',
+      name: 'scriptkitty (warm the cache)',
+      description: expect.any(String),
+      entry: 'hook/scriptkitty.mjs check',
+      language: 'script',
+      stages: ['manual'],
+      always_run: true,
+      pass_filenames: false,
+    });
+    expect(warmHook.entry.split(' ')[0]).toBe(hook.entry.split(' ')[0]);
+    expect(warmHook.entry).not.toMatch(/--offline|--fail-on/);
   });
 
   const files = new RegExp(hook.files);
@@ -131,7 +147,21 @@ describe('docs/pre-commit.md', () => {
   it('explains --offline, INCOMPLETE and exit 3, and how to warm the cache', () => {
     expect(doc).toMatch(/INCOMPLETE/);
     expect(doc).toMatch(/exits \*\*3\*\*/);
-    expect(doc).toContain('npx scriptkitty check');
+  });
+
+  it('R99: pre-commit users warm the cache with the manual hook, added to their config', () => {
+    expect(doc).toContain('pre-commit run --hook-stage manual scriptkitty-warm-cache');
+    expect(doc).toContain('      - id: scriptkitty\n      - id: scriptkitty-warm-cache\n');
+  });
+
+  it('R99: never a floating version: every npx runs the installed copy (--no), and scriptkitty is an exact-pinned devDependency', () => {
+    // Every npx in a code block (the commands users copy).
+    const blocks = [...doc.matchAll(/```[a-z]*\n([\s\S]*?)```/g)].map((m) => m[1]!).join('\n');
+    const npx = [...blocks.matchAll(/\bnpx\b.*/g)].map((m) => m[0]);
+    expect(npx).toHaveLength(3);
+    for (const line of npx) expect(line, line).toMatch(/^npx --no(-install)? (-- )?scriptkitty /);
+    expect(doc).toContain('npm install --save-dev --save-exact scriptkitty');
+    expect(doc).not.toMatch(/scriptkitty@(latest|\^|~)/);
   });
 });
 
@@ -246,12 +276,12 @@ describe('the bundle run on its own (copied alone, no node_modules)', () => {
     expect(r.requests).toEqual([]);
   });
 
-  it('exits 1 (NEW_SCRIPTED) when a scripted package is added and an online check warmed the cache', async () => {
+  it('exits 1 (NEW_SCRIPTED) when a scripted package is added and the warm-cache hook command warmed it online', async () => {
     const { r, base, head } = await scenario();
     const { dir } = gitRepo(base);
     write(dir, head);
     const cache = newDir('cache');
-    const warm = await runBundle(['check', '--base', 'HEAD'], dir, cache);
+    const warm = await runBundle(warmHook.entry.split(' ').slice(1), dir, cache);
     expect(warm.code).toBe(0);
     const before = r.requests.length;
     expect(before).toBeGreaterThan(0);

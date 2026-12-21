@@ -27,9 +27,11 @@ repos:
     rev: <40-hex commit sha>  # frozen: v0.1.0
     hooks:
       - id: scriptkitty
+      - id: scriptkitty-warm-cache
 ```
 
-Then run `pre-commit install`.
+Then run `pre-commit install`. `scriptkitty-warm-cache` runs only when you ask for it; see
+[The cache and exit code 3](#the-cache-and-exit-code-3).
 
 Requirements: git, and Node.js 20 or newer as `node` on the `PATH`. pre-commit does not install Node for this
 hook; see [How the hook is packaged](#how-the-hook-is-packaged).
@@ -67,8 +69,8 @@ Run the hook by hand with `pre-commit run scriptkitty --all-files`.
 
 ## husky
 
-Install scriptkitty as a dev dependency (`npm install --save-dev --save-exact scriptkitty`). Then add this to
-`.husky/pre-commit`:
+Install scriptkitty as an exact-pinned dev dependency, so the lockfile fixes the version the hook runs:
+`npm install --save-dev --save-exact scriptkitty`. Then add this to `.husky/pre-commit`:
 
 ```sh
 # scriptkitty: only when a lockfile or the pin file is staged
@@ -77,11 +79,11 @@ if git diff --cached --name-only | grep -Eq '(^|/)(package-lock\.json|npm-shrink
 fi
 ```
 
-`npx --no` runs the installed copy and never downloads one.
+`npx --no` runs the installed copy and never downloads one, so the hook cannot fall back to a floating version.
 
 ## lefthook
 
-Install scriptkitty as a dev dependency, as for husky. Then add this to `lefthook.yml`:
+Install scriptkitty as an exact-pinned dev dependency, as for husky. Then add this to `lefthook.yml`:
 
 ```yaml
 pre-commit:
@@ -112,13 +114,24 @@ with `--fail-on` active, an incomplete analysis exits **3**. Every package in th
 scripts is analysed, changed or not. So when the cache is cold, any commit that touches a lockfile with scripted
 packages fails with exit 3, even if nothing is wrong.
 
-Warm the cache by running a check online once, after `npm install` or after pulling a lockfile change:
+Warm the cache by running a check online once, after `npm install` or after pulling a lockfile change. Use the
+same pinned copy of scriptkitty that the hook uses, never a floating `npx scriptkitty`:
 
-```sh
-npx scriptkitty check            # or: npx scriptkitty check --base HEAD
-```
+- pre-commit: the `scriptkitty-warm-cache` hook runs the bundle from your pinned `rev`, online, in the manual stage
+  only:
 
-The next offline run then reports the real result: exit 0, or exit 1 with the findings.
+  ```sh
+  pre-commit run --hook-stage manual scriptkitty-warm-cache
+  ```
+
+- husky and lefthook: the exact-pinned dev dependency:
+
+  ```sh
+  npx --no -- scriptkitty check
+  ```
+
+Both report without `--fail-on` and exit 0. The next offline run then reports the real result: exit 0, or exit 1
+with the findings.
 
 A lockfile with no scripted packages needs no cache. Lockfile hints, such as npm's `hasInstallScript`, show
 which packages need their tarball.
@@ -128,7 +141,7 @@ which packages need their tarball.
 | 0 | Nothing to block. | Nothing. |
 | 1 | New or changed install-time code that is not approved, or code that cannot be verified. | Review it. If it is fine, run `scriptkitty approve <pkg>` and commit `scriptkitty.lock.json` with the lockfile. |
 | 2 | Usage or configuration error. | Read the message. In a repository with no commits yet there is no `HEAD`; commit the first time with `SKIP=scriptkitty git commit` (pre-commit) or `git commit --no-verify`. |
-| 3 | Incomplete analysis, usually a cold cache. | Run `scriptkitty check` online once, then commit again. |
+| 3 | Incomplete analysis, usually a cold cache. | Warm the cache as shown above, then commit again. |
 
 The hook is a local convenience. It is not a security boundary, because anyone can skip it with `--no-verify`.
 Enforce the result in CI with the [GitHub Action](github-action.md) or the [GitLab template](gitlab.md).
@@ -151,8 +164,10 @@ The hook in [`.pre-commit-hooks.yaml`](../.pre-commit-hooks.yaml) is:
 - `npm run bundle:hook` builds it from `hook/src/main.ts` with Bun 1.4.4. The `dist-check` workflow rebuilds it
   with the same pinned Bun on every push and pull request, and fails if the committed file differs.
 - `language: script` makes pre-commit run that file straight from its clone of this repository. pre-commit runs no
-  `npm install`, no `npm pack` and no build step, so no install script can run while it sets up the hook. Other
-  packages are never downloaded.
+  `npm install`, no `npm pack` and no build step, so no install script can run while it sets up the hook.
+- The manual hook `scriptkitty-warm-cache` runs the same file with `check` and nothing else: online, without
+  `--fail-on`, always (it does not wait for a lockfile to be staged), and only when asked with
+  `--hook-stage manual`. It fetches registry tarballs to read their install scripts and never installs them.
 
 The trade-off: pre-commit does not manage Node for this hook. The hook uses whatever `node` is on the `PATH`, and
 that must be version 20 or newer. pre-commit refuses `language_version` and `additional_dependencies` on a hook that

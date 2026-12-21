@@ -12,3 +12,13 @@
   language: script
   files: (^|/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lock|deno\.lock|scriptkitty\.lock\.json)$
   pass_filenames: false
+# Manual stage only (`pre-commit run --hook-stage manual scriptkitty-warm-cache`): the same pinned bundle runs
+# `check` online, filling the cache the offline hook reads. No --fail-on: it reports and exits 0.
+- id: scriptkitty-warm-cache
+  name: scriptkitty (warm the cache)
+  description: Fetch and cache the install-time code of the scripted packages in the lockfiles (online), for the offline scriptkitty hook.
+  entry: hook/scriptkitty.mjs check
+  language: script
+  stages: [manual]
+  always_run: true
+  pass_filenames: false

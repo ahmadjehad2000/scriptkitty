@@ -8,6 +8,7 @@ import { UsageError, type ResolvedPackage } from '../../src/core/model.js';
 import { addPin, emptyPins, parsePins, serializePins } from '../../src/core/pins.js';
 import { BinaryLockfileError, registerAdapter, registeredAdapters, unregisterAdapter } from '../../src/lockfiles/detect.js';
 import { npmAdapter } from '../../src/lockfiles/npm.js';
+import { yarnClassicAdapter } from '../../src/lockfiles/yarn-classic.js';
 import type { LockfileAdapter } from '../../src/lockfiles/types.js';
 import { createRegistryClient, type RegistryClient } from '../../src/registry/client.js';
 import { loadRegistryConfig } from '../../src/registry/config.js';
@@ -900,21 +901,32 @@ describe('R59: a registry entry without an SRI integrity', () => {
   it('R106: an SRI without sha512 on an entry whose URL the lockfile does not fix is UNVERIFIABLE, for every PM that resolves it through config', async () => {
     const weak = { sha1: `sha1-${'A'.repeat(27)}=`, sha256: `sha256-${'A'.repeat(43)}=`, sha384: `sha384-${'A'.repeat(64)}` };
     const strong = `sha512-${'A'.repeat(86)}==`;
-    for (const [pm, lockfile] of [['npm', 'package-lock.json'], ['pnpm', 'pnpm-lock.yaml'], ['yarn-classic', 'yarn.lock'], ['bun', 'bun.lock'], ['deno', 'deno.lock']] as const) {
+    // N-R3-2: Yarn 1 is not among them: its adapter refuses a registry entry without `resolved` (below)
+    for (const [pm, lockfile] of [['npm', 'package-lock.json'], ['pnpm', 'pnpm-lock.yaml'], ['bun', 'bun.lock'], ['deno', 'deno.lock']] as const) {
       for (const [algo, integrity] of Object.entries(weak)) {
         const [out] = await run(reg({ lockfile, integrity }), pm);
         expect(out!.source, `${pm} ${algo}`).toBe('tarball');
         expect(out!.registryNote, `${pm} ${algo}`).toBe('weak integrity: the package manager may accept a stronger digest from the registry');
-        // a URL the lockfile fixes keeps the R105 rules: no registry packument is merged into its integrity
-        const fixed = reg({ lockfile, integrity, resolved: `${NPMJS}${S}x/-/x-1.0.0.tgz` });
-        expect((await run(fixed, pm))[0]!.source, `${pm} ${algo} with a URL`).toBe('registry');
+        // R107 (I-R3-1): and no source pin holds it, since the pinned integrity is the one the merge defeats
+        expect(out!.unpinnable, `${pm} ${algo}`).toMatch(/no sha512 digest and no tarball URL in the lockfile/);
       }
       // a sha512 token anywhere makes it location-independent (pacote throws EINTEGRITY instead of merging)
       for (const integrity of [strong, `${weak.sha1} ${strong}`]) {
-        const pkg = reg({ lockfile, integrity });
-        expect((await run(pkg, pm))[0]!.registryNote ?? '', `${pm} ${integrity}`).not.toMatch(/weak integrity/);
+        const [out] = await run(reg({ lockfile, integrity }), pm);
+        expect(out!.registryNote ?? '', `${pm} ${integrity}`).not.toMatch(/weak integrity/);
+        expect(out!.unpinnable, `${pm} ${integrity}`).toBeUndefined();
       }
     }
+    // a URL the lockfile fixes keeps the R105 rules: no registry packument is merged into its integrity
+    for (const [pm, lockfile] of [['npm', 'package-lock.json'], ['pnpm', 'pnpm-lock.yaml'], ['yarn-classic', 'yarn.lock'], ['bun', 'bun.lock'], ['deno', 'deno.lock']] as const) {
+      for (const [algo, integrity] of Object.entries(weak)) {
+        const fixed = reg({ lockfile, integrity, resolved: `${NPMJS}${S}x/-/x-1.0.0.tgz` });
+        expect((await run(fixed, pm))[0]!.source, `${pm} ${algo} with a URL`).toBe('registry');
+      }
+    }
+    // the Yarn 1 adapter never yields a registry entry without `resolved`, so R106 cannot apply to Yarn 1
+    const yarn1 = `# yarn lockfile v1\n\n"${S}x@1.0.0":\n  version "1.0.0"\n  integrity ${weak.sha1}\n`;
+    expect(() => yarnClassicAdapter.parse(yarn1, 'yarn.lock')).toThrow(/has no "resolved"/);
   });
 
   // R107 (P-R3-1): npm fetches a lockfile URL as it is (or, on registry.npmjs.org, rewritten to its registry by the

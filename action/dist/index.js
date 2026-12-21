@@ -10522,7 +10522,7 @@ function checkNpmUrl(pkg, npmHead, npmTrusted, ours) {
   let where = at === void 0 ? "its lockfile URL is not a plain http(s) URL" : `its lockfile URL is on ${quoteClip(at)}`;
   return fail(trusted === void 0 ? `${where}; cannot tell which registry npm is configured with` : `${where}, not on the registry npm is configured with (${quoteClip(trusted)})`);
 }
-var WEAK_INTEGRITY = "weak integrity: the package manager may accept a stronger digest from the registry", hasSha512 = (sri) => sri.split(/[ \t\n\r\f\v]+/).some((t) => t.startsWith("sha512-")), SRI_ONLY = /* @__PURE__ */ new Set(["npm", "pnpm", "yarn-classic"]);
+var WEAK_INTEGRITY = "weak integrity: the package manager may accept a stronger digest from the registry", WEAK_UNPINNABLE = "its integrity has no sha512 digest and no tarball URL in the lockfile, so no pin holds it; use a version with a sha512 integrity, or a lockfile that records the tarball URL (npm: `resolved`)", hasSha512 = (sri) => sri.split(/[ \t\n\r\f\v]+/).some((t) => t.startsWith("sha512-")), SRI_ONLY = /* @__PURE__ */ new Set(["npm", "pnpm", "yarn-classic"]);
 async function resolveEffectiveRegistries(pkgs, lockfiles, read, client, machine, trusted = read) {
   let pmOf = new Map(lockfiles.map((l) => [l.path, l.adapter.pm])), trustedNpm, npmTrusted = () => trustedNpm ??= trusted === read ? lookup("npm") : pmRegistryFor("npm", trusted, machine), lookups = /* @__PURE__ */ new Map, lookup = (pm) => {
     let l = lookups.get(pm);
@@ -10547,7 +10547,7 @@ async function resolveEffectiveRegistries(pkgs, lockfiles, read, client, machine
         registryNote: `its integrity has ${sriProblem(pkg.integrity) ?? "no SRI"}: the package manager may check a digest scriptkitty does not, so it pins no bytes`
       };
     if (pm !== void 0 && hasSri(pkg.integrity) && pkg.resolved === void 0 && !hasSha512(pkg.integrity))
-      return { ...pkg, source: "tarball", registryNote: WEAK_INTEGRITY };
+      return { ...pkg, source: "tarball", registryNote: WEAK_INTEGRITY, unpinnable: WEAK_UNPINNABLE };
     if (pm === "npm" && hasSri(pkg.integrity))
       return checkNpmUrl(pkg, await lookup(pm), await npmTrusted(), client.registryFor(pkg.name));
     if (pm === void 0 || hasSri(pkg.integrity))

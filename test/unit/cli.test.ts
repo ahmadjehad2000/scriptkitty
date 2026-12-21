@@ -506,6 +506,40 @@ describe('check', () => {
       expect((await run(['explain', PURR], { cwd: dir, env })).out).not.toContain('digest approved');
     });
 
+    // R107 (I-R3-1): R106 makes a weak SRI without a lockfile URL UNVERIFIABLE; a source pin on that integrity pins
+    // nothing (npm still fetches name@version and merges the registry's sha512), so approve refuses it and an existing
+    // one does not count
+    it('R107: approve refuses a weak-integrity entry without a lockfile URL (exit 2, nothing written); an existing source pin on one does not hold', async () => {
+      const honest = await start([benignPkg], { registryLayout: true });
+      const other = await start([evilPkg], { registryLayout: true });
+      const d = honest.dist(PURR, '0.4.1');
+      const weak = sri('sha1', honest.served(new URL(d.tarball).pathname)!);
+      const dir = newDir('r107-weak');
+      write(dir, { 'package.json': pkgJson, '.npmrc': `registry=${honest.url}\n`, 'package-lock.json': lock(undefined, weak) });
+      const git = gitInit(dir);
+      const before = await run(['check', '--fail-on', 'any'], { cwd: dir });
+      expect(before.code).toBe(1);
+      expect(before.out).toMatch(/weak integrity/);
+      const approve = await run(['approve', PURR], { cwd: dir });
+      expect(approve.code).toBe(2);
+      expect(approve.err).toMatch(/^error: cannot pin .*@kitty-fixture\/purr@0\.4\.1.*sha512/m);
+      expect(existsSync(join(dir, PIN))).toBe(false);
+      // a source pin on the weak integrity, as `approve` wrote one before R107
+      write(dir, { [PIN]: `${JSON.stringify({ registry: {}, sources: { [PURR]: { ref: weak, source: 'tarball' } }, version: 1 }, null, 2)}\n` });
+      expect(parsePins(readFileSync(join(dir, PIN), 'utf8')).sources[PURR]).toEqual({ source: 'tarball', ref: weak });
+      git('add', '.');
+      git('commit', '-q', '-m', 'base');
+      // the reviewer's PR: only .npmrc changes
+      write(dir, { '.npmrc': `registry=${other.url}\n` });
+      for (const argv of [['check', '--fail-on', 'any'], ['check', '--base', 'HEAD', '--fail-on', 'any']]) {
+        const res = await run(argv, { cwd: dir });
+        expect(res.code, argv.join(' ')).toBe(1);
+        expect(res.out).toMatch(/UNVERIFIABLE/);
+        expect(res.out).toMatch(/cannot be pinned/);
+      }
+      expect((await run(['explain', PURR], { cwd: dir })).out).toMatch(/pin: tarball sha1-\S+ \(does not match\)/);
+    });
+
     it('M8: a tarball integrity mismatch prints a loud stderr error line, sanitized', async () => {
       const c = await cloak();
       try {

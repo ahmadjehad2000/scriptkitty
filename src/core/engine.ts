@@ -239,8 +239,9 @@ async function resolveLocalShadows(pkgs: ResolvedPackage[], read: ReadFile): Pro
  * only, with the head tree's config (the install under review runs with it):
  * - an SRI `integrity`: unchanged (both sides check the same bytes, whichever registry serves them), except (R106)
  *   one without a sha512 token on an entry without a lockfile URL: `tarball` ("weak integrity"), since the package
- *   manager may merge a stronger digest from the registry its config names; and (R107) an npm entry whose lockfile
- *   URL is not on the effective registry (checkNpmUrl; `trusted` is the tree whose npm config decides that, the base under --base);
+ *   manager may merge a stronger digest from the registry its config names, and unpinnable (R107: a source pin on
+ *   that integrity would bind nothing the merge respects); and (R107) an npm entry whose lockfile URL is not on the
+ *   effective registry (checkNpmUrl; `trusted` is the tree whose npm config decides that, the base under --base);
  * - npm, pnpm, Yarn classic without one: `tarball`, unconditionally (R59: npm's replace-registry-host and Yarn 1's
  *   host rewrites move even a lockfile URL to whatever registry the config names);
  * - otherwise (Yarn Berry, Bun, Deno), no lockfile URL: the package manager's registry for the name
@@ -304,6 +305,12 @@ function checkNpmUrl(pkg: ResolvedPackage, npmHead: RegistryOf, npmTrusted: Regi
 
 /** R106: the note on a registry entry whose SRI has no sha512 token and whose URL comes from config. */
 const WEAK_INTEGRITY = 'weak integrity: the package manager may accept a stronger digest from the registry';
+/**
+ * R107 (I-R3-1): why such an entry cannot be pinned: a source pin would bind the very integrity the registry's merge
+ * defeats, so a later .npmrc-only change would pass.
+ */
+const WEAK_UNPINNABLE =
+  'its integrity has no sha512 digest and no tarball URL in the lockfile, so no pin holds it; use a version with a sha512 integrity, or a lockfile that records the tarball URL (npm: `resolved`)';
 const hasSha512 = (sri: string): boolean => sri.split(/[ \t\n\r\f\v]+/).some((t) => t.startsWith('sha512-'));
 
 /** R59: package managers whose registry entries scriptkitty trusts only with an SRI integrity. */
@@ -358,7 +365,7 @@ export async function resolveEffectiveRegistries(
       // `dist.integrity` into a lockfile SRI that shares no algorithm with it, and ssri checks the strongest. Only a
       // sha512 token (the strongest ssri parses and Node hashes) makes such a merge an EINTEGRITY instead.
       if (pm !== undefined && hasSri(pkg.integrity) && pkg.resolved === undefined && !hasSha512(pkg.integrity!)) {
-        return { ...pkg, source: 'tarball', registryNote: WEAK_INTEGRITY } satisfies ResolvedPackage;
+        return { ...pkg, source: 'tarball', registryNote: WEAK_INTEGRITY, unpinnable: WEAK_UNPINNABLE } satisfies ResolvedPackage;
       }
       // R59: an SRI integrity pins the bytes for both the package manager and scriptkitty
       if (pm === 'npm' && hasSri(pkg.integrity)) return checkNpmUrl(pkg, await lookup(pm), await npmTrusted(), client.registryFor(pkg.name));

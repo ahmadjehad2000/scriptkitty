@@ -1,0 +1,92 @@
+export type PmId = 'npm' | 'pnpm' | 'yarn-classic' | 'yarn-berry' | 'bun' | 'deno';
+export type Source = 'registry' | 'git' | 'tarball' | 'file' | 'link' | 'workspace';
+
+export interface ResolvedPackage {
+  name: string;
+  version: string;
+  source: Source;
+  resolved?: string;
+  integrity?: string;
+  commit?: string;
+  hasInstallScript: boolean | 'unknown';
+  lockfile: string;
+  line?: number;
+}
+
+export type ScriptName = 'preinstall' | 'install' | 'postinstall';
+export const SCRIPT_NAMES: readonly ScriptName[] = ['preinstall', 'install', 'postinstall'];
+
+export interface ScriptFingerprint {
+  hashVersion: 1;
+  scripts: Partial<Record<ScriptName, string>>;
+  /** Values are sha256 hex of the file bytes, or the literal "missing". */
+  launched: Record<string, string>;
+  opaque: boolean;
+  digest: string;
+}
+
+export interface Analyzed {
+  pkg: ResolvedPackage;
+  scripted: boolean | 'unknown';
+  fp?: ScriptFingerprint;
+  incomplete?: string;
+}
+
+export type FindingKind =
+  | 'CHANGED_APPROVED'
+  | 'NEW_SCRIPTED'
+  | 'UNVERIFIABLE'
+  | 'PENDING'
+  | 'PM_APPROVED_UNPINNED'
+  | 'STALE_PIN'
+  | 'INCOMPLETE';
+export type Severity = 'high' | 'warn' | 'info';
+
+export const SEVERITY: Record<FindingKind, Severity> = {
+  CHANGED_APPROVED: 'high',
+  NEW_SCRIPTED: 'high',
+  UNVERIFIABLE: 'high',
+  PENDING: 'warn',
+  INCOMPLETE: 'warn',
+  PM_APPROVED_UNPINNED: 'info',
+  STALE_PIN: 'info',
+};
+
+export interface Finding {
+  kind: FindingKind;
+  severity: Severity;
+  name: string;
+  version?: string;
+  fromVersion?: string;
+  lockfile?: string;
+  line?: number;
+  detail: string;
+  digest?: string;
+  opaque?: boolean;
+}
+
+export interface PmApproval {
+  name: string;
+  pm: PmId;
+  /** e.g. `package.json#allowScripts` */
+  via: string;
+}
+
+/** Usage or configuration error; the CLI maps it to exit code 2. */
+export class UsageError extends Error {}
+
+export interface Report {
+  schemaVersion: 1;
+  tool: { name: 'scriptkitty'; version: string };
+  lockfiles: { path: string; pm: PmId }[];
+  summary: {
+    deps: number;
+    scripted: number;
+    changed: number;
+    new: number;
+    unverifiable: number;
+    pending: number;
+    incomplete: number;
+  };
+  findings: Finding[];
+}

@@ -109,6 +109,11 @@ describe('readTarGz', () => {
       ['pax path with NUL', () => [benign, px('path', 'package/install.js\0junk'), f('package/zzz')]],
       ['pax path with newline', () => [benign, px('path', 'package/x\ny'), evil]],
       ['pax linkpath', () => [px('linkpath', 'x'), f('package/a')]],
+      // tar 6 drops a pax header with a linkname or empty name, so the next header's own name is used.
+      ['pax header with linkname tail', () => [benign, patch(px('path', 'package/q'), 158, '\0\n/q'), evil]],
+      ['pax header with linkname', () => [benign, tarEntry({ name: 'P', typeflag: 'x', linkname: 'l', data: paxRecord('path', 'package/q') }), evil]],
+      ['pax header with empty name', () => [benign, tarEntry({ name: '', typeflag: 'x', data: paxRecord('path', 'package/q') }), evil]],
+      ['pax header with name tail', () => [benign, patch(px('path', 'package/q'), 2, '\0\nx'), evil]],
       ['pax unknown key', () => [px('weird', 'x'), f('package/a')]],
       ['malformed pax length', () => [tarEntry({ name: 'P', typeflag: 'x', data: '99 path=package/a\n' }), f('package/zzz')]],
       ['pax record without newline', () => [tarEntry({ name: 'P', typeflag: 'x', data: '15 path=package/a' }), f('package/zzz')]],

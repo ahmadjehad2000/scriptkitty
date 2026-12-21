@@ -192,16 +192,19 @@ export function readTarGz(
     const data = buf.subarray(dataStart, dataStart + size);
     pos = dataStart + Math.ceil(size / BLOCK) * BLOCK;
 
+    // Checked on pax headers too: tar 6 drops a pax header with a linkname or empty name and then
+    // reads the next header's own name, so a lax check here would let the two disagree.
+    if (strField(h, 157, 100, 'linkname') !== '') throw new TarError('link name on file, directory or pax header');
+    let name = strField(h, 0, 100, 'name');
+    if (name === '') throw new TarError('empty entry name');
+    const prefix = strField(h, 345, 155, 'prefix');
+    if (prefix !== '') name = `${prefix}/${name}`;
+
     if (isMeta) {
       pending = parsePax(data);
       continue;
     }
 
-    if (strField(h, 157, 100, 'linkname') !== '') throw new TarError('link name on file or directory');
-    let name = strField(h, 0, 100, 'name');
-    if (name === '') throw new TarError('empty entry name');
-    const prefix = strField(h, 345, 155, 'prefix');
-    if (prefix !== '') name = `${prefix}/${name}`;
     const raw = pending?.path ?? name;
     pending = null;
 

@@ -182,7 +182,8 @@ describe('readTarGz fuzz', () => {
         }
         }
       }),
-      { numRuns: 500 },
+      // Only ~9% of archives are accepted; at 500 runs the >=40 guard failed ~1 in 4 by chance.
+      { numRuns: 1000 },
     );
     if (accepted < 40) throw new Error(`differential property barely exercised the extractor (${accepted} accepted)`);
   });

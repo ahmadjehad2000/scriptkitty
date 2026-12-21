@@ -52,14 +52,13 @@ export interface PmCommand {
   approve: (files: Files, root: Json, names: string[]) => void;
   /** Serve git dependencies with `git daemon` on 127.0.0.1 instead of git+file:// URLs. */
   gitDaemon?: boolean;
+  /**
+   * npm package whose versions follow this package manager's releases (Bun and Deno publish theirs there too):
+   * the scheduled pin check compares `version` with the newest of its major line.
+   */
+  releases: string;
   /** Scenarios this package manager cannot express, with the reason (reported, never silent). */
   skip?: Partial<Record<ScenarioName, string>>;
-  /**
-   * Scenarios where scriptkitty's findings on this package manager's real lockfile differ from `expected`, as
-   * found and reported (not decided here). They still run and still fail the run; this only records why there
-   * is no golden.
-   */
-  divergent?: Partial<Record<ScenarioName, string>>;
 }
 
 const pkgJsonWorkspaces = (_files: Files, root: Json, dirs: string[]): void => {
@@ -75,6 +74,7 @@ const npm = (version: string, extra: string[] = []): PmCommand => ({
   pm: 'npm',
   version,
   setup: [`npm i -g npm@${version} --ignore-scripts`],
+  releases: 'npm',
   bin: ['npm'],
   lockOnly: (r) => [['install', '--package-lock-only', '--ignore-scripts', '--registry', r, ...extra]],
   helpExempt: ['--registry'], // `npm help config`
@@ -90,6 +90,7 @@ const pnpm = (version: string, approve: PmCommand['approve']): PmCommand => ({
   pm: 'pnpm',
   version,
   setup: [`npm i -g pnpm@${version} --ignore-scripts`],
+  releases: 'pnpm',
   bin: ['pnpm'],
   lockOnly: (r) => [['install', '--lockfile-only', '--ignore-scripts', '--registry', r]],
   helpExempt: ['--registry'], // pnpm reads npm config options
@@ -119,6 +120,7 @@ export const PM_COMMANDS: Record<string, PmCommand> = {
     pm: 'yarn-classic',
     version: '1.22.22',
     setup: [], // devDependency yarn@1.22.22
+    releases: 'yarn',
     bin: [process.execPath, YARN1],
     // yarn 1 has no lockfile-only mode: it installs (scripts off) into the throwaway copy the run discards
     lockOnly: (r) => [['install', '--ignore-scripts', '--non-interactive', '--no-progress', '--registry', r]],
@@ -126,11 +128,15 @@ export const PM_COMMANDS: Record<string, PmCommand> = {
     workspaces: pkgJsonWorkspaces,
     // Yarn 1 has no approval mechanism (it runs every install script): nothing to write
     approve: () => undefined,
+    skip: {
+      'self-approved-in-pr': 'Yarn 1 has no install-script approval config, so the head approval this scenario is about cannot be written',
+    },
   },
   'yarn@4': {
     pm: 'yarn-berry',
     version: '4.19.0',
     setup: [], // devDependency @yarnpkg/cli-dist@4.19.0
+    releases: '@yarnpkg/cli-dist',
     bin: [process.execPath, YARN4],
     lockOnly: () => [['install', '--mode=update-lockfile']],
     env: (r) => ({
@@ -158,6 +164,7 @@ export const PM_COMMANDS: Record<string, PmCommand> = {
     pm: 'bun',
     version: '1.4.4',
     setup: [], // official release zip, SHA-256 pinned in the workflow
+    releases: 'bun',
     bin: ['bun'],
     lockOnly: () => [['install', '--lockfile-only']],
     env: (r) => ({ NPM_CONFIG_REGISTRY: r }),
@@ -166,16 +173,12 @@ export const PM_COMMANDS: Record<string, PmCommand> = {
     approve: (_f, root, names) => {
       root['trustedDependencies'] = names;
     },
-    divergent: {
-      // bun.lock records no version for a git dependency ([ident, meta, commit]); the adapter reports the resolution
-      // `git+file://…#<sha>` as the version, where the scenario expects the package.json version 1.0.0
-      'git-dep': 'UNVERIFIABLE @kitty-fixture/git-new is reported with version "git+file://…/git-new.git#<sha>", expected "1.0.0"',
-    },
   },
   'deno@2': {
     pm: 'deno',
     version: '2.9.9',
     setup: [], // official release zip, SHA-256 pinned in the workflow
+    releases: 'deno',
     bin: ['deno'],
     lockOnly: () => [['install', '--lockfile-only']],
     env: (r) => ({ NPM_CONFIG_REGISTRY: r }),

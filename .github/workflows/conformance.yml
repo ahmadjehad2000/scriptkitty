@@ -1,7 +1,8 @@
 name: conformance
 
 # Real package managers write the lockfiles of every scenario in test/scenarios.ts and scriptkitty must report
-# exactly the expected findings (test/conformance/run.ts). The weekly run is the alarm for lockfile format drift.
+# exactly the expected findings (test/conformance/run.ts). The weekly run is the alarm for lockfile format drift,
+# and its `pins` job fails when a pinned package manager is no longer the newest release of its line.
 on:
   push:
   pull_request:
@@ -9,8 +10,7 @@ on:
     - cron: '23 4 * * 1'
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   conformance:
@@ -54,7 +54,7 @@ jobs:
         if: matrix.setup != ''
         env:
           PM_SETUP: ${{ matrix.setup }}
-        run: $PM_SETUP
+        run: bash -c "$PM_SETUP"
       - name: Install Bun 1.4.4 (official release, SHA-256 pinned)
         if: matrix.pm == 'bun@1'
         run: |
@@ -80,3 +80,21 @@ jobs:
         env:
           PM_KEY: ${{ matrix.pm }}
         run: npm run conformance -- "$PM_KEY"
+
+  pins:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: npm ci
+      # each pin against the newest stable release of its major line (npm registry: npm, pnpm, yarn,
+      # @yarnpkg/cli-dist, bun, deno); bump the pins in pm-commands.ts, this workflow and the SHA-256s when it fails
+      - run: npm run conformance -- --check-pins

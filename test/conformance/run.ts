@@ -6,6 +6,7 @@
  * keeps the two equal).
  *
  *   npm run conformance -- <pmKey> [--update] [--keep] [--only=<scenario,...>]
+ *   npm run conformance -- --check-pins           (scheduled: are the pinned versions the newest of their line?)
  *
  * pmKey is a key of PM_COMMANDS (npm@10, pnpm@10, yarn@1, yarn@4, bun@1, deno@2, ...); the package manager must be
  * on PATH at the exact version pm-commands.ts names (Yarn comes from the repository's devDependencies). --update
@@ -20,7 +21,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
+import { devNull, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { main } from '../../src/cli.js';
@@ -28,7 +29,7 @@ import type { Finding, PmId, Report } from '../../src/core/model.js';
 import { detectLockfiles } from '../../src/lockfiles/detect.js';
 import { fsExists, fsReader } from '../../src/util/fsread.js';
 import { startFakeRegistry } from '../fake-registry/server.js';
-import { SCENARIOS, type Dep, type ScenarioName } from '../scenarios.js';
+import { SCENARIOS, type Dep, type Scenario, type ScenarioName } from '../scenarios.js';
 import { PM_COMMANDS, ROOT, type Files, type Json, type PmCommand } from './pm-commands.js';
 
 export const GOLDEN_DIR = join(ROOT, 'test', 'conformance', 'golden');
@@ -41,11 +42,20 @@ export interface Projected {
   version?: string;
 }
 
-/** The compared part of findings: `{kind, name, version}`, sorted. */
-export function project(findings: Pick<Finding, 'kind' | 'name' | 'version'>[]): Projected[] {
+/** Names of the scenario's git dependencies (either side). */
+export function gitNames(s: Scenario): Set<string> {
+  return new Set([...s.base, ...s.head].filter((d) => d.gitCommit !== undefined).map((d) => d.name));
+}
+
+/**
+ * The compared part of findings, sorted: `{kind, name, version}`, without the version of a finding on a git
+ * dependency (R81: what a lockfile records as a git entry's version differs by package manager, bun.lock records
+ * none and the ref stands in; runScenario checks those findings against the commit instead).
+ */
+export function project(findings: Pick<Finding, 'kind' | 'name' | 'version'>[], git: ReadonlySet<string>): Projected[] {
   const key = (f: Projected): string => `${f.kind}\0${f.name}\0${f.version ?? ''}`;
   return findings
-    .map((f) => (f.version === undefined ? { kind: f.kind, name: f.name } : { kind: f.kind, name: f.name, version: f.version }))
+    .map((f) => (f.version === undefined || git.has(f.name) ? { kind: f.kind, name: f.name } : { kind: f.kind, name: f.name, version: f.version }))
     .sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
 }
 
@@ -198,6 +208,8 @@ const freePort = (): Promise<number> =>
 interface GitServer {
   /** gitCommit of the scenario -> the dependency spec the package manager is given. */
   urls: Map<string, string>;
+  /** gitCommit of the scenario -> the commit the harness created for it. */
+  shas: Map<string, string>;
   close(): void;
 }
 
@@ -217,11 +229,14 @@ async function gitRepos(c: PmCommand, dir: string, deps: Dep[], env: Record<stri
       const r = await run('git', args, at, env);
       if (r.code !== 0) throw new Error(`git ${args[0]}: ${r.out}`);
     }
-    made.push({ gitCommit: d.gitCommit, repo, sha: (await run('git', ['rev-parse', 'HEAD'], at, env)).out.trim() });
+    const rev = await run('git', ['rev-parse', 'HEAD'], at, env);
+    if (rev.code !== 0) throw new Error(`git rev-parse: ${rev.out}`);
+    made.push({ gitCommit: d.gitCommit, repo, sha: rev.out.trim() });
   }
+  const shas = new Map(made.map((m) => [m.gitCommit, m.sha]));
   if (made.length === 0 || c.gitDaemon !== true) {
     for (const m of made) urls.set(m.gitCommit, `git+file://${join(dir, 'git', m.repo)}#${m.sha}`);
-    return { urls, close: () => undefined };
+    return { urls, shas, close: () => undefined };
   }
   const port = await freePort();
   const daemon = spawn('git', ['daemon', '--export-all', '--reuseaddr', '--listen=127.0.0.1', `--port=${port}`, `--base-path=${join(dir, 'git')}`, join(dir, 'git')], {
@@ -238,7 +253,7 @@ async function gitRepos(c: PmCommand, dir: string, deps: Dep[], env: Record<stri
     await new Promise((r) => setTimeout(r, 100));
   }
   for (const m of made) urls.set(m.gitCommit, `${base}${m.repo}#${m.sha}`);
-  return { urls, close: () => daemon.kill() };
+  return { urls, shas, close: () => daemon.kill() };
 }
 
 interface Captured {
@@ -276,12 +291,13 @@ export async function runScenario(key: string, name: ScenarioName, opts: RunOpts
   for (const d of ['home', 'tmp']) mkdirSync(join(dir, d));
   writeFileSync(join(dir, 'global-npmrc'), '');
   const reg = await startFakeRegistry(s.registry, { registryLayout: true });
-  let git: GitServer | undefined;
+  let gitServer: GitServer | undefined;
   try {
     const r = await (async (): Promise<Result> => {
       const env = isolatedEnv(dir);
-      git = await gitRepos(c, dir, [...s.base, ...s.head], env);
-      const urls = git.urls;
+      const repos = await gitRepos(c, dir, [...s.base, ...s.head], env);
+      gitServer = repos;
+      const urls = repos.urls;
       const gitSpec = (d: Dep): string => urls.get(d.gitCommit!)!;
       const proj = join(dir, 'project');
       mkdirSync(proj);
@@ -327,18 +343,27 @@ export async function runScenario(key: string, name: ScenarioName, opts: RunOpts
       if (res.code !== 0) return fail(`scriptkitty check exited ${res.code}: ${res.stderr.trim()}`, notes);
       const report = JSON.parse(res.stdout) as Report;
       if (res.stderr.trim() !== '') notes.push(`check stderr: ${res.stderr.trim()}`);
-      const actual = project(report.findings);
-      const expected = project(s.expected);
+      const git = gitNames(s);
+      const actual = project(report.findings, git);
+      const expected = project(s.expected, git);
       if (JSON.stringify(actual) !== JSON.stringify(expected)) {
         const detail = report.findings.map((f) => `    ${f.kind} ${f.name}@${f.version ?? '-'}: ${f.detail}`).join('\n');
-        const known = c.divergent?.[name] !== undefined ? ' [recorded divergence, see pm-commands.ts]' : '';
-        return fail(`findings differ from expected ${JSON.stringify(expected)}${known}:\n${detail || '    (no findings)'}`, notes, actual);
+        return fail(`findings differ from expected ${JSON.stringify(expected)}:\n${detail || '    (no findings)'}`, notes, actual);
+      }
+      // R81: a finding on a git dependency names the harness's commit: its reported version is the ref holding the
+      // commit (bun.lock), or the package version of a lockfile entry pinned to that commit.
+      for (const f of report.findings.filter((x) => git.has(x.name))) {
+        const dep = s.head.find((d) => d.name === f.name && d.gitCommit !== undefined)!;
+        const sha = repos.shas.get(dep.gitCommit!)!;
+        const pinned = pkgs.some((p) => p.name === f.name && p.version === f.version && (p.commit === sha || (p.resolved ?? '').includes(sha)));
+        if (!(f.version ?? '').includes(sha) && !(f.version === dep.version && pinned)) {
+          return fail(`${f.kind} ${f.name} is reported as ${f.version ?? '(no version)'}, which names neither commit ${sha} nor a lockfile entry at it`, notes, actual);
+        }
       }
       // The head's own approvals must be ones scriptkitty reads (without a base they count), or a scenario where
       // they must not count would pass whether or not this package manager's config was understood.
       const approvedInHead = s.allowScripts?.head ?? [];
-      if (approvedInHead.length > 0 && c.pm === 'yarn-classic') notes.push('Yarn 1 has no install-script approval config: head approvals not expressible');
-      else if (approvedInHead.length > 0) {
+      if (approvedInHead.length > 0) {
         const nb = await cli(['check', '--format', 'json'], proj, checkEnv);
         if (nb.code !== 0) return fail(`scriptkitty check (no base) exited ${nb.code}: ${nb.stderr.trim()}`, notes);
         const seen = (JSON.parse(nb.stdout) as Report).findings.filter((f) => f.kind === 'PM_APPROVED_UNPINNED').map((f) => f.name);
@@ -348,8 +373,6 @@ export async function runScenario(key: string, name: ScenarioName, opts: RunOpts
         mkdirSync(join(GOLDEN_DIR, c.pm), { recursive: true });
         writeFileSync(goldenPath(c.pm, name), json(actual));
       }
-      const divergent = c.divergent?.[name];
-      if (divergent !== undefined) return fail(`recorded divergence no longer occurs (${divergent}): remove it from pm-commands.ts and write the golden`, notes, actual);
       const golden = readGolden(c.pm, name);
       if (golden === undefined) return fail(`no golden ${goldenPath(c.pm, name)} (run with --update)`, notes, actual);
       if (JSON.stringify(golden) !== JSON.stringify(actual)) return fail(`golden ${JSON.stringify(golden)} differs from findings`, notes, actual);
@@ -359,7 +382,7 @@ export async function runScenario(key: string, name: ScenarioName, opts: RunOpts
   } catch (e) {
     return { scenario: name, status: 'fail', reason: e instanceof Error ? e.message : String(e), notes };
   } finally {
-    git?.close();
+    gitServer?.close();
     await reg.close();
     if (opts.keep === true) notes.push(`kept ${dir}`);
     else rmSync(dir, { recursive: true, force: true });
@@ -394,9 +417,55 @@ async function verifyFlags(c: PmCommand): Promise<string[]> {
   return checked;
 }
 
+const STABLE = /^(\d+)\.(\d+)\.(\d+)$/;
+const cmpStable = (a: string, b: string): number => {
+  const x = STABLE.exec(a)!.slice(1).map(Number);
+  const y = STABLE.exec(b)!.slice(1).map(Number);
+  return x[0]! - y[0]! || x[1]! - y[1]! || x[2]! - y[2]!;
+};
+
+/** Every stable version of a package manager's release package on the npm registry. */
+async function publishedVersions(c: PmCommand): Promise<string[]> {
+  const url = `https://registry.npmjs.org/${c.releases.replace('/', '%2f')}`;
+  const r = await fetch(url, { headers: { accept: 'application/vnd.npm.install-v1+json' } });
+  if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+  return Object.keys(((await r.json()) as { versions: Record<string, unknown> }).versions).filter((v) => STABLE.test(v));
+}
+
+/**
+ * The scheduled pin check: each pinned version against the newest stable release of the same major line (the
+ * pmKey's `@<major>`). Pins only move when someone bumps them, so this is what notices a new release.
+ */
+export async function checkPins(): Promise<boolean> {
+  let current = true;
+  for (const [key, c] of Object.entries(PM_COMMANDS)) {
+    const major = key.slice(key.indexOf('@') + 1);
+    const line = (await publishedVersions(c)).filter((v) => v.split('.')[0] === major).sort(cmpStable);
+    const latest = line.at(-1);
+    const behind = latest === undefined || cmpStable(c.version, latest) < 0;
+    if (behind) current = false;
+    process.stdout.write(`${behind ? 'BEHIND' : 'CURRENT'} ${key}: pinned ${c.version}, latest ${latest ?? '(none found)'}\n`);
+  }
+  return current;
+}
+
+/**
+ * The in-process `scriptkitty` spawns git with this process's environment (src/util/git.ts): point HOME at an
+ * empty directory and turn off the system and global git config, so the caller's git setup cannot change what
+ * `check --base HEAD` reads.
+ */
+function isolateOwnGit(): void {
+  const home = mkdtempSync(join(tmpdir(), 'kitty-conformance-home-'));
+  process.on('exit', () => rmSync(home, { recursive: true, force: true }));
+  process.env['HOME'] = home;
+  process.env['GIT_CONFIG_NOSYSTEM'] = '1';
+  process.env['GIT_CONFIG_GLOBAL'] = devNull;
+}
+
 export async function runConformance(key: string, opts: RunOpts & { only?: ScenarioName[] } = {}): Promise<Result[]> {
   const c = PM_COMMANDS[key];
   if (c === undefined) throw new Error(`unknown package manager ${JSON.stringify(key)}; one of ${Object.keys(PM_COMMANDS).join(', ')}`);
+  isolateOwnGit();
   const v = (await pmOutput(c, ['--version'])).trim();
   // `deno --version` prints `deno 2.9.9 (...)`; the others print the bare version
   if (!new RegExp(`(?:^|\\s)${c.version.replaceAll('.', '\\.')}(?:\\s|$)`).test(v.split('\n')[0]!)) {
@@ -423,11 +492,18 @@ if (process.argv[1] !== undefined && fileURLToPath(import.meta.url) === process.
   const keep = args.includes('--keep');
   const only = args.filter((a) => a.startsWith('--only=')).flatMap((a) => a.slice('--only='.length).split(',')) as ScenarioName[];
   const keys = args.filter((a) => !a.startsWith('--'));
-  if (keys.length !== 1) {
-    process.stderr.write(`usage: npm run conformance -- <${Object.keys(PM_COMMANDS).join('|')}> [--update] [--keep] [--only=<scenario,...>]\n`);
+  if (args.includes('--check-pins')) {
+    checkPins().then(
+      (ok) => process.exit(ok ? 0 : 1),
+      (e: unknown) => {
+        process.stderr.write(`${e instanceof Error ? e.message : String(e)}\n`);
+        process.exit(1);
+      },
+    );
+  } else if (keys.length !== 1) {
+    process.stderr.write(`usage: npm run conformance -- <${Object.keys(PM_COMMANDS).join('|')}> [--update] [--keep] [--only=<scenario,...>]\n       npm run conformance -- --check-pins\n`);
     process.exit(2);
-  }
-  runConformance(keys[0]!, { update, keep, ...(only.length > 0 ? { only } : {}) }).then(
+  } else runConformance(keys[0]!, { update, keep, ...(only.length > 0 ? { only } : {}) }).then(
     (rs) => process.exit(rs.some((r) => r.status === 'fail') ? 1 : 0),
     (e: unknown) => {
       process.stderr.write(`${e instanceof Error ? e.message : String(e)}\n`);

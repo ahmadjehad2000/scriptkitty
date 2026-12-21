@@ -1,3 +1,4 @@
+import * as path from 'node:path';
 import type { ResolvedPackage, Source } from '../core/model.js';
 import { quoteClip } from '../util/lines.js';
 import { LockfileError, type LockfileAdapter } from './types.js';
@@ -244,39 +245,174 @@ function specifierName(spec: string): { name: string; range: string; raw: string
   return { name, range, raw: range };
 }
 
-type RangeKind = 'git' | 'tarball' | 'file' | 'link' | 'other';
+// Node's legacy url.parse (lib/url.js), which yarn's GitResolver.isVersion runs on every range: only the
+// parts that decide `hostname` and `path`. Two variants, since yarn runs on whatever Node is installed:
+// `modern` (Node >= 20: hostname cut only at / \ # ? :, ws/wss slashed, tab/CR/LF dropped from the host)
+// and the older one (hostname cut at the first char outside [A-Za-z0-9.+_-] and ASCII).
+const LEGACY_PROTO = /^[a-z0-9.+-]+:/i;
+const LEGACY_SIMPLE_PATH = /^(\/\/?(?!\/)[^?\s]*)(\?[^\s]*)?$/;
+const LEGACY_USER_HOST = /^\/\/[^@/]+@[^@/]+/;
+const SLASHED_OLD = ['http', 'https', 'ftp', 'gopher', 'file'].flatMap((p) => [p, `${p}:`]);
+const SLASHED_MODERN = new Set([...SLASHED_OLD, 'ws', 'ws:', 'wss', 'wss:']);
+const SLASHED = { modern: SLASHED_MODERN, old: new Set(SLASHED_OLD) };
+const NON_HOST = new Set([' ', '"', '%', "'", ';', '<', '>', '\\', '^', '`', '{', '|', '}']);
+const OLD_HOST_CHAR = /^[A-Za-z0-9.+_-]$/;
 
-/** How yarn 1.22.22 routes a dependency range (`npm:` aliases go to the npm resolver). */
-function rangeKind(raw: string): RangeKind {
-  if (raw.startsWith('npm:')) return 'other';
-  if (GIT_MATCHERS.some((m) => m.test(raw))) return 'git';
-  if (/^https?:/.test(raw)) {
-    try {
-      const u = new URL(raw);
-      if (GIT_HOSTS.includes(u.hostname) && u.pathname.split('/').filter((x) => x !== '').length === 2) return 'git';
-    } catch {
-      // not a URL
+/** `hostname` and `path` (pathname + search) as legacy url.parse computes them; undefined when it finds no host. */
+function legacyHostPath(url: string, modern: boolean): { hostname: string; path: string; nonAscii: boolean } | undefined {
+  const ws = (c: number): boolean =>
+    modern ? c < 33 || c === 0xa0 || c === 0xfeff : c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 0xa0 || c === 0xfeff;
+  let a = 0;
+  let b = url.length;
+  while (a < b && ws(url.charCodeAt(a))) a++;
+  while (b > a && ws(url.charCodeAt(b - 1))) b--;
+  // backslashes before the first ? or # become slashes
+  let rest = '';
+  let split = false;
+  let hasAt = false;
+  let hasHash = false;
+  for (let i = a; i < b; i++) {
+    const c = url[i]!;
+    if (!split) {
+      if (c === '@') hasAt = true;
+      else if (c === '#') hasHash = split = true;
+      else if (c === '?') split = true;
+      else if (c === '\\') {
+        rest += '/';
+        continue;
+      }
+    } else if (c === '#') hasHash = true;
+    rest += c;
+  }
+  if (!hasHash && !hasAt && LEGACY_SIMPLE_PATH.test(rest)) return undefined;
+  const pm = LEGACY_PROTO.exec(rest);
+  const proto = pm?.[0];
+  if (proto !== undefined) rest = rest.slice(proto.length);
+  const lower = proto?.toLowerCase();
+  const hostless = lower === 'javascript:';
+  let slashes = false;
+  if (proto !== undefined || LEGACY_USER_HOST.test(rest)) {
+    slashes = rest.startsWith('//');
+    if (slashes && !hostless) rest = rest.slice(2);
+  }
+  const slashed = modern ? SLASHED.modern : SLASHED.old;
+  if (hostless || !(slashes || (proto !== undefined && !slashed.has(proto)))) return undefined;
+  let at = -1;
+  let nonHost = -1;
+  for (let i = 0; i < rest.length; i++) {
+    const c = rest[i]!;
+    if (modern && (c === '\t' || c === '\n' || c === '\r')) {
+      rest = rest.slice(0, i) + rest.slice(i + 1);
+      i--;
+    } else if (NON_HOST.has(c) || c === '\t' || c === '\n' || c === '\r') {
+      if (nonHost === -1) nonHost = i;
+    } else if (c === '#' || c === '/' || c === '?') {
+      if (nonHost === -1) nonHost = i;
+      break;
+    } else if (c === '@') {
+      at = i;
+      nonHost = -1;
     }
   }
+  let host = nonHost === -1 ? rest.slice(at + 1) : rest.slice(at + 1, nonHost);
+  rest = nonHost === -1 ? '' : rest.slice(nonHost);
+  const port = /:[0-9]*$/.exec(host);
+  if (port) host = host.slice(0, host.length - port[0].length);
+  let hostname = host;
+  const ipv6 = hostname.startsWith('[') && hostname.endsWith(']');
+  if (!ipv6) {
+    for (let i = 0; i < hostname.length; i++) {
+      const c = hostname[i]!;
+      const ok = modern ? !'/\\#?:'.includes(c) : OLD_HOST_CHAR.test(c) || c.charCodeAt(0) > 127;
+      if (!ok) {
+        rest = `/${hostname.slice(i)}${rest}`;
+        hostname = hostname.slice(0, i);
+        break;
+      }
+    }
+  }
+  const nonAscii = /[^\x00-\x7f]/.test(hostname);
+  hostname = hostname.length > 255 ? '' : hostname.toLowerCase();
+  if (ipv6) hostname = hostname.slice(1, -1);
+  const hash = rest.indexOf('#');
+  let p = hash < 0 ? rest : rest.slice(0, hash);
+  if (p === '' && hostname !== '' && slashed.has(lower!)) p = '/';
+  return { hostname, path: p, nonAscii };
+}
+
+/**
+ * GitResolver.isVersion's host rule: legacy url.parse finds a GIT_HOSTS hostname and a 2-segment path, for
+ * ANY scheme (m1). 'ambiguous' when the Node variants disagree or a non-ASCII host (which url.parse maps
+ * through IDNA, e.g. fullwidth letters to `github.com`) has a 2-segment path: refused, never guessed.
+ */
+function gitHostVerdict(raw: string): 'git' | 'ambiguous' | undefined {
+  const verdict = (modern: boolean): { git: boolean; maybe: boolean } => {
+    const u = legacyHostPath(raw, modern);
+    if (u === undefined || u.path === '') return { git: false, maybe: false };
+    const two = u.path.split('/').filter((x) => x !== '').length === 2;
+    return { git: two && GIT_HOSTS.includes(u.hostname), maybe: two && u.nonAscii };
+  };
+  const m = verdict(true);
+  const o = verdict(false);
+  if (m.git && o.git) return 'git';
+  if (m.git || o.git || m.maybe || o.maybe) return 'ambiguous';
+  return undefined;
+}
+
+export type YarnRangeKind = 'git' | 'tarball' | 'file' | 'link' | 'other' | 'ambiguous';
+
+/**
+ * How yarn 1.22.22 routes a dependency range: getExoticResolver's resolvers in their order (git, tarball,
+ * github, file, link, gitlab, gist, bitbucket), each `isVersion` case-sensitive as yarn writes it; 'other' is
+ * the npm resolver (registry ranges, dist-tags, `npm:` aliases). FileResolver also takes `./` `../` and
+ * absolute paths; they are matched under POSIX and win32 rules alike (`.\x`, `\x`, `C:\x`, `C:/x`, UNC),
+ * since yarn on Windows reads those from disk too.
+ */
+export function yarnRangeKind(raw: string): YarnRangeKind {
+  if (GIT_MATCHERS.some((m) => m.test(raw))) return 'git';
+  const host = gitHostVerdict(raw);
+  if (host !== undefined) return host;
   if (raw.startsWith('http://') || raw.startsWith('https://')) return 'tarball';
   if (!raw.includes('@') && (raw.endsWith('.tgz') || raw.endsWith('.tar.gz'))) return raw.startsWith('file:') ? 'file' : 'tarball';
   if (raw.startsWith('github:') || GITHUB_SHORTHAND.test(raw)) return 'git';
-  if (raw.startsWith('file:')) return 'file';
+  if (raw.startsWith('file:') || /^\.{1,2}[\\/]/.test(raw) || path.posix.isAbsolute(raw) || path.win32.isAbsolute(raw)) return 'file';
   if (raw.startsWith('link:')) return 'link';
   if (raw.startsWith('gitlab:') || raw.startsWith('gist:') || raw.startsWith('bitbucket:')) return 'git';
   return 'other';
 }
 
+// A conservative subset of what semver.validRange accepts: x-ranges and partial versions (numbers of at
+// most 9 digits, no leading zeros), optional operator, space-separated comparators, `a - b` hyphen ranges,
+// sets joined by ` || `, and the empty range. Anything else that yarn routes to the npm resolver may be
+// read as a directory (see localShadow), so a miss here only costs a lookup.
+const XR = '(?:0|[1-9][0-9]{0,8}|[xX*])';
+const PARTIAL = `${XR}(?:\\.${XR}){0,2}`;
+const COMPARATOR = `(?:[<>]=?|=|~|\\^)?${PARTIAL}`;
+const SET = `(?:${PARTIAL} - ${PARTIAL}|${COMPARATOR}(?: ${COMPARATOR})*)`;
+const SURE_SEMVER_RANGE = new RegExp(`^(?:${SET}(?: \\|\\| ${SET})*)?$`);
+
+/**
+ * R51: yarn's PackageRequest.normalizeRange turns a range with no ':' and no '@', no exotic resolver and
+ * no valid semver range into `file:<range>` when `<cwd>/<range>/package.json` exists. The ruling's filter
+ * (not purely semver-charset) is widened to "not surely a valid range": `.`, `..`, `1.2.3.4` or `01.2.3`
+ * use only semver characters, are invalid ranges, and are read from disk.
+ */
+const shadowable = (raw: string, kind: YarnRangeKind): boolean =>
+  kind === 'other' && !raw.includes(':') && !raw.includes('@') && !SURE_SEMVER_RANGE.test(raw);
+
+/** The directory a 'file' range names (`file:` prefix dropped). */
+const localPath = (raw: string): string => (raw.startsWith('file:') ? raw.slice(5) : raw);
+
 /** True when the URL path ends with the registry layout `/<name>/-/<basename>-<version>.tgz`. */
 function registryLayout(url: string, name: string, version: string): boolean {
-  let path: string;
+  let p: string;
   try {
-    path = decodeURIComponent(new URL(url).pathname);
+    p = decodeURIComponent(new URL(url).pathname);
   } catch {
     return false;
   }
   const base = name.slice(name.lastIndexOf('/') + 1);
-  return path.endsWith(`/${name}/-/${base}-${version}.tgz`);
+  return p.endsWith(`/${name}/-/${base}-${version}.tgz`);
 }
 
 export const yarnClassicAdapter: LockfileAdapter = {
@@ -289,8 +425,10 @@ export const yarnClassicAdapter: LockfileAdapter = {
       const bad = (what: string): LockfileError =>
         new LockfileError(`${lockfilePath}:${h.line}: entry ${quoteClip(h.specifiers[0]!)} ${what}`);
       let name: string | undefined;
-      const kinds = new Set<RangeKind>();
+      const kinds = new Set<YarnRangeKind>();
+      // R50: the directory each local specifier names (`file:../a` and `../a` name the same one)
       const localRanges = new Set<string>();
+      const shadows: string[] = [];
       const headerNames = new Set<string>();
       for (const spec of h.specifiers) {
         headerNames.add(spec.slice(0, spec.indexOf('@', 1)));
@@ -299,8 +437,11 @@ export const yarnClassicAdapter: LockfileAdapter = {
         if (name !== undefined && name !== sn.name) throw bad('has specifiers for different package names');
         name = sn.name;
         headerNames.add(sn.name);
-        kinds.add(rangeKind(sn.raw));
-        localRanges.add(sn.raw);
+        const kind = yarnRangeKind(sn.raw);
+        if (kind === 'ambiguous') throw bad(`has a range yarn may route to a git host: ${quoteClip(sn.raw)}`);
+        kinds.add(kind);
+        localRanges.add(kind === 'file' ? `file:${localPath(sn.raw)}` : sn.raw);
+        if (shadowable(sn.raw, kind) && !shadows.includes(sn.raw)) shadows.push(sn.raw);
       }
       for (const [f, v] of Object.entries(h.fields)) {
         const isBlock = typeof v !== 'string';
@@ -327,8 +468,8 @@ export const yarnClassicAdapter: LockfileAdapter = {
       let source: Source;
       let resolved: string | undefined;
       let commit: string | undefined;
-      // R50: 'file' / 'link' only when yarn itself treats EVERY specifier in the header as that protocol
-      // (case-sensitive), and `resolved`, when present, agrees. Never from `resolved` alone.
+      // R50: 'file' / 'link' only when yarn itself routes EVERY specifier in the header to that resolver
+      // (yarnRangeKind), and `resolved`, when present, agrees. Never from `resolved` alone.
       const only = kinds.size === 1 ? [...kinds][0]! : undefined;
       const mismatch = (): LockfileError => bad('has a "resolved" that does not match how yarn routes its specifiers');
       if (rawResolved === undefined) {
@@ -348,10 +489,16 @@ export const yarnClassicAdapter: LockfileAdapter = {
           if (HEX40.test(frag)) url = rawResolved.slice(0, hash);
         }
         resolved = url;
+        const sha = frag !== undefined && HEX40.test(frag) ? frag.toLowerCase() : undefined;
         const cl = CODELOAD.exec(url);
-        if (url.startsWith('file:')) {
-          if (only !== 'file' || localRanges.size !== 1 || !localRanges.has(url)) throw mismatch();
+        if (only === 'file') {
+          // C1: a path range (`../a`, `/abs`, `C:\a`) is a file range too; `resolved` must name its directory
+          const dir = `file:${localPath(url)}`;
+          if (localRanges.size !== 1 || !localRanges.has(dir)) throw mismatch();
           source = 'file';
+          resolved = dir;
+        } else if (url.startsWith('file:')) {
+          throw mismatch();
         } else if (url.startsWith('link:')) {
           if (only !== 'link' || localRanges.size !== 1 || !localRanges.has(url) || hash >= 0) throw mismatch();
           source = 'link';
@@ -362,11 +509,15 @@ export const yarnClassicAdapter: LockfileAdapter = {
             source = 'git';
             if (cl) {
               if (HEX40.test(cl[1]!)) commit = cl[1]!.toLowerCase();
-            } else if (frag !== undefined && HEX40.test(frag)) commit = frag.toLowerCase();
+            } else if (sha !== undefined) commit = sha;
           } else if (only === 'tarball' && cl) source = 'tarball';
           else throw mismatch();
         } else if (!SCHEME.test(url)) {
           throw bad('has an unsupported "resolved" URL');
+        } else if (only === 'git' && sha !== undefined) {
+          // m2: yarn's GitResolver clones `resolved` at its commit (e.g. `https://h/r.git#<sha>`)
+          source = 'git';
+          commit = sha;
         } else if (/^https?:\/\//.test(url) && only === 'other' && registryLayout(url, name!, version)) {
           source = 'registry';
         } else source = 'tarball';
@@ -383,6 +534,7 @@ export const yarnClassicAdapter: LockfileAdapter = {
       if (resolved !== undefined) pkg.resolved = resolved;
       if (integrity !== undefined) pkg.integrity = integrity;
       if (commit !== undefined) pkg.commit = commit;
+      if (shadows.length > 0) pkg.localShadow = shadows;
       out.push(pkg);
     }
     return out;

@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 
-// Test oracle: Yarn 1.22.22's own lockfile parser (webpack module 301 of its cli.js bundle), loaded by
-// pointing the bundle's entry at that module instead of the CLI main. Never installs or runs anything else.
+// Test oracle: Yarn 1.22.22's own code from its cli.js bundle, loaded by making the bundle export its webpack
+// `require` instead of running the CLI main: the lockfile parser (module 301), the resolver routing
+// `getExoticResolver` (module 75) and its bundled semver (module 27). Never installs or runs anything else.
 const require = createRequire(import.meta.url);
 const cliPath = require.resolve('yarn/lib/cli.js');
 const ENTRY = '__webpack_require__(__webpack_require__.s = 504)';
@@ -11,10 +12,11 @@ const SAFELOAD = 'safeLoad = _require.safeLoad,';
 const FLAG = '__kittyYarnYamlFallback';
 
 type Parse = (text: string, file: string) => { type: string; object: Record<string, unknown> };
-let parseFn: Parse | undefined;
+type WebpackRequire = (id: number) => unknown;
+let req: WebpackRequire | undefined;
 
-function load(): Parse {
-  if (parseFn) return parseFn;
+function load(): WebpackRequire {
+  if (req) return req;
   const src = readFileSync(cliPath, 'utf8');
   if (!src.includes(ENTRY) || !src.includes(SAFELOAD)) throw new Error('unexpected yarn bundle layout');
   const Module = require('node:module') as { new (id: string): { filename: string; paths: string[]; exports: unknown; _compile(s: string, f: string): void } };
@@ -22,11 +24,11 @@ function load(): Parse {
   m.filename = cliPath;
   m.paths = (require('node:module') as unknown as { _nodeModulePaths(p: string): string[] })._nodeModulePaths(cliPath.replace(/[^/\\]*$/, ''));
   const patched = src
-    .replace(ENTRY, '__webpack_require__(301)')
+    .replace(ENTRY, '__webpack_require__')
     .replace(SAFELOAD, `safeLoad = function () { globalThis.${FLAG} = true; return _require.safeLoad.apply(this, arguments); },`);
   m._compile(patched, cliPath);
-  parseFn = (m.exports as { default: Parse }).default;
-  return parseFn;
+  req = m.exports as WebpackRequire;
+  return req;
 }
 
 export interface YarnRead {
@@ -38,10 +40,46 @@ export interface YarnRead {
 
 /** Yarn's reading of a lockfile; throws when yarn itself throws. */
 export function yarnRead(text: string): YarnRead {
-  const parse = load();
+  const parse = (load()(301) as { default: Parse }).default;
   const g = globalThis as Record<string, unknown>;
   g[FLAG] = false;
   const r = parse(text, 'yarn.lock');
   const fellBack = g[FLAG] === true || Object.values(r.object).some((v) => typeof v !== 'object' || v === null);
   return { object: r.object, fellBack };
+}
+
+type Resolver = { name: string; protocol?: string; factory?: unknown } | null;
+
+/**
+ * The resolver class name yarn 1.22.22 routes a dependency range to (`getExoticResolver`), or null for the
+ * registry (npm) resolver. The `npm:` / `yarn:` alias protocols are anonymous exotic classes that fork the
+ * registry resolvers; they come back as `RegistryResolver:<protocol>`. Throws when yarn itself throws on the range (legacy url.parse). Deprecation
+ * warnings node's legacy url.parse prints for odd URLs are silenced while it runs.
+ */
+export function yarnRoute(range: string): string | null {
+  const m = load()(75) as { getExoticResolver(p: string): Resolver };
+  const p = process as { noDeprecation?: boolean };
+  const was = p.noDeprecation;
+  p.noDeprecation = true;
+  try {
+    const R = m.getExoticResolver(range);
+    if (R === null) return null;
+    return R.factory !== undefined ? `RegistryResolver:${String(R.protocol)}` : R.name;
+  } finally {
+    p.noDeprecation = was;
+  }
+}
+
+/** yarn's bundled semver `validRange` (what PackageRequest.normalizeRange consults). */
+export function yarnValidRange(range: string): boolean {
+  const semver = load()(27) as { validRange(r: string): string | null };
+  return semver.validRange(range) !== null;
+}
+
+/**
+ * Whether yarn's PackageRequest.normalizeRange (cli.js) looks for `<cwd>/<range>/package.json` and, if it
+ * exists, installs that directory instead: no ':' or '@', no exotic resolver, not a valid semver range.
+ */
+export function yarnConsultsDisk(range: string): boolean {
+  return !range.includes(':') && !range.includes('@') && yarnRoute(range) === null && !yarnValidRange(range);
 }

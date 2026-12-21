@@ -1,8 +1,8 @@
 import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { LockfileError } from '../../src/lockfiles/types.js';
-import { parseYarnV1Blocks, yarnClassicAdapter } from '../../src/lockfiles/yarn-classic.js';
-import { yarnRead } from '../helpers/yarn-oracle.js';
+import { parseYarnV1Blocks, yarnClassicAdapter, yarnRangeKind } from '../../src/lockfiles/yarn-classic.js';
+import { yarnConsultsDisk, yarnRead, yarnRoute } from '../helpers/yarn-oracle.js';
 
 // R49 differential oracle: Yarn 1.22.22's own parser. Whenever scriptkitty accepts a lockfile, yarn must read
 // it natively (no YAML fallback) and see exactly the same specifiers, fields, versions and integrity.
@@ -30,9 +30,9 @@ function check(text: string): boolean {
   for (const b of blocks) for (const s of b.specifiers) expect(plain(y.object[s])).toEqual(plain(b.fields));
   expect(pkgs).toHaveLength(blocks.length);
   pkgs.forEach((p, i) => {
-    // R50: local sources only when every specifier is that protocol, case-sensitively
+    // R50: local sources only when yarn itself routes every specifier to that local resolver
     if (p.source === 'link' || p.source === 'file') {
-      for (const sp of blocks[i]!.specifiers) expect(sp.slice(sp.indexOf('@', 1) + 1).startsWith(`${p.source}:`)).toBe(true);
+      for (const sp of blocks[i]!.specifiers) expect(localRoute(sp.slice(sp.indexOf('@', 1) + 1))).toBe(p.source);
     }
     const f = blocks[i]!.fields;
     expect(p.version).toBe(f['version']);
@@ -41,6 +41,23 @@ function check(text: string): boolean {
     if (typeof f['resolved'] === 'string') expect(f['resolved'].startsWith(p.resolved!)).toBe(true);
   });
   return true;
+}
+
+/** win32 forms yarn on Windows reads as a path (absolute, or `.\\` / `..\\` relative); POSIX yarn does not. */
+const win32Local = (r: string): boolean => /^(?:\.{1,2}[\\/]|[\\/]|[A-Za-z]:[\\/])/.test(r);
+
+/** 'file' / 'link' when yarn reads the range from disk, else undefined. */
+function localRoute(range: string): 'file' | 'link' | undefined {
+  let y: string | null;
+  try {
+    y = yarnRoute(range);
+  } catch {
+    return undefined;
+  }
+  if (y === 'LinkResolver') return 'link';
+  // a `file:` tarball goes to yarn's tarball resolver, which reads that local file
+  if (y === 'FileResolver' || (y === 'TarballResolver' && range.startsWith('file:')) || (y === null && win32Local(range))) return 'file';
+  return undefined;
 }
 
 const tok = fc.constantFrom(
@@ -95,5 +112,84 @@ describe('yarn classic differential fuzz (R49 oracle: yarn 1.22.22)', () => {
       }),
       { numRuns: 4000 },
     );
+  });
+
+  // m3: yarn's own routing (getExoticResolver, cli.js webpack module 75) is the oracle for every range shape.
+  const GIT_RESOLVERS = new Set(['GitResolver', 'GitHubResolver', 'GitLabResolver', 'GistResolver', 'BitbucketResolver']);
+  const scheme = fc.constantFrom('link', 'file', 'foo', 'npm', 'http', 'https', 'HTTPS', 'Link', 'git', 'git+https', 'git+ssh', 'ssh', 'github', 'gitlab', 'bitbucket', 'gist', 'javascript', 'ws', 'x.y+z-');
+  const sep = fc.constantFrom(':', '://', ':/', ':///', ':\\\\');
+  const auth = fc.constantFrom('', '', 'u@', 'u:p@', 'a@b@', 'git@', '%@');
+  const host = fc.constantFrom('github.com', 'GitHub.com', 'gitlab.com', 'bitbucket.org', 'bitbucket.com', 'h.invalid', 'github.com.', 'github.com:22', 'github.com:', 'github.com:x', '\uff47\uff49\uff54\uff48\uff55\uff42.\uff43\uff4f\uff4d', '[::1]', 'github.com%', 'git hub.com', '', '..', '.');
+  const tail = fc.constantFrom('', '/o', '/o/r', '/o/r/', '/o/r/s', '/o/r.git', '/o/r?x=1', '/o/r#' + 'a'.repeat(40), '/o/r.tgz', '\\o\\r', '/o/r/archive/x.tar.gz', '%2Fo/r', '/o r', '//o/r', '/o/r#x/y', '?a/b', '/:x/o');
+  const urlish = fc.tuple(scheme, sep, auth, host, tail).map((p) => p.join(''));
+  const pathish = fc.constantFrom('../a', './a', '/a', '//h/a', '.\\a', '..\\a', '\\a', 'C:\\a', 'C:/a', 'c:a', '\\\\s\\x', '..', '.', 'a/b/c', '~/a', '../a.tgz', 'a.tgz', 'x.tar.gz', 'file:x.tgz', 'link:x.tgz', 'file:../a', 'link:../a', 'FILE:../a', ' ../a', '\t../a');
+  const shorthand = fc.constantFrom('o/r', 'o/r#x', '.o/r', '-o/r', 'o/r/s', 'o/r.git', 'github:o/r', 'gitlab:o/r#x', 'bitbucket:o/r', 'gist:abc', 'o/r#' + 'a'.repeat(40));
+  const semverish = fc.constantFrom('^1.0.0', '1.x', '*', '', '>=1 <2', '1.2.3.4', '.', '-', '~', '01.2.3', '1.2.3-', '9007199254740992', '1 - 2', '^1 || ^2', 'x', '=1');
+  const tags = fc.constantFrom('latest', 'next', 'foo bar', 'beta', 'a/./b', 'x/..', 'TAG');
+  const alias = fc.tuple(fc.constantFrom('npm:', 'npm:@kitty-fixture/y@', 'npm:git@', 'npm:x@', 'yarn:', 'yarn:git@'), fc.oneof(urlish, pathish, shorthand, semverish, tags)).map(([a, b]) => a + b);
+  // semver-charset soup: the adapter's "surely valid range" subset must never hide a range yarn reads from disk
+  const semverSoup = fc.array(fc.constantFrom('1', '0', '01', '.', 'x', 'X', '*', '^', '~', '>', '<', '=', '-', ' ', ' - ', ' || ', '||', '999999999', '1234567890'), { maxLength: 8 }).map((t) => t.join(''));
+  const range = fc.oneof(urlish, urlish, pathish, shorthand, semverish, semverSoup, tags, alias, fc.array(fc.constantFrom('.', '/', '\\', ':', '@', 'a', 'github.com', '#', ' ', 'file', 'link', '1'), { maxLength: 6 }).map((t) => t.join('')));
+  const REG = 'https://registry.yarnpkg.com/@kitty-fixture/x/-/x-1.0.0.tgz';
+
+  it('m3: routing agrees with yarn: local ranges never take a registry resolved, git hosts are never local, disk-consulting ranges carry a shadow', () => {
+    let refused = 0;
+    let accepted = 0;
+    fc.assert(
+      fc.property(range, (r) => {
+        let y: string | null;
+        try {
+          y = yarnRoute(r);
+        } catch {
+          return; // yarn itself throws on this range: it installs nothing
+        }
+        const head = `${JSON.stringify(`@kitty-fixture/x@${r}`)}:\n  version "1.0.0"\n`;
+        for (const body of [`  resolved "${REG}"\n  integrity sha512-GENUINE==\n`, '']) {
+          let p;
+          try {
+            p = yarnClassicAdapter.parse(H + head + body, 'yarn.lock')[0]!;
+          } catch (e) {
+            expect(e).toBeInstanceOf(LockfileError);
+            refused++;
+            continue;
+          }
+          accepted++;
+          const local = localRoute(r);
+          if (body !== '') expect(local, `${JSON.stringify(r)} routes to ${y} but took a registry resolved`).toBeUndefined();
+          if (p.source === 'link' || p.source === 'file') expect(local, JSON.stringify(r)).toBe(p.source);
+          if (y !== null && GIT_RESOLVERS.has(y)) expect(['link', 'file', 'registry'], JSON.stringify(r)).not.toContain(p.source);
+          // a disk-consulting range is either a file entry already (win32 path forms) or carries its shadow
+          if (y === null && yarnConsultsDisk(r) && p.source !== 'file') expect(p.localShadow ?? [], JSON.stringify(r)).toContain(r);
+        }
+      }),
+      { numRuns: 6000 },
+    );
+    expect(accepted).toBeGreaterThan(500);
+    expect(refused).toBeGreaterThan(500);
+  });
+
+  it('m3: yarnRangeKind is the class yarn routes to (or ambiguous, which the adapter refuses)', () => {
+    const seen = new Set<string>();
+    fc.assert(
+      fc.property(range, (r) => {
+        let y: string | null;
+        try {
+          y = yarnRoute(r);
+        } catch {
+          return;
+        }
+        const k = yarnRangeKind(r);
+        seen.add(k);
+        const why = `${JSON.stringify(r)}: yarn ${y}, adapter ${k}`;
+        if (k === 'ambiguous') return;
+        if (k === 'git') expect(y !== null && GIT_RESOLVERS.has(y), why).toBe(true);
+        if (k === 'tarball') expect(y === 'TarballResolver' && !r.startsWith('file:'), why).toBe(true);
+        if (k === 'file' || k === 'link') expect(localRoute(r), why).toBe(k);
+        // 'other': yarn's npm resolver, directly or through the `npm:` / `yarn:` alias protocols
+        if (k === 'other') expect((y === null || y.startsWith('RegistryResolver:')) && !win32Local(r), why).toBe(true);
+      }),
+      { numRuns: 6000 },
+    );
+    expect([...seen].sort()).toEqual(['ambiguous', 'file', 'git', 'link', 'other', 'tarball']);
   });
 });

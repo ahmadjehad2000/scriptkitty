@@ -12,7 +12,10 @@
  *   base ref always fails. Base packages are analysed only for names whose head entry was
  *   fingerprinted and has no registry pin: the PM-approved comparison and the NEW_SCRIPTED /
  *   PENDING / R31 decisions need base digests, pinned names never do.
+ * - Local shadows (R51): an entry whose `localShadow` directory has a package.json in the same tree as
+ *   its lockfile (head tree for head, base tree for base) becomes a `file` entry before anything else.
  */
+import * as path from 'node:path';
 import { readApprovals } from '../approvals/index.js';
 import { BinaryLockfileError, detectLockfiles } from '../lockfiles/detect.js';
 import { LockfileError, NoLockfileError, type LockfileAdapter } from '../lockfiles/types.js';
@@ -75,11 +78,68 @@ async function loadHead(o: { head: ReadFile; headExists: Exists; lockfile?: stri
       throw new UsageError(`lockfile ${quoteClip(want)} not found; detected: ${all.map((p) => quoteClip(p)).join(', ')}`);
     }
   }
-  const pkgs = found.flatMap((l) => l.adapter.parse(l.content, l.path));
+  const pkgs = await resolveLocalShadows(
+    found.flatMap((l) => l.adapter.parse(l.content, l.path)),
+    o.head,
+  );
   const approvals = await readApprovals(pmsOf(found), o.head);
   const pinText = await o.head(PIN_FILENAME);
   const pins = pinText === undefined ? emptyPins() : parsePins(pinText);
   return { lockfiles: found.map(({ path, adapter }) => ({ path, adapter })), pkgs, approvals, pins };
+}
+
+/**
+ * R51: the package manager installs `<dir>` instead of an entry when `<dir>/package.json` exists (Yarn 1's
+ * normalizeRange turns the range into `file:<dir>`). Each `localShadow` dir is looked up with `read`, the
+ * reader of the tree the lockfile came from, relative to the lockfile's directory. A hit makes the entry
+ * `source: 'file'`, `resolved: file:<dir>` (no integrity or commit: nothing in the lockfile pins it) and
+ * keeps only the shadowing dirs in `localShadow`; a miss drops the field. A dir the reader cannot look up
+ * safely (outside the root, absolute, backslash, NUL) or refuses (UsageError) counts as a hit without
+ * further checks: yarn would still read it from disk, and a false hit only adds a finding.
+ */
+async function resolveLocalShadows(pkgs: ResolvedPackage[], read: ReadFile): Promise<ResolvedPackage[]> {
+  const cache = new Map<string, Promise<boolean>>();
+  const shadowed = (lockfile: string, dir: string): Promise<boolean> => {
+    const rel = path.posix.join(path.posix.dirname(lockfile), dir, 'package.json');
+    if (dir.includes('\\') || dir.includes('\0') || path.posix.isAbsolute(dir) || rel === '..' || rel.startsWith('../')) {
+      return Promise.resolve(true);
+    }
+    let hit = cache.get(rel);
+    if (hit === undefined) {
+      hit = read(rel).then(
+        (text) => text !== undefined,
+        (e: unknown) => {
+          if (e instanceof UsageError) return true;
+          throw e;
+        },
+      );
+      cache.set(rel, hit);
+    }
+    return hit;
+  };
+  return Promise.all(
+    pkgs.map(async (pkg) => {
+      if (pkg.localShadow === undefined) return pkg;
+      const hits: string[] = [];
+      for (const dir of pkg.localShadow) if (await shadowed(pkg.lockfile, dir)) hits.push(dir);
+      if (hits.length === 0) {
+        const plain = { ...pkg };
+        delete plain.localShadow;
+        return plain;
+      }
+      const file: ResolvedPackage = {
+        name: pkg.name,
+        version: pkg.version,
+        source: 'file',
+        resolved: `file:${hits[0]!}`,
+        hasInstallScript: 'unknown',
+        lockfile: pkg.lockfile,
+        localShadow: hits,
+      };
+      if (pkg.line !== undefined) file.line = pkg.line;
+      return file;
+    }),
+  );
 }
 
 const pmsOf = (ls: { adapter: LockfileAdapter }[]): PmId[] => [...new Set(ls.map((l) => l.adapter.pm))];
@@ -116,6 +176,7 @@ async function loadBase(o: CheckOptions, base: ReadFile, h: HeadState): Promise<
   } catch (e) {
     throw baseLockfileError(e);
   }
+  pkgs = await resolveLocalShadows(pkgs, base);
   try {
     return { pkgs, approvals: await readApprovals(pmsOf(h.lockfiles), base) };
   } catch (e) {

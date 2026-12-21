@@ -1,5 +1,6 @@
 import { SEVERITY, type Analyzed, type Finding, type FindingKind, type PmApproval } from './model.js';
 import { isDigestPinned, isSourcePinned, type PinEntry, type PinFile } from './pins.js';
+import { quoteClip } from '../util/lines.js';
 
 export interface DiffInput {
   head: Analyzed[];
@@ -20,6 +21,13 @@ function suffix(a: Analyzed): string {
   if (a.fallback) s += ` · whole-tarball pin (${a.fallbackReason ?? 'unknown reason'})`;
   if (a.manifestMismatch) s += ' · registry manifest disagrees with tarball';
   return s;
+}
+
+/** R51: the engine turned the entry into a `file` one because these directories hold a package.json. */
+function shadowNote(a: Analyzed): string {
+  const dirs = a.pkg.source === 'file' ? (a.pkg.localShadow ?? []) : [];
+  if (dirs.length === 0) return '';
+  return `; local ${dirs.length === 1 ? 'directory' : 'directories'} ${dirs.map((d) => quoteClip(d)).join(', ')} shadows the lockfile entry`;
 }
 
 const isScripted = (a: Analyzed): boolean => a.scripted === true || a.fp !== undefined;
@@ -65,7 +73,7 @@ export function diff(input: DiffInput): Finding[] {
     if (pkg.source !== 'registry') {
       if (!isSourcePinned(pins, pkg)) {
         const why = has(pins.sources, pkg.name) ? 'pinned ref differs' : 'not pinned';
-        add(a, 'UNVERIFIABLE', `${pkg.source} dependency: ${why}`);
+        add(a, 'UNVERIFIABLE', `${pkg.source} dependency: ${why}${shadowNote(a)}`);
       }
       continue;
     }

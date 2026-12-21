@@ -130,6 +130,12 @@ export async function startFakeRegistry(pkgs: FakePkg[], opts: FakeOpts = {}): P
     }
     const versions = built.filter((x) => x.pkg.name === name);
     if (versions.length === 0) return send(404, '{"error":"not found"}');
+    // Registry-layout tarball URL `/<name>/-/<file>` (as yarn.lock `resolved` writes it).
+    if (rest.length === 2 && rest[0] === '-') {
+      const b = versions.find((x) => x.file === rest[1]);
+      if (b === undefined) return send(404, '{"error":"not found"}');
+      return send(200, b.tgz, 'application/octet-stream');
+    }
     if (rest.length === 0) {
       const map: Record<string, unknown> = {};
       for (const b of versions) map[b.pkg.version] = manifestOf(b);

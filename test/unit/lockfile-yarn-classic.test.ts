@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { parseYarnV1, yarnClassicAdapter } from '../../src/lockfiles/yarn-classic.js';
 import { LockfileError } from '../../src/lockfiles/types.js';
-import { yarnRead } from '../helpers/yarn-oracle.js';
+import { yarnRead, yarnRoute } from '../helpers/yarn-oracle.js';
 import { registeredAdapters } from '../../src/lockfiles/detect.js';
 import { readApprovals } from '../../src/approvals/index.js';
 
@@ -306,6 +306,106 @@ describe('yarn classic adapter', () => {
     });
     it('allows an empty uid (yarn writes `uid ""` for link: entries)', () => {
       expect(parse(entry('"@kitty-fixture/x@link:../x"', '  version "0.0.0"\n  uid ""\n'))[0]).toMatchObject({ source: 'link' });
+    });
+  });
+
+  describe('round 4: yarn routing of path, host and shadowable ranges', () => {
+    const REG = 'https://registry.yarnpkg.com/@kitty-fixture/x/-/x-1.0.0.tgz';
+    const reg = (range: string) => entry(`${JSON.stringify(`@kitty-fixture/x@${range}`)}`, `  version "1.0.0"\n  resolved "${REG}"\n  integrity sha512-GENUINE==\n`);
+    const bare = (range: string) => entry(`${JSON.stringify(`@kitty-fixture/x@${range}`)}`, '  version "1.0.0"\n');
+    const one = (text: string) => parse(text)[0]!;
+    /** Refused, or analysed as a non-local, non-registry source. */
+    const notLocal = (text: string) => {
+      let p;
+      try {
+        p = one(text);
+      } catch (e) {
+        expect(e).toBeInstanceOf(LockfileError);
+        return;
+      }
+      expect(['link', 'file', 'registry']).not.toContain(p.source);
+    };
+
+    // C1: FileResolver.isVersion = `file:` OR /^\.{1,2}\// OR path.isAbsolute (POSIX and win32 alike)
+    const LOCAL = ['../localevil', './a', '/abs/a', '//github.com/o/r', '.\\a', '..\\a', '\\a', 'C:\\a', 'C:/a', 'c:\\a', '\\\\server\\share\\a', '//server/share/a'];
+    for (const range of LOCAL) {
+      it(`C1: path range ${JSON.stringify(range)} with a registry resolved is refused (yarn copies the local dir)`, () => {
+        // yarn on POSIX: FileResolver for ./ ../ and / paths; win32 forms are absolute or relative there
+        if (/^(?:\.{1,2}\/|\/)/.test(range)) expect(yarnRoute(range)).toBe('FileResolver');
+        err(reg(range), /resolved/);
+      });
+      it(`C1: path range ${JSON.stringify(range)} without resolved is a file source`, () =>
+        expect(one(bare(range))).toMatchObject({ source: 'file', resolved: `file:${range}` }));
+    }
+    it('C1: the reviewer probe (e2e/prel) is refused', () =>
+      err(
+        `${H}"@kitty-fixture/a@../localevil":\n  version "1.0.0"\n  resolved "https://registry.yarnpkg.com/@kitty-fixture/a/-/a-1.0.0.tgz"\n  integrity sha512-Z5EbH6rFMC4l3lt9WAwBhathjOYapP445+exx3BfQ4qi5vb8fIUVk+akDs2lAuKWwaGsg/u4kf3fAoT2ypX0Ig==\n`,
+        /resolved/,
+      ));
+    it('C1: a path range and its file: form name one directory; a different resolved path is refused', () => {
+      expect(one(bare('../a').replace('":', '", "@kitty-fixture/x@file:../a":'))).toMatchObject({ source: 'file', resolved: 'file:../a' });
+      expect(one(entry('"@kitty-fixture/x@../a"', '  version "1.0.0"\n  resolved "file:../a"\n'))).toMatchObject({ source: 'file', resolved: 'file:../a' });
+      err(entry('"@kitty-fixture/x@../a"', '  version "1.0.0"\n  resolved "file:../b"\n'), /resolved/);
+      err(bare('../a').replace('":', '", "@kitty-fixture/x@../b":'), /different file:\/link: ranges/);
+    });
+    it('C1: a local tarball path still routes to the tarball resolver (yarn checks tarball before file)', () => {
+      expect(one(reg('../a.tgz')).source).toBe('tarball');
+    });
+
+    // C2 / R51: ranges PackageRequest.normalizeRange may turn into `file:<range>`
+    it('C2: the reviewer probe (e2e/pbare) carries a local shadow for "latest"', () => {
+      const p = one(
+        `${H}"@kitty-fixture/a@latest":\n  version "1.0.0"\n  resolved "https://registry.yarnpkg.com/@kitty-fixture/a/-/a-1.0.0.tgz"\n  integrity sha512-Z5EbH6rFMC4l3lt9WAwBhathjOYapP445+exx3BfQ4qi5vb8fIUVk+akDs2lAuKWwaGsg/u4kf3fAoT2ypX0Ig==\n`,
+      );
+      expect(p).toMatchObject({ source: 'registry', localShadow: ['latest'] });
+    });
+    it('C2: shadow candidates are every non-exotic range without ":" or "@" that is not surely a valid semver range', () => {
+      for (const r of ['latest', 'next', 'beta', '^1.0.0-beta.1', 'foo bar', '.', '..', '1.2.3.4', '01.2.3', '-', '~', '1.2.3-', '9007199254740992', 'a/./b']) {
+        expect(one(reg(r)).localShadow, r).toEqual([r]);
+      }
+      for (const r of ['^1.0.0', '~1.2', '1.x', '*', '', '>=1.0.0 <2.0.0', '1.2.3 - 2.0.0', '^1 || ^2', 'x', '=1.0.0']) {
+        expect(one(reg(r)).localShadow, r).toBeUndefined();
+      }
+      for (const r of ['npm:@kitty-fixture/y@latest', 'github:o/r', 'o/r', 'file:../a', 'https://r.example/x.tgz', '../a']) {
+        expect(one(r.startsWith('file:') || r.startsWith('.') ? bare(r) : reg(r)).localShadow, r).toBeUndefined();
+      }
+    });
+    it('C2: every shadowable specifier of a header is listed once', () => {
+      const p = one(entry('"@kitty-fixture/x@latest", "@kitty-fixture/x@next", "@kitty-fixture/x@^1"', `  version "1.0.0"\n  resolved "${REG}"\n`));
+      expect(p.localShadow).toEqual(['latest', 'next']);
+    });
+
+    // m1: GitResolver.isVersion uses legacy url.parse for ANY scheme: a git host with a 2-segment path is git
+    const GITHOST = ['link://github.com/o/r', 'file://github.com/o/r', 'foo://github.com/o/r', 'link:github.com/o/r', 'HTTPS:github.com/o/r', 'Link://GitLab.com/o/r', '//git@github.com/o/r'];
+    for (const range of GITHOST) {
+      it(`m1: ${JSON.stringify(range)} routes to git: never link/file, never registry`, () => {
+        expect(yarnRoute(range)).toBe('GitResolver');
+        err(bare(range), /no "resolved"/);
+        notLocal(reg(range));
+        notLocal(entry(JSON.stringify(`@kitty-fixture/x@${range}`), `  version "1.0.0"\n  resolved "${range}"\n`));
+        expect(one(entry(JSON.stringify(`@kitty-fixture/x@${range}`), `  version "1.0.0"\n  resolved "git+https://github.com/o/r.git#${SHA}"\n`))).toMatchObject({ source: 'git', commit: SHA });
+      });
+    }
+    it('m1: a git-host range yarn would read through odd url.parse rules is refused rather than guessed', () => {
+      // node's url.parse maps the fullwidth host to github.com (IDNA), so yarn routes it to git
+      const wide = 'link://\uff47\uff49\uff54\uff48\uff55\uff42.\uff43\uff4f\uff4d/o/r';
+      expect(yarnRoute(wide)).toBe('GitResolver');
+      err(bare(wide), /may route to a git host/);
+      err(reg(wide), /may route to a git host/);
+    });
+    it('m1: link:/file: paths that merely mention a git host stay local', () => {
+      expect(one(bare('link:../github.com/a')).source).toBe('link');
+      expect(one(bare('file:../github.com/a')).source).toBe('file');
+    });
+
+    // m2: a git range whose resolved carries the commit is git, with that commit
+    it('m2: https .git range with resolved "<same>#<sha>" is git at that commit', () => {
+      expect(one(entry('"@kitty-fixture/x@https://h.invalid/r.git"', `  version "1.0.0"\n  resolved "https://h.invalid/r.git#${SHA.toUpperCase()}"\n`))).toMatchObject({
+        source: 'git',
+        commit: SHA,
+        resolved: 'https://h.invalid/r.git',
+      });
+      expect(one(entry('"@kitty-fixture/x@https://github.com/o/r"', `  version "1.0.0"\n  resolved "https://github.com/o/r#${SHA}"\n`))).toMatchObject({ source: 'git', commit: SHA });
     });
   });
 

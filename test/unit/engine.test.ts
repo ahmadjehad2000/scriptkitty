@@ -333,6 +333,86 @@ describe('runCheck: pinned or approved names are always fingerprinted (R37)', ()
   });
 });
 
+describe('runCheck: yarn classic local shadows (R51)', () => {
+  const reg: FakePkg[] = [{ name: `${S}sh`, version: '1.0.0', scripts: { postinstall: 'node a.js' }, files: { 'a.js': 'a' } }];
+  const ROOT_PKG = '{"name":"@kitty-fixture/root","version":"0.0.0","private":true}';
+  /** A yarn.lock whose only entry is `@kitty-fixture/sh@<range>` with a genuine registry resolved + integrity. */
+  function yarnLock(r: FakeRegistry, range: string): string {
+    const d = r.dist(`${S}sh`, '1.0.0');
+    return `# yarn lockfile v1\n\n\n${JSON.stringify(`${S}sh@${range}`)}:\n  version "1.0.0"\n  resolved "${r.url}${S}sh/-/sh-1.0.0.tgz"\n  integrity ${d.integrity}\n`;
+  }
+  const evil = { 'package.json': '{"name":"@kitty-fixture/sh","version":"1.0.0","scripts":{"postinstall":"node pwn.js"}}', 'pwn.js': 'x' };
+  const dirFiles = (dir: string): Files => Object.fromEntries(Object.entries(evil).map(([k, v]) => [`${dir}/${k}`, v]));
+
+  it('head: a committed <range>/package.json turns the registry entry into an UNVERIFIABLE file entry naming the directory', async () => {
+    const r = await start(reg);
+    const head = project({ 'package.json': ROOT_PKG, 'yarn.lock': yarnLock(r, 'latest'), ...dirFiles('latest') });
+    const report = await runCheck({ head: head.read, headExists: head.exists, client: client(r) });
+    expect(brief(report.findings)).toEqual([{ kind: 'UNVERIFIABLE', name: `${S}sh`, version: '1.0.0' }]);
+    expect(report.findings[0]!.detail).toBe('file dependency: not pinned; local directory "latest" shadows the lockfile entry');
+    expect(r.requests).toEqual([]);
+  });
+
+  it('head: without that directory the entry stays a registry entry and is fingerprinted', async () => {
+    const r = await start(reg);
+    const head = project({ 'package.json': ROOT_PKG, 'yarn.lock': yarnLock(r, 'latest') });
+    const report = await runCheck({ head: head.read, headExists: head.exists, client: client(r) });
+    expect(brief(report.findings)).toEqual([{ kind: 'PENDING', name: `${S}sh`, version: '1.0.0' }]);
+    expect(r.requests.map((q) => q.path)).toContain(`/${S}sh/-/sh-1.0.0.tgz`);
+  });
+
+  it('head: "." shadows with the project root; ".." and backslash paths are file entries without a lookup', async () => {
+    for (const [range, files] of [['.', {}], ['..', {}], ['a\\b', {}], ['x/../latest', dirFiles('latest')]] as [string, Files][]) {
+      const r = await start(reg);
+      const reads: string[] = [];
+      const head = project({ 'package.json': ROOT_PKG, 'yarn.lock': yarnLock(r, range), ...files });
+      const read: CheckOptions['head'] = async (rel) => {
+        reads.push(rel);
+        return head.read(rel);
+      };
+      const report = await runCheck({ head: read, headExists: head.exists, client: client(r) });
+      expect(report.findings.map((f) => [f.kind, f.detail]), range).toEqual([
+        ['UNVERIFIABLE', `file dependency: not pinned; local directory ${JSON.stringify(range)} shadows the lockfile entry`],
+      ]);
+      if (range === '..' || range.includes('\\')) expect(reads.filter((x) => x.endsWith('package.json') && x !== 'package.json')).toEqual([]);
+    }
+  });
+
+  it('head: a lookup the reader refuses (e.g. a symlink out of the root) counts as shadowed', async () => {
+    const r = await start(reg);
+    const head = project({ 'package.json': ROOT_PKG, 'yarn.lock': yarnLock(r, 'latest') });
+    const read: CheckOptions['head'] = async (rel) => {
+      if (rel === 'latest/package.json') throw new UsageError('path "latest/package.json" resolves outside the project root');
+      return head.read(rel);
+    };
+    const report = await runCheck({ head: read, headExists: head.exists, client: client(r) });
+    expect(brief(report.findings)).toEqual([{ kind: 'UNVERIFIABLE', name: `${S}sh`, version: '1.0.0' }]);
+  });
+
+  it('base: the shadow is looked up in the base tree, so a base entry shadowed there is not a registry baseline', async () => {
+    const r = await start(reg);
+    const lock = yarnLock(r, 'latest');
+    const head = project({ 'package.json': ROOT_PKG, 'yarn.lock': lock });
+    const plainBase = project({ 'package.json': ROOT_PKG, 'yarn.lock': lock });
+    const same = await runCheck({ head: head.read, headExists: head.exists, base: plainBase.read, baseExists: plainBase.exists, client: client(r) });
+    expect(brief(same.findings)).toEqual([{ kind: 'PENDING', name: `${S}sh`, version: '1.0.0' }]);
+
+    const shadowedBase = project({ 'package.json': ROOT_PKG, 'yarn.lock': lock, ...dirFiles('latest') });
+    const report = await runCheck({ head: head.read, headExists: head.exists, base: shadowedBase.read, baseExists: shadowedBase.exists, client: client(r) });
+    // the base entry is a file entry there, so the head digest has no registry baseline
+    expect(report.findings).toMatchObject([{ kind: 'NEW_SCRIPTED', name: `${S}sh`, version: '1.0.0', detail: expect.stringMatching(/^new install scripts, not approved/) }]);
+  });
+
+  it('base: a head-only directory does not shadow the base entry, and vice versa the head entry is shadowed', async () => {
+    const r = await start(reg);
+    const lock = yarnLock(r, 'latest');
+    const head = project({ 'package.json': ROOT_PKG, 'yarn.lock': lock, ...dirFiles('latest') });
+    const base = project({ 'package.json': ROOT_PKG, 'yarn.lock': lock });
+    const report = await runCheck({ head: head.read, headExists: head.exists, base: base.read, baseExists: base.exists, client: client(r) });
+    expect(report.findings).toMatchObject([{ kind: 'UNVERIFIABLE', name: `${S}sh`, detail: expect.stringContaining('local directory "latest"') }]);
+  });
+});
+
 describe('runCheck: only approvals already in the base count (R36)', () => {
   it('an approval the PR removes no longer counts either', async () => {
     const s = SCENARIOS['bump-no-change'];

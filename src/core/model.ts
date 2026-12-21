@@ -11,6 +11,13 @@ export interface ResolvedPackage {
   hasInstallScript: boolean | 'unknown';
   lockfile: string;
   line?: number;
+  /**
+   * R51: directories (relative to the lockfile's directory) the package manager installs instead of this
+   * entry when `<dir>/package.json` exists in the tree (Yarn 1 turns such a range into `file:<dir>`). Set by
+   * adapters; the engine looks each one up and either reclassifies the entry as `file` (keeping only the
+   * shadowing directories here) or drops the field.
+   */
+  localShadow?: string[];
 }
 
 export type ScriptName = 'preinstall' | 'install' | 'postinstall';

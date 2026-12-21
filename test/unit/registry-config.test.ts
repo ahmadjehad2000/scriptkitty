@@ -1,3 +1,4 @@
+import { inspect } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import { loadRegistryConfig } from '../../src/registry/config.js';
 
@@ -70,16 +71,20 @@ describe('authHeaderFor', () => {
     const c = load([
       '//npm.corp/:_authToken=${NPM_TOKEN}',
       '//npm.corp/:_auth=${NPM_TOKEN}',
-      '//b.corp/:_authToken=${A_TOKEN}',
+      '//b.corp/:_authToken=${NODE_AUTH_TOKEN}',
     ]);
-    expect(c.missingEnv).toEqual(['A_TOKEN', 'NPM_TOKEN']);
+    expect(c.missingEnv).toEqual(['NODE_AUTH_TOKEN', 'NPM_TOKEN']);
     expect(c.authHeaderFor('https://npm.corp/x')).toBeUndefined();
     expect(c.authHeaderFor('https://b.corp/x')).toBeUndefined();
   });
 
   it('does not expand non-conforming placeholders', () => {
-    const c = load(['//npm.corp/:_authToken=${A-B}'], { 'A-B': 'fake-token-9' });
-    expect(c.authHeaderFor('https://npm.corp/x')).toBe('Bearer ${A-B}');
+    for (const ph of ['${A-B}', '${NPM_TOKEN:-d}', '${NPM_TOKEN-}', '${}', '${NPM_TOKEN']) {
+      const c = load([`//npm.corp/:_authToken=${ph}`], { 'A-B': 'fake-token-9', NPM_TOKEN: 'fake-token-9' });
+      expect(c.authHeaderFor('https://npm.corp/x')).toBeUndefined();
+    }
+    const d = load(['//npm.corp/:_authToken=${A_B:-d}'], {});
+    expect(d.ignoredEnv).toEqual(['A_B']);
   });
 
   it('never returns a token for another host', () => {
@@ -112,9 +117,9 @@ describe('authHeaderFor', () => {
     expect(c.authHeaderFor('https://npm.corp/other')).toBe('Bearer fake-token-a');
   });
 
-  it('only sends over http when the request itself is http', () => {
+  it('rejects non-http schemes and invalid URLs', () => {
     const c = load(['//npm.corp/:_authToken=fake-token-5']);
-    expect(c.authHeaderFor('http://npm.corp/x')).toBe('Bearer fake-token-5');
+    expect(c.authHeaderFor('http://npm.corp/x')).toBeUndefined();
     expect(c.authHeaderFor('ftp://npm.corp/x')).toBeUndefined();
     expect(c.authHeaderFor('not a url')).toBeUndefined();
   });
@@ -137,24 +142,78 @@ describe('authHeaderFor', () => {
       'npmScopes:',
       '  kitty-fixture:',
       '    npmRegistryServer: "https://s.corp/r"',
-      '    npmAuthToken: "${YARN_TOKEN}"',
+      '    npmAuthToken: "${YARN_NPM_AUTH_TOKEN}"',
       'npmRegistries:',
       '  "//r.corp":',
       '    npmAuthIdent: "bob:pw"',
       '  "https://t.corp/":',
       '    npmAuthToken: fake-token-y3',
     ].join('\n');
-    const c = load([], { YARN_TOKEN: 'fake-token-y2' }, { yarnrc });
+    const c = load([], { YARN_NPM_AUTH_TOKEN: 'fake-token-y2' }, { yarnrc });
     expect(c.authHeaderFor('https://y.corp/x')).toBe('Bearer fake-token-y1');
     expect(c.authHeaderFor('https://s.corp/r/x')).toBe('Bearer fake-token-y2');
     expect(c.authHeaderFor('https://r.corp/x')).toBe(`Basic ${Buffer.from('bob:pw').toString('base64')}`);
     expect(c.authHeaderFor('https://t.corp/x')).toBe('Bearer fake-token-y3');
   });
 
+  it('only expands allowlisted env names; others land in ignoredEnv', () => {
+    const lines = ['//evil.example/:_authToken=${GITHUB_TOKEN}', '//npm.corp/:_authToken=${NODE_AUTH_TOKEN}'];
+    const env = { GITHUB_TOKEN: 'fake-token-gh', NODE_AUTH_TOKEN: 'fake-token-node' };
+    const c = load(lines, env);
+    expect(c.authHeaderFor('https://evil.example/x')).toBeUndefined();
+    expect(c.ignoredEnv).toEqual(['GITHUB_TOKEN']);
+    expect(c.missingEnv).toEqual([]);
+    expect(c.authHeaderFor('https://npm.corp/x')).toBe('Bearer fake-token-node');
+    for (const n of ['NPM_TOKEN', 'NPM_AUTH_TOKEN', 'YARN_NPM_AUTH_TOKEN']) {
+      expect(load([`//h.corp/:_authToken=$\{${n}}`], { [n]: 'fake-token-z' }).authHeaderFor('https://h.corp/x')).toBe('Bearer fake-token-z');
+    }
+    const d = load(['//npm.corp/:_authToken=${MY_TOK}'], { MY_TOK: 'fake-token-my', SCRIPTKITTY_AUTH_ENV: ' MY_TOK , bad-name' });
+    expect(d.authHeaderFor('https://npm.corp/x')).toBe('Bearer fake-token-my');
+    expect(d.ignoredEnv).toEqual([]);
+    const e = load(['//npm.corp/:_authToken=${MY_TOK}'], { MY_TOK: 'fake-token-my', SCRIPTKITTY_AUTH_ENV: 'bad-name' });
+    expect(e.authHeaderFor('https://npm.corp/x')).toBeUndefined();
+    const f = load(['//npm.corp/:_authToken=${MY_TOK}'], { SCRIPTKITTY_AUTH_ENV: 'MY_TOK' });
+    expect(f.missingEnv).toEqual(['MY_TOK']);
+  });
+
+  it('keeps explicit ports strict and never downgrades to http', () => {
+    const c = load(['//npm.corp:443/:_authToken=fake-token-6', '//plain.corp/:_authToken=fake-token-7']);
+    expect(c.authHeaderFor('https://npm.corp/x')).toBe('Bearer fake-token-6');
+    expect(c.authHeaderFor('https://npm.corp:443/x')).toBe('Bearer fake-token-6');
+    expect(c.authHeaderFor('http://npm.corp/x')).toBeUndefined();
+    expect(c.authHeaderFor('http://npm.corp:443/x')).toBeUndefined();
+    expect(c.authHeaderFor('http://plain.corp/x')).toBeUndefined();
+    expect(c.authHeaderFor('https://plain.corp:80/x')).toBeUndefined();
+    expect(c.authHeaderFor('https://plain.corp:8443/x')).toBeUndefined();
+  });
+
+  it('sends over http only when the configured registry itself is http', () => {
+    const c = load(['registry=http://npm.corp:8080/', '//npm.corp:8080/:_authToken=fake-token-8']);
+    expect(c.authHeaderFor('http://npm.corp:8080/x')).toBe('Bearer fake-token-8');
+    expect(c.authHeaderFor('https://npm.corp:8080/x')).toBe('Bearer fake-token-8');
+    const d = load(['@s:registry=http://npm.corp/', '//npm.corp/:_authToken=fake-token-8']);
+    expect(d.authHeaderFor('http://npm.corp/x')).toBe('Bearer fake-token-8');
+    expect(d.authHeaderFor('http://other.corp/x')).toBeUndefined();
+  });
+
+  it('strips inline comments preceded by whitespace', () => {
+    const c = load([
+      '//npm.corp/:_authToken=fake-token-c # note',
+      'registry=https://r.example/ ; why',
+      '//q.corp/:_authToken="fake-token-q # kept"',
+      '//f.corp/:_authToken=fake-token-f#frag',
+    ]);
+    expect(c.authHeaderFor('https://npm.corp/x')).toBe('Bearer fake-token-c');
+    expect(c.registryFor('x')).toBe('https://r.example/');
+    expect(c.authHeaderFor('https://q.corp/x')).toBe('Bearer fake-token-q # kept');
+    expect(c.authHeaderFor('https://f.corp/x')).toBe('Bearer fake-token-f#frag');
+  });
+
   it('never leaks tokens in string representations', () => {
     const c = load(['//npm.corp/:_authToken=fake-token-secret', '//m.corp/:_authToken=${MISSING_TOKEN}']);
     expect(JSON.stringify(c)).not.toContain('fake-token-secret');
     expect(String(c)).not.toContain('fake-token-secret');
+    expect(inspect(c, { showHidden: true, depth: 10 })).not.toContain('fake-token-secret');
     expect(JSON.stringify(c)).toContain('MISSING_TOKEN');
   });
 

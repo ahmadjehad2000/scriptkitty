@@ -3,7 +3,10 @@ import { parse as parseYaml } from 'yaml';
 export interface RegistryConfig {
   registryFor(name: string): string;
   authHeaderFor(url: string): string | undefined;
+  /** Allowlisted `${VAR}` references that were unset or empty (auth line ignored). */
   missingEnv: string[];
+  /** Non-allowlisted `${VAR}` references; those auth lines are ignored. Names only, never values. */
+  ignoredEnv: string[];
 }
 
 export interface RegistryConfigOptions {
@@ -15,7 +18,9 @@ export interface RegistryConfigOptions {
 }
 
 const DEFAULT_REGISTRY = 'https://registry.npmjs.org/';
-const ENV_REF = /\$\{([A-Za-z0-9_]+)\}/g;
+const ENV_REF = /\$\{([^}]*)\}/g;
+const ENV_NAME = /^[A-Za-z0-9_]+$/;
+const DEFAULT_ALLOWED_ENV = ['NPM_TOKEN', 'NODE_AUTH_TOKEN', 'NPM_AUTH_TOKEN', 'YARN_NPM_AUTH_TOKEN'];
 
 interface Cred {
   token?: string;
@@ -28,24 +33,55 @@ interface Cred {
 interface Source {
   registry?: string;
   scopes: Map<string, string>;
-  /** key: `host/path/` normalised (lowercase host, trailing slash, no scheme) */
+  /** key: see credKey() */
   creds: Map<string, Cred>;
 }
 
+/**
+ * Pure: takes file contents and env, does no I/O.
+ *
+ * Only `${NAME}` references are expanded, and only for allowlisted names:
+ * NPM_TOKEN, NODE_AUTH_TOKEN, NPM_AUTH_TOKEN, YARN_NPM_AUTH_TOKEN, plus names
+ * listed (comma-separated) in the SCRIPTKITTY_AUTH_ENV env var. A config file
+ * can come from a pull request, so it must not be able to read arbitrary CI
+ * secrets into a request header. Any other `${NAME}` makes that line yield no
+ * auth and NAME is recorded in `ignoredEnv`; an allowlisted name that is unset
+ * or empty is recorded in `missingEnv`. Other `${...}` syntax (defaults,
+ * empty, odd names) leaves the line unresolved without recording anything
+ * unless the name part parses. Tokens go only to the host, port and path
+ * prefix of their key, and over http only if a configured registry is http.
+ */
 export function loadRegistryConfig(opts: RegistryConfigOptions): RegistryConfig {
   const missing = new Set<string>();
+  const ignored = new Set<string>();
+  const allowed = new Set(DEFAULT_ALLOWED_ENV);
+  for (const n of (opts.env['SCRIPTKITTY_AUTH_ENV'] ?? '').split(',')) {
+    const t = n.trim();
+    if (ENV_NAME.test(t)) allowed.add(t);
+  }
   const expand = (raw: string): string | undefined => {
     let ok = true;
     const out = raw.replace(ENV_REF, (_m, name: string) => {
+      ok = false;
+      if (!ENV_NAME.test(name)) {
+        const base = /^([A-Za-z0-9_]+)(:?[-+?=].*)?$/.exec(name);
+        if (base?.[1] !== undefined) ignored.add(base[1]);
+        return '';
+      }
+      if (!allowed.has(name)) {
+        ignored.add(name);
+        return '';
+      }
       const v = opts.env[name];
       if (v === undefined || v === '') {
         missing.add(name);
-        ok = false;
         return '';
       }
+      ok = true;
       return v;
     });
-    return ok ? out : undefined;
+    // An unterminated `${` is unrecognised syntax: leave the value unresolved.
+    return ok && !out.includes('${') ? out : undefined;
   };
 
   const npmrcSources = (opts.files.npmrc ?? []).map((t) => parseNpmrc(t, expand));
@@ -80,6 +116,12 @@ export function loadRegistryConfig(opts: RegistryConfigOptions): RegistryConfig 
     }
   }
 
+  const httpHosts = new Set<string>();
+  for (const r of [defaultRegistry, ...scoped.values()]) {
+    const u = new URL(r);
+    if (u.protocol === 'http:') httpHosts.add(`${u.hostname}:${u.port || '80'}`);
+  }
+
   // Credentials are held only in this closure, never as enumerable fields.
   const config: RegistryConfig = {
     registryFor(name: string): string {
@@ -103,14 +145,20 @@ export function loadRegistryConfig(opts: RegistryConfigOptions): RegistryConfig 
       const reqPath = u.pathname.endsWith('/') ? u.pathname : `${u.pathname}/`;
       let best: { len: number; cred: Cred } | undefined;
       for (const [key, cred] of creds) {
-        const k = splitKey(key, u.protocol);
-        if (k === undefined || k.host !== u.host) continue;
+        const k = parseKey(key);
+        if (k.hostname !== u.hostname) continue;
+        const reqScheme = u.protocol === 'https:' ? 'https' : 'http';
+        if (k.scheme !== undefined && k.scheme !== reqScheme) continue;
+        if ((k.port ?? defaultPort(reqScheme)) !== (u.port || defaultPort(reqScheme))) continue;
+        // Never send a token over plain http unless the user configured an http registry for that host:port.
+        if (reqScheme === 'http' && k.scheme !== 'http' && !httpHosts.has(`${u.hostname}:${u.port || '80'}`)) continue;
         if (!reqPath.startsWith(k.path)) continue;
         if (best === undefined || k.path.length > best.len) best = { len: k.path.length, cred };
       }
       return best === undefined ? undefined : headerFor(best.cred);
     },
     missingEnv: [...missing].sort(),
+    ignoredEnv: [...ignored].sort(),
   };
   Object.defineProperty(config, 'toString', { value: () => '[RegistryConfig]', enumerable: false });
   return config;
@@ -147,30 +195,52 @@ function normalizeRegistry(raw: string | undefined): string | undefined {
   return s.endsWith('/') ? s : `${s}/`;
 }
 
-/** Normalise an auth key (`//host:port/path/` or a full URL) to `host/path/` with lowercase host. */
-function credKey(raw: string): string | undefined {
-  let t = raw.trim();
-  if (t.startsWith('//')) t = `https:${t}`;
-  let u: URL;
-  try {
-    u = new URL(t);
-  } catch {
-    return undefined;
-  }
-  if (u.host === '') return undefined;
-  const path = u.pathname.endsWith('/') ? u.pathname : `${u.pathname}/`;
-  return `${u.protocol}${u.host}${path}`;
+function defaultPort(scheme: 'http' | 'https'): string {
+  return scheme === 'https' ? '443' : '80';
 }
 
-/** Re-split a stored key against the request scheme so default ports compare equal. */
-function splitKey(key: string, protocol: string): { host: string; path: string } | undefined {
+/**
+ * Normalise an auth key (`//host:port/path/` or a full URL) to
+ * `scheme<TAB>hostname<TAB>port<TAB>path/`. Scheme and port are empty when the
+ * key does not state them; the port is taken from the raw text so an explicit
+ * `:443` is not lost to URL normalisation.
+ */
+function credKey(raw: string): string | undefined {
+  const t = raw.trim();
+  const m = /^(?:(https?):)?\/\/([^/?#]*)(\/[^?#]*)?$/i.exec(t);
+  if (m === null || m[2] === undefined || m[2].includes('@')) return undefined;
+  const scheme = m[1]?.toLowerCase() ?? '';
+  const port = /:(\d+)$/.exec(m[2])?.[1] ?? '';
+  let u: URL;
   try {
-    const rest = key.slice(key.indexOf(':') + 1);
-    const u = new URL(`${protocol}${rest}`);
-    return { host: u.host, path: u.pathname };
+    u = new URL(`https://${m[2]}${m[3] ?? '/'}`);
   } catch {
     return undefined;
   }
+  if (u.hostname === '') return undefined;
+  const path = u.pathname.endsWith('/') ? u.pathname : `${u.pathname}/`;
+  return `${scheme}\t${u.hostname}\t${port}\t${path}`;
+}
+
+function parseKey(key: string): { scheme?: 'http' | 'https'; hostname: string; port?: string; path: string } {
+  const [scheme = '', hostname = '', port = '', path = '/'] = key.split('\t');
+  const out: { scheme?: 'http' | 'https'; hostname: string; port?: string; path: string } = { hostname, path };
+  if (scheme === 'http' || scheme === 'https') out.scheme = scheme;
+  if (port !== '') out.port = port;
+  return out;
+}
+
+/** Drop ` # c` / ` ; c` (whitespace-preceded) outside quotes, like ini. */
+function stripInlineComment(v: string): string {
+  let quote = '';
+  for (let i = 0; i < v.length; i++) {
+    const ch = v[i] as string;
+    if (quote !== '') {
+      if (ch === quote) quote = '';
+    } else if (ch === '"' || ch === "'") quote = ch;
+    else if ((ch === '#' || ch === ';') && i > 0 && /\s/.test(v[i - 1] as string)) return v.slice(0, i).trimEnd();
+  }
+  return v;
 }
 
 function unquote(v: string): string {
@@ -186,7 +256,7 @@ function parseNpmrc(text: string, expand: (s: string) => string | undefined): So
     const eq = t.indexOf('=');
     if (eq <= 0) continue;
     const key = t.slice(0, eq).trim();
-    const value = expand(unquote(t.slice(eq + 1).trim()));
+    const value = expand(unquote(stripInlineComment(t.slice(eq + 1).trim())));
     if (value === undefined) continue;
     if (key === 'registry') {
       const r = normalizeRegistry(value);

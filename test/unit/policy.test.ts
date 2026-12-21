@@ -15,6 +15,10 @@ describe('parseFailOn', () => {
     expect([...parseFailOn(true)].sort()).toEqual(DEFAULT);
     expect([...parseFailOn('')].sort()).toEqual(DEFAULT);
   });
+  it('ignores empty tokens; whitespace-only is the default set', () => {
+    expect([...parseFailOn('changed,')]).toEqual(['CHANGED_APPROVED']);
+    expect([...parseFailOn('  ')].sort()).toEqual(DEFAULT);
+  });
   it('maps tokens, trims spaces', () => {
     expect([...parseFailOn(' changed , pending,incomplete ')].sort()).toEqual(['CHANGED_APPROVED', 'INCOMPLETE', 'PENDING']);
     expect([...parseFailOn('new,unverifiable')].sort()).toEqual(['NEW_SCRIPTED', 'UNVERIFIABLE']);
@@ -27,13 +31,10 @@ describe('parseFailOn', () => {
   it('unknown token -> UsageError naming a quoted, clipped token', () => {
     expect(() => parseFailOn('changed,bogus')).toThrow(UsageError);
     expect(() => parseFailOn('changed,bogus')).toThrow('"bogus"');
-    try {
-      parseFailOn('x\n::error::' + 'y'.repeat(100));
-    } catch (e) {
-      const m = (e as Error).message;
-      expect(m).not.toContain('\n');
-      expect(m).not.toContain('y'.repeat(41));
-    }
+    const evil = () => parseFailOn('x\n::error::' + 'y'.repeat(100));
+    expect(evil).toThrow(UsageError);
+    expect(evil).not.toThrow(/\n/);
+    expect(evil).not.toThrow('y'.repeat(41));
   });
 });
 

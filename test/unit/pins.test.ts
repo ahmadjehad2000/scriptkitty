@@ -117,6 +117,12 @@ describe('pins', () => {
     const m2 = msg(() => addPin(emptyPins(), analyzed(pkg({ source: 'git', version: evil })), NOW));
     expect(m2).toContain('no commit');
     expect(m2).not.toContain('\n');
+    const m3 = msg(() => addPin(emptyPins(), analyzed(pkg({ source: 'git', version: evil, commit: 'a\nb' })), NOW));
+    expect(m3).toContain('ref contains control characters');
+    expect(m3).not.toContain('\n');
+    const m4 = msg(() => addPin(emptyPins(), analyzed(pkg({ source: 'git', version: evil, commit: 'a'.repeat(2001) })), NOW));
+    expect(m4).toContain('longer than');
+    expect(m4).not.toContain('\n');
   });
 
   it('rejects bad notes', () => {

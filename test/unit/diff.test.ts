@@ -118,7 +118,7 @@ describe('diff', () => {
     expect(kinds(diff({ head: [scripted(D('a'))], base: [], pins: emptyPins(), pmApprovals: [] }))).toEqual(['NEW_SCRIPTED']);
     expect(kinds(diff({ head: [scripted(D('a'))], base: [plain()], pins: emptyPins(), pmApprovals: [] }))).toEqual(['NEW_SCRIPTED']);
     expect(
-      kinds(diff({ head: [scripted(D('a'))], base: [scripted(D('b'), { version: '0.9.0' })], pins: emptyPins(), pmApprovals: [] })),
+      kinds(diff({ head: [scripted(D('a'))], base: [scripted(D('a'), { version: '0.9.0' })], pins: emptyPins(), pmApprovals: [] })),
     ).toEqual(['PENDING']);
     const f = diff({ head: [scripted(D('a'))], pins: emptyPins(), pmApprovals: [] });
     expect(kinds(f)).toEqual(['PENDING']);
@@ -134,7 +134,60 @@ describe('diff', () => {
     const pins = addPin(emptyPins(), g('abc'), NOW);
     expect(diff({ head: [g('abc')], pins, pmApprovals: [] })).toEqual([]);
     expect(kinds(diff({ head: [g('def')], pins, pmApprovals: [] }))).toEqual(['UNVERIFIABLE']);
-    expect(diff({ head: [{ pkg: pkg({ source: 'workspace' }), scripted: false }], pins: emptyPins(), pmApprovals: [] })).toEqual([]);
+  });
+
+  it('git/tarball/file are UNVERIFIABLE even when scripted:false', () => {
+    for (const source of ['git', 'tarball', 'file'] as const) {
+      const a: Analyzed = { pkg: pkg({ source, resolved: 'x://y', hasInstallScript: false }), scripted: false };
+      const f = diff({ head: [a], pins: emptyPins(), pmApprovals: [] });
+      expect(f.map((x) => [x.kind, x.detail])).toEqual([['UNVERIFIABLE', `${source} dependency: not pinned`]]);
+    }
+    const a = (commit: string): Analyzed => ({ pkg: pkg({ source: 'git', commit }), scripted: false });
+    const f = diff({ head: [a('def')], pins: addPin(emptyPins(), a('abc'), NOW), pmApprovals: [] });
+    expect(f[0]!.detail).toBe('git dependency: pinned ref differs');
+  });
+
+  it('workspace and link never produce findings', () => {
+    for (const source of ['workspace', 'link'] as const) {
+      for (const extra of [{}, { incomplete: 'boom' }, { scripted: 'unknown' as const }]) {
+        const a: Analyzed = { pkg: pkg({ source }), scripted: true, ...extra };
+        expect(diff({ head: [a], pins: emptyPins(), pmApprovals: [] })).toEqual([]);
+      }
+    }
+  });
+
+  it('incomplete non-registry entry -> INCOMPLETE', () => {
+    const a: Analyzed = { pkg: pkg({ source: 'git' }), scripted: 'unknown', incomplete: 'no network' };
+    expect(kinds(diff({ head: [a], pins: emptyPins(), pmApprovals: [] }))).toEqual(['INCOMPLETE']);
+  });
+
+  it('unapproved scripted with changed digest vs scripted base -> NEW_SCRIPTED (R31)', () => {
+    const f = diff({ head: [scripted(D('b'), { version: '1.1.0' })], base: [scripted(D('a'))], pins: emptyPins(), pmApprovals: [] });
+    expect(f.map((x) => [x.kind, x.detail])).toEqual([['NEW_SCRIPTED', 'install code changed since base (not approved)']]);
+    const same = diff({ head: [scripted(D('a'), { version: '1.1.0' })], base: [scripted(D('a'))], pins: emptyPins(), pmApprovals: [] });
+    expect(kinds(same)).toEqual(['PENDING']);
+    const noDigest: Analyzed = { pkg: pkg(), scripted: true, incomplete: 'x' };
+    const g = diff({ head: [scripted(D('a'))], base: [noDigest], pins: emptyPins(), pmApprovals: [] });
+    expect(kinds(g)).toEqual(['NEW_SCRIPTED']);
+  });
+
+  it('pin wins over PM approval when both exist', () => {
+    const f = diff({ head: [scripted(D('b'))], base: [scripted(D('b'))], pins: pinned(D('a')), pmApprovals: [pm()] });
+    expect(f.map((x) => [x.kind, x.fromVersion])).toEqual([['CHANGED_APPROVED', '1.0.0']]);
+  });
+
+  it('a source-only pin does not approve a registry head entry', () => {
+    const pins = addPin(emptyPins(), { pkg: pkg({ source: 'git', commit: 'c' }), scripted: 'unknown' }, NOW);
+    expect(kinds(diff({ head: [scripted(D('a'))], base: [], pins, pmApprovals: [] }))).toEqual(['NEW_SCRIPTED']);
+    expect(kinds(diff({ head: [scripted(D('a'))], base: [scripted(D('a'))], pins, pmApprovals: [] }))).toEqual(['PENDING']);
+  });
+
+  it('suffixes appear on NEW_SCRIPTED and PENDING', () => {
+    const mk = (): Analyzed => ({ pkg: pkg(), scripted: true, fp: fp(D('a'), true), manifestMismatch: true });
+    const n = diff({ head: [mk()], base: [], pins: emptyPins(), pmApprovals: [] });
+    expect(n[0]!.detail).toBe('new install scripts, not approved · launched files unknown · registry manifest disagrees with tarball');
+    const p = diff({ head: [mk()], base: [mk()], pins: emptyPins(), pmApprovals: [] });
+    expect(p[0]!.detail).toBe('install scripts not approved · launched files unknown · registry manifest disagrees with tarball');
   });
 
   it('incomplete yields only INCOMPLETE, even for approved packages', () => {

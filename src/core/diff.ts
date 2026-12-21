@@ -57,13 +57,15 @@ export function diff(input: DiffInput): Finding[] {
 
   for (const a of head) {
     const { pkg } = a;
+    if (pkg.source === 'link' || pkg.source === 'workspace') continue;
     if (a.incomplete !== undefined) {
       add(a, 'INCOMPLETE', a.incomplete);
       continue;
     }
     if (pkg.source !== 'registry') {
-      if (a.scripted !== false && !isSourcePinned(pins, pkg)) {
-        add(a, 'UNVERIFIABLE', `${pkg.source} dependency is not pinned`);
+      if (!isSourcePinned(pins, pkg)) {
+        const why = has(pins.sources, pkg.name) ? 'pinned ref differs' : 'not pinned';
+        add(a, 'UNVERIFIABLE', `${pkg.source} dependency: ${why}`);
       }
       continue;
     }
@@ -109,8 +111,11 @@ export function diff(input: DiffInput): Finding[] {
       continue;
     }
 
-    if (base !== undefined && !baseEntries.some(isScripted)) {
+    const scriptedBase = baseEntries.filter(isScripted);
+    if (base !== undefined && scriptedBase.length === 0) {
       add(a, 'NEW_SCRIPTED', `new install scripts, not approved${sfx}`);
+    } else if (base !== undefined && !scriptedBase.some((b) => b.fp?.digest === digest)) {
+      add(a, 'NEW_SCRIPTED', `install code changed since base (not approved)${sfx}`);
     } else {
       add(a, 'PENDING', `install scripts not approved${sfx}`);
     }

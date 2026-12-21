@@ -234,7 +234,7 @@ export function addPin(p: PinFile, a: Analyzed, now: Date, note?: string): PinFi
     throw new UsageError(`cannot pin ${key(`${pkg.name}@${pkg.version}`)}: no commit, integrity or resolved URL`);
   }
   const rWhy = checkText(ref, MAX_REF);
-  if (rWhy) throw new UsageError(`cannot pin ${pkg.name}@${pkg.version}: ref ${rWhy}`);
+  if (rWhy) throw new UsageError(`cannot pin ${key(`${pkg.name}@${pkg.version}`)}: ref ${rWhy}`);
   out.sources[pkg.name] = { source: pkg.source, ref };
   return out;
 }

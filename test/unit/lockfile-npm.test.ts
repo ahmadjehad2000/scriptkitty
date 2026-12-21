@@ -5,6 +5,10 @@ import { LockfileError } from '../../src/lockfiles/types.js';
 import { parseAllowScripts } from '../../src/approvals/npm.js';
 import { readApprovals } from '../../src/approvals/index.js';
 import { lineOf, quoteClip } from '../../src/util/lines.js';
+import { runCheck } from '../../src/core/engine.js';
+import { createRegistryClient } from '../../src/registry/client.js';
+import { loadRegistryConfigFromDisk } from '../../src/registry/config.js';
+import { memReader } from '../helpers/npm-project.js';
 
 const dir = new URL('../fixtures/npm/adapter/', import.meta.url);
 const lock = readFileSync(new URL('package-lock.json', dir), 'utf8');
@@ -167,5 +171,32 @@ describe('npm approvals', () => {
     const read = async (p: string) => (p === 'package.json' ? pj : undefined);
     expect(await readApprovals(['npm'], read)).toHaveLength(2);
     expect(await readApprovals(['bun'], read)).toEqual([]);
+  });
+});
+
+describe('npm: an entry without integrity is never a registry entry (R59, NC1)', () => {
+  const S = '@kitty-fixture/';
+  const lockText = (entry: Record<string, unknown>) =>
+    JSON.stringify({
+      name: `${S}r`,
+      version: '1.0.0',
+      lockfileVersion: 3,
+      requires: true,
+      packages: { '': { name: `${S}r`, version: '1.0.0', dependencies: { [`${S}x`]: '1.0.0' } }, [`node_modules/${S}x`]: { version: '1.0.0', ...entry } },
+    });
+  const PJ = JSON.stringify({ name: `${S}r`, version: '1.0.0', dependencies: { [`${S}x`]: '1.0.0' } });
+  const check = async (files: Record<string, string>) => {
+    const m = memReader({ 'package.json': PJ, ...files });
+    // offline: a registry entry would need the network, an unverifiable one never does
+    const client = createRegistryClient(await loadRegistryConfigFromDisk({ cwd: '/nonexistent', env: { HOME: '/nonexistent' }, projectRead: m.read }), { retries: 0, offline: true });
+    return (await runCheck({ head: m.read, headExists: m.exists, client })).findings.map((f) => [f.kind, f.name, f.detail]);
+  };
+
+  it('npmjs resolved URL, no integrity, a PR .npmrc with a quoted "registry" key (npm ci fetches from it): UNVERIFIABLE', async () => {
+    const lock = lockText({ resolved: `https://registry.npmjs.org/${S}x/-/x-1.0.0.tgz` });
+    for (const npmrc of [undefined, '"registry"=https://evil.invalid/\n', 'registry=https://registry.npmjs.org/\n']) {
+      const got = await check({ 'package-lock.json': lock, ...(npmrc !== undefined ? { '.npmrc': npmrc } : {}) });
+      expect(got, String(npmrc)).toEqual([['UNVERIFIABLE', `${S}x`, expect.stringMatching(/^tarball dependency: not pinned; .*no SRI integrity/)]]);
+    }
   });
 });

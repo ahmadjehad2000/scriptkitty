@@ -21,6 +21,7 @@ import { readApprovals } from '../approvals/index.js';
 import { BinaryLockfileError, detectLockfiles } from '../lockfiles/detect.js';
 import { LockfileError, NoLockfileError, type LockfileAdapter } from '../lockfiles/types.js';
 import type { RegistryClient } from '../registry/client.js';
+import { hasSri } from '../registry/integrity.js';
 import { pmRegistryFor, pmTarballUrl, sameRegistry, underRegistry, type MachineRegistryConfig, type RegistryOf } from '../registry/effective.js';
 import type { DirEntry, ReadFile } from '../util/fsread.js';
 import { quoteClip } from '../util/lines.js';
@@ -210,16 +211,22 @@ async function resolveLocalShadows(pkgs: ResolvedPackage[], read: ReadFile): Pro
 }
 
 /**
- * R57: what the package manager fetches for a registry entry, against what scriptkitty fetches. Head entries only,
- * with the head tree's config (the install under review runs with it):
- * - no lockfile URL: the package manager's registry for the name (registry/effective.ts) must be the one
+ * R57/R59: what the package manager fetches for a registry entry, against what scriptkitty fetches. Head entries
+ * only, with the head tree's config (the install under review runs with it):
+ * - an SRI `integrity`: unchanged (both sides check the same bytes, whichever registry serves them);
+ * - npm, pnpm, Yarn classic without one: `tarball`, unconditionally (R59: npm's replace-registry-host and Yarn 1's
+ *   host rewrites move even a lockfile URL to whatever registry the config names);
+ * - otherwise (Yarn Berry, Bun, Deno), no lockfile URL: the package manager's registry for the name
+ *   (registry/effective.ts) must be the one
  *   scriptkitty fetches from (`client.registryFor`); otherwise, or when it cannot be told, the entry becomes a
  *   `tarball` whose `resolved` is the package manager's URL (no fetch; UNVERIFIABLE unless source-pinned);
- * - a lockfile URL without an SRI `integrity` (C2: Yarn Berry `__archiveUrl`, verified by nothing scriptkitty
- *   can check): registry only when the URL lies under the registry both use; otherwise `tarball`.
- * A URL with an SRI integrity is fetched by both and content-checked by both: unchanged.
+ * - a lockfile URL (C2: Yarn Berry `__archiveUrl`, verified by nothing scriptkitty can check): registry only when
+ *   the URL lies under the registry both use; otherwise `tarball`.
  * Exported for the differential tests; `read` is the tree whose config the package manager reads.
  */
+/** R59: package managers whose registry entries scriptkitty trusts only with an SRI integrity. */
+const SRI_ONLY: ReadonlySet<PmId> = new Set(['npm', 'pnpm', 'yarn-classic']);
+
 export async function resolveEffectiveRegistries(
   pkgs: ResolvedPackage[],
   lockfiles: { path: string; adapter: LockfileAdapter }[],
@@ -241,7 +248,13 @@ export async function resolveEffectiveRegistries(
     pkgs.map(async (pkg) => {
       if (pkg.source !== 'registry') return pkg;
       const pm = pmOf.get(pkg.lockfile);
-      if (pm === undefined || (pkg.resolved !== undefined && pkg.integrity !== undefined)) return pkg;
+      // R59: an SRI integrity pins the bytes for both the package manager and scriptkitty
+      if (pm === undefined || hasSri(pkg.integrity)) return pkg;
+      if (SRI_ONLY.has(pm)) {
+        // R59: without one, npm (replace-registry-host), pnpm and Yarn 1 (host rewrites) may fetch other bytes
+        const out: ResolvedPackage = { ...pkg, source: 'tarball', registryNote: `no SRI integrity in the lockfile: ${pm} may fetch it from any registry its config names` };
+        return out;
+      }
       const ours = client.registryFor(pkg.name);
       const theirs = (await lookup(pm))(pkg.name);
       let note: string;

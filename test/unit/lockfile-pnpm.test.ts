@@ -395,7 +395,7 @@ describe('pnpm approvals', () => {
   });
 });
 
-describe('pnpm: entries without a tarball URL come from the registry pnpm is configured for (R57)', () => {
+describe('pnpm: what the registry config can and cannot change (R57, R59)', () => {
   const S = '@kitty-fixture/';
   const GOOD = [{ name: `${S}sh`, version: '1.0.0', files: { 'index.js': '1' } }];
   const EVIL = [{ name: `${S}sh`, version: '1.0.0', scripts: { postinstall: 'node pwn.js' }, files: { 'pwn.js': '1' } }];
@@ -405,7 +405,7 @@ describe('pnpm: entries without a tarball URL come from the registry pnpm is con
   const clientFor = async (projectRead: ReturnType<typeof memReader>['read']) =>
     createRegistryClient(await loadRegistryConfigFromDisk({ cwd: '/nonexistent', env: { HOME: '/nonexistent' }, projectRead }), { retries: 0 });
 
-  it('a head .npmrc that moves the registry makes the entry unverifiable; unchanged config is fingerprinted as before', async () => {
+  it('R59: an entry with an SRI integrity is pinned by its bytes, whatever registry the head .npmrc names', async () => {
     const good = await startFakeRegistry(GOOD);
     const evil = await startFakeRegistry(EVIL);
     try {
@@ -414,22 +414,31 @@ describe('pnpm: entries without a tarball URL come from the registry pnpm is con
       const base = memReader({ 'package.json': PJ, 'pnpm-lock.yaml': lockfile, '.npmrc': `registry=${good.url}\n` });
       const head = memReader({ 'package.json': PJ, 'pnpm-lock.yaml': lockfile, '.npmrc': `registry=${evil.url}\n` });
       const report = await runCheck({ head: head.read, headExists: head.exists, base: base.read, baseExists: base.exists, client: await clientFor(base.read) });
-      expect(report.findings.map((f) => [f.kind, f.name])).toEqual([['UNVERIFIABLE', `${S}sh`]]);
-      expect(report.findings[0]!.detail).toMatch(/^tarball dependency: not pinned/);
+      // fingerprinted from scriptkitty's registry against the lockfile SRI: the good bytes fail it, never silent
+      expect(report.findings.map((f) => [f.kind, f.name])).toEqual([['INCOMPLETE', `${S}sh`]]);
+      expect(report.findings[0]!.detail).toMatch(/integrity/);
       expect(evil.requests).toEqual([]);
-      expect(good.requests).toEqual([]);
-      // a scoped registry for the package's scope counts the same way
-      const scoped = memReader({ 'package.json': PJ, 'pnpm-lock.yaml': lockfile, '.npmrc': `registry=${good.url}\n@kitty-fixture:registry=${evil.url}\n` });
-      const r2 = await runCheck({ head: scoped.read, headExists: scoped.exists, base: base.read, baseExists: base.exists, client: await clientFor(base.read) });
-      expect(r2.findings.map((f) => f.kind)).toEqual(['UNVERIFIABLE']);
-      // unchanged: fingerprinted from the shared registry (its tarball fails the lockfile integrity: incomplete, not silent)
-      const same = memReader({ 'package.json': PJ, 'pnpm-lock.yaml': lockfile, '.npmrc': `registry=${good.url}\n` });
-      const r3 = await runCheck({ head: same.read, headExists: same.exists, base: base.read, baseExists: base.exists, client: await clientFor(base.read) });
-      expect(r3.findings.map((f) => f.kind)).not.toContain('UNVERIFIABLE');
       expect(good.requests.length).toBeGreaterThan(0);
+      // the evil bytes under the SRI pnpm checks, served by scriptkitty's own registry: fingerprinted as they are
+      const r2 = await runCheck({ head: head.read, headExists: head.exists, base: base.read, baseExists: base.exists, client: await clientFor(head.read) });
+      expect(r2.findings).toHaveLength(1);
+      expect(['PENDING', 'NEW_SCRIPTED']).toContain(r2.findings[0]!.kind);
     } finally {
       await good.close();
       await evil.close();
+    }
+  });
+
+  it('R59: an entry without an SRI integrity is unverifiable, whatever the config', async () => {
+    const good = await startFakeRegistry(GOOD);
+    try {
+      const lockfile = `lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      '@kitty-fixture/sh':\n        specifier: ^1.0.0\n        version: 1.0.0\npackages:\n  '@kitty-fixture/sh@1.0.0':\n    resolution: {tarball: ${good.url}@kitty-fixture/sh/-/sh-1.0.0.tgz}\nsnapshots:\n  '@kitty-fixture/sh@1.0.0': {}\n`;
+      const m = memReader({ 'package.json': PJ, 'pnpm-lock.yaml': lockfile, '.npmrc': `registry=${good.url}\n` });
+      const report = await runCheck({ head: m.read, headExists: m.exists, client: await clientFor(m.read) });
+      expect(report.findings.map((f) => [f.kind, f.name])).toEqual([['UNVERIFIABLE', `${S}sh`]]);
+      expect(good.requests).toEqual([]);
+    } finally {
+      await good.close();
     }
   });
 });

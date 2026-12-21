@@ -26,3 +26,8 @@ export function verifySri(bytes: Uint8Array, sri: string): boolean {
   }
   return false;
 }
+
+/** An SRI string with at least one token of a supported algorithm: what package managers and verifySri check. */
+export function hasSri(sri: string | undefined): boolean {
+  return sri !== undefined && /(?:^|\s)(?:sha512|sha384|sha256|sha1)-[A-Za-z0-9+/]+={0,2}(?:\?\S*)?(?=\s|$)/.test(sri);
+}

@@ -227,6 +227,8 @@ const RCS: [string, Record<string, string>][] = [
   ['npmRegistryServer: "https://r.invalid"\n', {}],
   ["npmRegistryServer: 'https://r.invalid/'\nnpmScopes:\n  kitty-fixture:\n    npmRegistryServer: https://s.invalid\n", {}],
   ['npmRegistryServer: "https://s.invalid"\n', { YARN_NPM_REGISTRY_SERVER: 'https://r.invalid' }],
+  // NC2: a scope entry without npmRegistryServer is registry.yarnpkg.com, not the top-level server
+  ['npmRegistryServer: "https://r.invalid"\nnpmScopes:\n  kitty-fixture:\n    npmAlwaysAuth: "true"\n', {}],
 ];
 const OURS = ['https://registry.npmjs.org/', 'https://registry.yarnpkg.com/', 'https://r.invalid/', 'https://s.invalid/', 'https://cdn.invalid/'];
 const DEFAULTS = ['https://registry.npmjs.org/', 'https://registry.yarnpkg.com/'];
@@ -437,15 +439,20 @@ describe('yarn berry adapter vs Yarn 4.19.0 (differential)', () => {
     const bases = [
       'npmRegistryServer: "https://r.invalid/a"\nnpmScopes:\n  kitty-fixture:\n    npmRegistryServer: "https://s.invalid"\n  other:\n    npmAlwaysAuth: "true"\n',
       "npmRegistryServer: 'https://r.invalid'\nnpmScopes:\n  other:\n    npmRegistryServer: https://s.invalid/b/\n",
+      // NC2: scope entries without a server, and the built-in jsr scope
+      'npmRegistryServer: "https://r.invalid/a"\nnpmScopes:\n  kitty-fixture:\n    npmAlwaysAuth: "true"\n  jsr:\n    npmAlwaysAuth: "true"\n',
+      'npmRegistryServer: "https://r.invalid/a"\nnpmScopes:\n  jsr:\n    npmRegistryServer: "https://j.invalid"\n',
     ];
-    const tok = fc.constantFrom(' ', '  ', '\n', '\t', '"', "'", "''", ':', '#', '-', '?', '&a', '*a', '!!str', '|', '>', '{', '}', '[', ']', ',', '${R}', '${R:-https://e.invalid}', 'onConflict: reset', 'value', 'kitty-fixture', 'npmRegistryServer', 'npmScopes', 'https://e.invalid', '/', '---', '\r', '\ufeff', '\u2028');
+    const names = [`${S}x`, '@jsr/kitty-fixture__x'];
+    const tok = fc.constantFrom(' ', '  ', '\n', '\t', '"', "'", "''", ':', '#', '-', '?', '&a', '*a', '!!str', '|', '>', '{', '}', '[', ']', ',', 'jsr', 'npmAlwaysAuth: "true"', '${R}', '${R:-https://e.invalid}', 'onConflict: reset', 'value', 'kitty-fixture', 'npmRegistryServer', 'npmScopes', 'https://e.invalid', '/', '---', '\r', '\ufeff', '\u2028');
     const envs: Record<string, string>[] = [{}, { YARN_NPM_REGISTRY_SERVER: 'https://env.invalid/x' }, { yarn_npm_registry_server: 'https://env.invalid' }, { R: 'https://e2.invalid' }];
     let told = 0;
     await fc.assert(
-      fc.asyncProperty(fc.nat({ max: bases.length - 1 }), fc.nat({ max: 120 }), fc.nat({ max: 3 }), tok, fc.nat({ max: envs.length - 1 }), async (b, at, del, ins, e) => {
+      fc.asyncProperty(fc.nat({ max: bases.length - 1 }), fc.nat({ max: 140 }), fc.nat({ max: 3 }), tok, fc.nat({ max: envs.length - 1 }), fc.nat({ max: 1 }), async (b, at, del, ins, e, ni) => {
         const base = bases[b]!;
         const rc = base.slice(0, Math.min(at, base.length)) + ins + base.slice(Math.min(at, base.length) + del);
-        const ours = (await pmRegistryFor('yarn-berry', memReader({ '.yarnrc.yml': rc }).read, { env: envs[e]! }))(`${S}x`);
+        const name = names[ni]!;
+        const ours = (await pmRegistryFor('yarn-berry', memReader({ '.yarnrc.yml': rc }).read, { env: envs[e]! }))(name);
         if (ours === undefined) return;
         let conf: Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
         try {
@@ -454,10 +461,11 @@ describe('yarn berry adapter vs Yarn 4.19.0 (differential)', () => {
           return; // Yarn refuses to start: nothing is installed
         }
         told++;
-        const yarn = berryModule('@yarnpkg/plugin-npm')['npmConfigUtils'].getScopeRegistry('kitty-fixture', { configuration: conf }) as string;
-        expect(ours, JSON.stringify({ rc, env: envs[e] })).toBe(`${yarn}/`);
+        const scope = name.slice(1, name.indexOf('/'));
+        const yarn = berryModule('@yarnpkg/plugin-npm')['npmConfigUtils'].getScopeRegistry(scope, { configuration: conf }) as string;
+        expect(ours, JSON.stringify({ rc, env: envs[e], name })).toBe(`${yarn}/`); // Yarn drops one trailing '/' and joins with '/<path>'
       }),
-      { numRuns: 400 },
+      { numRuns: 800 },
     );
     expect(told).toBeGreaterThan(100);
   }, 120_000);

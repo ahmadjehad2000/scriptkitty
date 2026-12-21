@@ -19,8 +19,20 @@ describe('R57: the registry the package manager fetches a lockfile entry without
     const other = await of('yarn-berry', {
       '.yarnrc.yml': 'npmRegistryServer: "https://r.invalid/sub"\nnpmScopes:\n  other:\n    npmRegistryServer: https://s.invalid\n  kitty-fixture:\n    npmAlwaysAuth: "true"\n',
     });
-    expect(other(`${S}a`)).toBe('https://r.invalid/sub/');
+    // NC2: a scope entry without npmRegistryServer has its own default (the shape default), not the top-level server
+    expect(other(`${S}a`)).toBe(YARN);
     expect((await of('yarn-berry', { '.yarnrc.yml': "npmRegistryServer: 'https://q.invalid/'\n" }))(`${S}a`)).toBe('https://q.invalid/');
+  });
+
+  it('NC2: yarn berry scope defaults: an npmScopes entry defaults to registry.yarnpkg.com; @jsr/* is npm.jsr.io unless npmScopes.jsr', async () => {
+    const top = 'npmRegistryServer: "https://r.invalid"\n';
+    expect((await of('yarn-berry', { '.yarnrc.yml': `${top}npmScopes:\n  kitty-fixture:\n    npmAlwaysAuth: "true"\n` }))(`${S}a`)).toBe(YARN);
+    expect((await of('yarn-berry', { '.yarnrc.yml': top }, { YARN_NPM_REGISTRY_SERVER: 'https://env.invalid' }))(`${S}a`)).toBe('https://env.invalid/');
+    expect((await of('yarn-berry', { '.yarnrc.yml': `${top}npmScopes:\n  kitty-fixture:\n    npmAlwaysAuth: "true"\n` }, { YARN_NPM_REGISTRY_SERVER: 'https://env.invalid' }))(`${S}a`)).toBe(YARN);
+    expect((await of('yarn-berry', {}))('@jsr/kitty-fixture__a')).toBe('https://npm.jsr.io/');
+    expect((await of('yarn-berry', { '.yarnrc.yml': top }))('@jsr/kitty-fixture__a')).toBe('https://npm.jsr.io/');
+    expect((await of('yarn-berry', { '.yarnrc.yml': `${top}npmScopes:\n  jsr:\n    npmRegistryServer: "https://j.invalid"\n` }))('@jsr/kitty-fixture__a')).toBe('https://j.invalid/');
+    expect((await of('yarn-berry', { '.yarnrc.yml': `${top}npmScopes:\n  jsr:\n    npmAlwaysAuth: "true"\n` }))('@jsr/kitty-fixture__a')).toBe(YARN);
   });
 
   it('yarn berry: YARN_NPM_REGISTRY_SERVER (any case) beats the rc file; a scope still beats it', async () => {
@@ -78,6 +90,21 @@ describe('R57: the registry the package manager fetches a lockfile entry without
     expect((await of('bun', { 'bunfig.toml': '[install]\nregistry = "https://b.invalid"\n' }))(`${S}a`)).toBeUndefined();
     expect((await of('yarn-classic', {}))(`${S}a`)).toBe(YARN);
     expect((await of('yarn-classic', { '.yarnrc': 'registry "https://c.invalid"\n' }))(`${S}a`)).toBeUndefined();
+  });
+
+  it('NC1: .npmrc keys as ini reads them: a quoted or [] form naming a registry makes the layer unknown', async () => {
+    for (const pm of ['npm', 'pnpm', 'bun', 'deno'] as const) {
+      for (const line of ['"registry"=https://evil.invalid/', "'registry' = https://evil.invalid/", 'registry[]=https://evil.invalid/', '"registry[]"=https://evil.invalid/', ' registry\t= https://evil.invalid/']) {
+        const r = await of(pm, { '.npmrc': `registry=https://good.invalid/\n${line}\n` });
+        if (line.startsWith(' ')) expect(r(`${S}a`), `${pm} ${JSON.stringify(line)}`).toBe('https://evil.invalid/');
+        else expect(r(`${S}a`), `${pm} ${JSON.stringify(line)}`).toBeUndefined();
+      }
+      for (const line of ['"@kitty-fixture:registry"=https://evil.invalid/', "'@kitty-fixture:registry'=https://evil.invalid/", '@kitty-fixture:registry[]=https://evil.invalid/', '@Kitty-Fixture:registry=https://evil.invalid/']) {
+        expect((await of(pm, { '.npmrc': `${line}\n` }))(`${S}a`), `${pm} ${JSON.stringify(line)}`).toBeUndefined();
+      }
+      // a quoted value is ini's unquoted value; keys that name no registry are not consulted
+      expect((await of(pm, { '.npmrc': 'registry = "https://good.invalid/"\n"//good.invalid/:_authToken"=fake-token-x\n' }))(`${S}a`)).toBe('https://good.invalid/');
+    }
   });
 
   it('sameRegistry: origin and path; registry.yarnpkg.com and registry.npmjs.org are one only when scriptkitty uses one of them', () => {

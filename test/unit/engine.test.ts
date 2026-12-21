@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { analyzeNames, runCheck, runInit, type CheckOptions } from '../../src/core/engine.js';
+import { analyzeNames, resolveEffectiveRegistries, runCheck, runInit, type CheckOptions } from '../../src/core/engine.js';
 import { UsageError, type ResolvedPackage } from '../../src/core/model.js';
 import { addPin, emptyPins, parsePins, serializePins } from '../../src/core/pins.js';
 import { BinaryLockfileError, registerAdapter, registeredAdapters, unregisterAdapter } from '../../src/lockfiles/detect.js';
@@ -724,5 +724,61 @@ describe('runInit', () => {
     const { pins, pending } = await runInit({ head: head.read, headExists: head.exists, client: client(r), now: NOW });
     expect(pins.sources[`${S}git-ok`]).toEqual({ source: 'git', ref: '9'.repeat(40) });
     expect(pending.map((a) => a.pkg.name)).toContain(`${S}git-ok`);
+  });
+});
+
+describe('R59: a registry entry without an SRI integrity', () => {
+  const reg = (over: Partial<ResolvedPackage> & { lockfile: string }): ResolvedPackage => ({
+    name: `${S}x`,
+    version: '1.0.0',
+    source: 'registry',
+    hasInstallScript: 'unknown',
+    ...over,
+  });
+  const adapterFor = (pm: LockfileAdapter['pm'], file: string): LockfileAdapter => ({ pm, filenames: [file], parse: () => [] });
+  const noNet = (ours: string): RegistryClient => ({
+    registryFor: () => ours,
+    manifest: () => Promise.reject(new Error('no network')),
+    tarball: () => Promise.reject(new Error('no network')),
+  });
+  const NPMJS = 'https://registry.npmjs.org/';
+  const run = (pkg: ResolvedPackage, pm: LockfileAdapter['pm'], files: Files = {}, ours = NPMJS) =>
+    resolveEffectiveRegistries([pkg], [{ path: pkg.lockfile, adapter: adapterFor(pm, pkg.lockfile) }], memReader(files).read, noNet(ours), { env: {} });
+
+  it('npm, pnpm and yarn classic: becomes an unverifiable tarball whatever the config says (replace-registry-host, Yarn 1 host rewrites)', async () => {
+    const url = `${NPMJS}${S}x/-/x-1.0.0.tgz`;
+    for (const [pm, lockfile] of [['npm', 'package-lock.json'], ['pnpm', 'pnpm-lock.yaml'], ['yarn-classic', 'yarn.lock']] as const) {
+      for (const resolved of [url, undefined]) {
+        const [out] = await run(reg({ lockfile, ...(resolved !== undefined ? { resolved } : {}) }), pm);
+        expect(out!.source, `${pm} ${String(resolved)}`).toBe('tarball');
+        expect(out!.registryNote, pm).toMatch(/no SRI integrity/);
+        if (resolved !== undefined) expect(out!.resolved).toBe(resolved);
+      }
+    }
+  });
+
+  it('an integrity with no supported SRI token is no SRI', async () => {
+    for (const integrity of ['', 'abc', 'md5-AAAA', 'sha512-', 'sha512-***']) {
+      const [out] = await run(reg({ lockfile: 'package-lock.json', integrity, resolved: `${NPMJS}${S}x/-/x-1.0.0.tgz` }), 'npm');
+      expect(out!.source, integrity).toBe('tarball');
+    }
+  });
+
+  it('with an SRI integrity the bytes are pinned on both sides: unchanged, whatever registry the package manager uses', async () => {
+    const integrity = 'sha512-AAAA';
+    const evil = { '.npmrc': 'registry=https://evil.invalid/\n' };
+    for (const [pm, lockfile] of [['npm', 'package-lock.json'], ['pnpm', 'pnpm-lock.yaml'], ['yarn-classic', 'yarn.lock'], ['bun', 'bun.lock'], ['deno', 'deno.lock']] as const) {
+      for (const resolved of [`https://evil.invalid/${S}x/-/x-1.0.0.tgz`, undefined]) {
+        const pkg = reg({ lockfile, integrity, ...(resolved !== undefined ? { resolved } : {}) });
+        expect(await run(pkg, pm, evil), `${pm} ${String(resolved)}`).toEqual([pkg]);
+      }
+    }
+  });
+
+  it('bun and deno: an entry without SRI and without URL keeps the R57 comparison', async () => {
+    for (const [pm, lockfile] of [['bun', 'bun.lock'], ['deno', 'deno.lock']] as const) {
+      expect((await run(reg({ lockfile }), pm))[0]!.source, pm).toBe('registry');
+      expect((await run(reg({ lockfile }), pm, { '.npmrc': 'registry=https://evil.invalid/\n' }))[0]!.source, pm).toBe('tarball');
+    }
   });
 });

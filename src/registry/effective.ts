@@ -8,13 +8,17 @@
  * this reader does not model, config files it does not read) is "unknown" (`undefined`): the caller treats an
  * unknown registry as a different one.
  *
- * - Yarn Berry (Configuration + npmConfigUtils, 4.19.0): `npmScopes.<scope>.npmRegistryServer`, then
- *   `npmRegistryServer` (env `YARN_NPM_REGISTRY_SERVER`, any case, beats the project `.yarnrc.yml`), then
- *   https://registry.yarnpkg.com. `.npmrc` and `NPM_CONFIG_REGISTRY` are never read. A trailing `/` is dropped.
+ * - Yarn Berry (Configuration + npmConfigUtils, 4.19.0): for a scope with an `npmScopes` entry, that entry's
+ *   `npmRegistryServer`, which defaults to https://registry.yarnpkg.com (never the top-level server); the `jsr`
+ *   scope without an entry is https://npm.jsr.io/; anything else `npmRegistryServer` (env
+ *   `YARN_NPM_REGISTRY_SERVER`, any case, beats the project `.yarnrc.yml`), then https://registry.yarnpkg.com.
+ *   `.npmrc` and `NPM_CONFIG_REGISTRY` are never read. A trailing `/` is dropped.
  *   Not modelled, so unknown: `YARN_RC_FILENAME` (another rc file), `YARN_NPM_SCOPES` (for scoped names).
  *   Not read (lower precedence, so at worst a false finding): .yarnrc.yml files above the project, ~/.yarnrc.yml.
  * - npm, pnpm, Bun, Deno (npm config): `@scope:registry`, then `registry`, each from env (`npm_config_registry`),
- *   the project `.npmrc`, then the user `.npmrc`; default https://registry.npmjs.org. Bun's `bunfig.toml` is not
+ *   the project `.npmrc`, then the user `.npmrc`; default https://registry.npmjs.org. Keys are read as the `ini`
+ *   package reads them (quotes, comments, a `[]` suffix); any but the canonical spelling of a registry key makes
+ *   the file unknown (NC1). The engine consults this only for SRI-less entries without a URL (R59: Bun, Deno). Bun's `bunfig.toml` is not
  *   read: its presence makes every registry unknown.
  * - Yarn classic: its `.yarnrc` is not read: its presence makes every registry unknown; else as npm, with the
  *   default https://registry.yarnpkg.com.
@@ -35,6 +39,8 @@ export type RegistryOf = (name: string) => string | undefined;
 
 export const NPM_DEFAULT = 'https://registry.npmjs.org/';
 export const YARN_DEFAULT = 'https://registry.yarnpkg.com/';
+/** Yarn 4's built-in `jsr` scope configuration (plugin-npm). */
+export const JSR_DEFAULT = 'https://npm.jsr.io/';
 
 /** A registry URL as origin + path with a trailing slash; undefined for anything but plain http(s). */
 export function normalizeRegistryUrl(raw: string): string | undefined {
@@ -107,10 +113,15 @@ async function berryRegistry(read: ReadFile, env: Record<string, string | undefi
       const s = scopes[scope];
       if (!isObj(s) || 'onConflict' in s || 'value' in s) return 'unknown';
       const v = s['npmRegistryServer'];
-      if (v === undefined) return undefined;
+      // NC2: a scope entry is a SHAPE whose npmRegistryServer defaults to registry.yarnpkg.com (getScopeRegistry
+      // reads it, never the top-level server)
+      if (v === undefined) return { url: YARN_DEFAULT };
       return typeof v === 'string' ? valueOf(v) : 'unknown';
     };
   }
+  // NC2: getScopeConfiguration falls back to a built-in `jsr` scope when npmScopes has none
+  const withJsr = scopeOfName;
+  scopeOfName = (scope) => withJsr(scope) ?? (scope === 'jsr' ? { url: JSR_DEFAULT } : undefined);
   const envScopes = envHas(env, 'yarn_npm_scopes');
   return (name) => {
     const scope = scopeOf(name);
@@ -128,6 +139,34 @@ interface NpmrcLayer {
   scopes: Map<string, Value>;
 }
 
+const CANONICAL_SCOPE_KEY = /^@[a-z0-9][a-z0-9._~-]*:registry$/;
+
+/** A key as the `ini` package's `unsafe()` reads it (npm and pnpm), then without an array `[]` suffix. */
+function iniKey(raw: string): string {
+  let v = raw.trim();
+  if (v.length > 1 && ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'")))) {
+    if (v.startsWith("'")) v = v.slice(1, -1);
+    try {
+      v = String(JSON.parse(v));
+    } catch {
+      // ini keeps the text as it is
+    }
+  } else {
+    let out = '';
+    let esc = false;
+    for (const ch of v) {
+      if (esc) {
+        out += '\\;#'.includes(ch) ? ch : `\\${ch}`;
+        esc = false;
+      } else if (ch === ';' || ch === '#') break;
+      else if (ch === '\\') esc = true;
+      else out += ch;
+    }
+    v = (esc ? `${out}\\` : out).trim();
+  }
+  return v.length > 2 && v.endsWith('[]') ? v.slice(0, -2) : v;
+}
+
 /**
  * The registry keys of one .npmrc (ini) layer. Lines npm's ini parser could read otherwise (a section, a value
  * with `;`, `#` or a backslash, a key spelled `Registry`) make the whole layer unknown (undefined).
@@ -139,13 +178,14 @@ function npmrcLayer(text: string, env: Record<string, string | undefined>): Npmr
     if (t === '' || t.startsWith('#') || t.startsWith(';')) continue;
     if (t.startsWith('[')) return undefined;
     const eq = t.indexOf('=');
+    if (eq < 0 && /registry$/i.test(iniKey(t))) return undefined; // ini reads a bare key as `true`
     if (eq <= 0) continue;
     const key = t.slice(0, eq).trim();
-    const lower = key.toLowerCase();
-    const isReg = lower === 'registry';
-    const isScope = key.startsWith('@') && lower.endsWith(':registry');
-    if (!isReg && !isScope) continue;
-    if ((isReg && key !== 'registry') || (isScope && !key.endsWith(':registry'))) return undefined;
+    // NC1: the key npm/pnpm see (ini strips quotes, comments and a trailing []); any form of a registry key but
+    // the canonical `registry` / `@scope:registry` makes the layer unknown
+    if (!/registry$/i.test(iniKey(key))) continue;
+    const isReg = key === 'registry';
+    if (!isReg && !CANONICAL_SCOPE_KEY.test(key)) return undefined;
     let v = t.slice(eq + 1).trim();
     if (/[;#\\]/.test(v)) return undefined;
     if (v.length >= 2 && ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'")))) v = v.slice(1, -1);

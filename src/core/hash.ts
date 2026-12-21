@@ -1,6 +1,10 @@
 import { canonicalJson, normalizeEol, sha256Hex } from './canonical.js';
 import { SCRIPT_NAMES, type ScriptFingerprint, type ScriptName } from './model.js';
 
+/**
+ * Install-time scripts as npm runs them. An empty-string script is absent (npm tests scripts for
+ * truthiness), so `{"install": ""}` does not suppress the implicit `node-gyp rebuild`.
+ */
 export function extractInstallScripts(
   manifest: { scripts?: Record<string, string>; gypfile?: boolean },
   hasBindingGyp = false,
@@ -9,7 +13,7 @@ export function extractInstallScripts(
   const scripts = manifest.scripts ?? {};
   for (const name of SCRIPT_NAMES) {
     const text = scripts[name];
-    if (typeof text === 'string') out[name] = text;
+    if (typeof text === 'string' && text !== '') out[name] = text;
   }
   if ((manifest.gypfile === true || hasBindingGyp) && out.install === undefined && out.preinstall === undefined) {
     out.install = 'node-gyp rebuild';

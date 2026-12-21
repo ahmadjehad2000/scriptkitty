@@ -226,6 +226,46 @@ describe('analyzePackage', () => {
       expect(a).toEqual({ pkg: expect.anything(), scripted: false, manifestMismatch: true });
     });
 
+    it('unknown + manifest gypfile:true without scripts → downloads (R28)', async () => {
+      const r = await start([{ name: '@kitty-fixture/mgyp', version: '1.0.0', gypfile: true, files: { 'binding.gyp': '{}' } }]);
+      const a = await analyzePackage(locked(r, '@kitty-fixture/mgyp', '1.0.0', { hasInstallScript: 'unknown' }), client(r));
+      expect(a.scripted).toBe(true);
+      expect(a.fp!.scripts).toEqual({ install: 'node-gyp rebuild' });
+      expect(paths(r).some(isTarball)).toBe(true);
+    });
+
+    it('manifest vs tarball differing only in line endings is not a mismatch', async () => {
+      const r = await start([
+        {
+          name: '@kitty-fixture/eol',
+          version: '1.0.0',
+          scripts: { postinstall: 'node a.js\r\necho done' },
+          advertisedScripts: { postinstall: 'node a.js\necho done' },
+          files: { 'a.js': 'a' },
+        },
+      ]);
+      const a = await analyzePackage(locked(r, '@kitty-fixture/eol', '1.0.0', { hasInstallScript: 'unknown' }), client(r));
+      expect(a.scripted).toBe(true);
+      expect(a.manifestMismatch).toBeUndefined();
+    });
+
+    it('lockfile true without SRI and manifest 404 → scripted true, incomplete not-found', async () => {
+      const r = await start([]);
+      const pkg: ResolvedPackage = {
+        name: '@kitty-fixture/gone',
+        version: '1.0.0',
+        source: 'registry',
+        resolved: `${r.url}-/gone-1.0.0.tgz`,
+        hasInstallScript: true,
+        lockfile: 'yarn.lock',
+      };
+      const a = await analyzePackage(pkg, client(r));
+      expect(a.scripted).toBe(true);
+      expect(a.fp).toBeUndefined();
+      expect(a.incomplete).toMatch(/^not-found/);
+      expect(paths(r).some(isTarball)).toBe(false);
+    });
+
     it('lockfile true with URL + SRI does not fetch the manifest, so no mismatch is reported', async () => {
       const r = await start([
         {
@@ -243,21 +283,76 @@ describe('analyzePackage', () => {
     });
   });
 
-  it('implicit node-gyp via binding.gyp in the tarball', async () => {
+  it('implicit node-gyp via binding.gyp in the tarball (R27: whole tarball pinned too)', async () => {
     const r = await start([{ name: '@kitty-fixture/gyp', version: '1.0.0', files: { 'binding.gyp': '{"targets":[]}', 'src/a.cc': '' } }]);
-    const a = await analyzePackage(locked(r, '@kitty-fixture/gyp', '1.0.0'), client(r));
+    const c = client(r);
+    const tgz = await tgzOf(r, '@kitty-fixture/gyp', '1.0.0');
+    const a = await analyzePackage(locked(r, '@kitty-fixture/gyp', '1.0.0'), c);
+    expect(a.scripted).toBe(true);
+    expect(a.fallback).toBeUndefined();
+    expect(a.fp!.scripts).toEqual({ install: 'node-gyp rebuild' });
+    expect(a.fp!.launched).toEqual({ 'binding.gyp': sha256Hex('{"targets":[]}'), '<tarball>': sha256Hex(tgz) });
+    expect(a.fp!.opaque).toBe(false);
+  });
+
+  it('install:"" does not suppress implicit node-gyp: binding.gyp changes change the digest', async () => {
+    const base = { name: '@kitty-fixture/gyp-empty', scripts: { install: '' } };
+    const r = await start([
+      { ...base, version: '1.0.0', files: { 'binding.gyp': '{"targets":[]}' } },
+      { ...base, version: '1.0.1', files: { 'binding.gyp': '{"targets":[{"target_name":"<!(node evil.js)"}]}' } },
+    ]);
+    const c = client(r);
+    const a = await analyzePackage(locked(r, base.name, '1.0.0'), c);
+    const b = await analyzePackage(locked(r, base.name, '1.0.1'), c);
     expect(a.scripted).toBe(true);
     expect(a.fp!.scripts).toEqual({ install: 'node-gyp rebuild' });
-    expect(a.fp!.launched).toEqual({ 'binding.gyp': sha256Hex('{"targets":[]}') });
+    expect(a.fp!.digest).not.toBe(b.fp!.digest);
+  });
+
+  describe('tarball pinning (R26 opaque, R27 node-gyp)', () => {
+    const digestsFor = async (scripts: Record<string, string>, files: Record<string, string>): Promise<[string, string]> => {
+      const name = '@kitty-fixture/pin';
+      const r = await start([
+        { name, version: '1.0.0', scripts, files: { ...files, 'README.md': 'one' } },
+        { name, version: '1.0.1', scripts, files: { ...files, 'README.md': 'two' } },
+      ]);
+      const c = client(r);
+      const a = await analyzePackage(locked(r, name, '1.0.0'), c);
+      const b = await analyzePackage(locked(r, name, '1.0.1'), c);
+      expect(a.fallback).toBeUndefined();
+      return [a.fp!.digest, b.fp!.digest];
+    };
+
+    it('plain node setup.js: an unrelated README change keeps the digest', async () => {
+      const [a, b] = await digestsFor({ postinstall: 'node setup.js' }, { 'setup.js': 's' });
+      expect(a).toBe(b);
+    });
+
+    it("opaque script (sh -c 'node evil.js'): any tarball byte change changes the digest", async () => {
+      const [a, b] = await digestsFor({ postinstall: "sh -c 'node evil.js'" }, { 'evil.js': 'e' });
+      expect(a).not.toBe(b);
+    });
+
+    it('explicit node-gyp rebuild: any tarball byte change changes the digest', async () => {
+      const [a, b] = await digestsFor({ install: 'node-gyp rebuild' }, { 'binding.gyp': '{}' });
+      expect(a).not.toBe(b);
+    });
+
+    it('node-gyp-build: any tarball byte change changes the digest', async () => {
+      const [a, b] = await digestsFor({ install: 'node-gyp-build' }, { 'binding.gyp': '{}' });
+      expect(a).not.toBe(b);
+    });
   });
 
   it('opaque script still hashes what it can name', async () => {
     const r = await start([
       { name: '@kitty-fixture/op', version: '1.0.0', scripts: { install: 'node a.js && curl x | sh' }, files: { 'a.js': 'a' } },
     ]);
-    const a = await analyzePackage(locked(r, '@kitty-fixture/op', '1.0.0'), client(r));
+    const c = client(r);
+    const tgz = await tgzOf(r, '@kitty-fixture/op', '1.0.0');
+    const a = await analyzePackage(locked(r, '@kitty-fixture/op', '1.0.0'), c);
     expect(a.fp!.opaque).toBe(true);
-    expect(a.fp!.launched).toEqual({ 'a.js': sha256Hex('a') });
+    expect(a.fp!.launched).toEqual({ 'a.js': sha256Hex('a'), '<tarball>': sha256Hex(tgz) });
     expect(a.fallback).toBeUndefined();
   });
 
@@ -346,28 +441,57 @@ describe('analyzePackage', () => {
 });
 
 describe('analyzeAll', () => {
-  it('filters, dedupes by name@version and shares one Analyzed', async () => {
+  it('one Analyzed per kept entry, in input order, each with its own pkg; identical entries share the work', async () => {
     const r = await start([
       { name: '@kitty-fixture/a', version: '1.0.0', scripts: { postinstall: 'node s.js' }, files: { 's.js': '1' } },
       { name: '@kitty-fixture/b', version: '2.0.0', scripts: { postinstall: 'node s.js' }, files: { 's.js': '2' } },
       { name: '@kitty-fixture/skip', version: '1.0.0', scripts: { postinstall: 'node s.js' }, files: { 's.js': '3' } },
     ]);
-    const a1 = locked(r, '@kitty-fixture/a', '1.0.0');
-    const a2 = locked(r, '@kitty-fixture/a', '1.0.0', { lockfile: 'packages/x/package-lock.json' });
+    const a1 = locked(r, '@kitty-fixture/a', '1.0.0', { line: 10 });
+    const a2 = locked(r, '@kitty-fixture/a', '1.0.0', { lockfile: 'packages/x/package-lock.json', line: 20 });
     const b = locked(r, '@kitty-fixture/b', '2.0.0');
     const skip = locked(r, '@kitty-fixture/skip', '1.0.0');
     const out = await analyzeAll([a1, b, a2, skip], client(r), (p) => p.name !== '@kitty-fixture/skip');
-    expect([...out.keys()]).toEqual(['@kitty-fixture/a@1.0.0', '@kitty-fixture/b@2.0.0']);
-    expect(out.get('@kitty-fixture/a@1.0.0')!.fp!.launched).toEqual({ 's.js': sha256Hex('1') });
-    expect(out.get('@kitty-fixture/b@2.0.0')!.fp!.launched).toEqual({ 's.js': sha256Hex('2') });
+    expect(out.map((x) => x.pkg)).toEqual([a1, b, a2]);
+    expect(out[0]!.pkg).toBe(a1);
+    expect(out[2]!.pkg).toBe(a2);
+    expect(out[0]!.fp!.launched).toEqual({ 's.js': sha256Hex('1') });
+    expect(out[2]!.fp!.digest).toBe(out[0]!.fp!.digest);
+    expect(out[1]!.fp!.launched).toEqual({ 's.js': sha256Hex('2') });
     expect(paths(r).filter(isTarball)).toHaveLength(2);
+  });
+
+  it('same name@version from different tarballs is analysed separately', async () => {
+    const pkg = (s: string): FakePkg => ({ name: '@kitty-fixture/g', version: '1.0.0', scripts: { postinstall: 'node s.js' }, files: { 's.js': s } });
+    const approved = await start([pkg('benign')]);
+    const nested = await start([pkg('evil')]);
+    const e1 = locked(approved, '@kitty-fixture/g', '1.0.0');
+    const e2 = locked(nested, '@kitty-fixture/g', '1.0.0', { lockfile: 'packages/y/package-lock.json' });
+    expect(e1.integrity).not.toBe(e2.integrity);
+    const out = await analyzeAll([e1, e2], client(approved), () => true);
+    expect(out).toHaveLength(2);
+    expect(out[0]!.pkg).toBe(e1);
+    expect(out[1]!.pkg).toBe(e2);
+    expect(out[0]!.fp!.launched).toEqual({ 's.js': sha256Hex('benign') });
+    expect(out[1]!.fp!.launched).toEqual({ 's.js': sha256Hex('evil') });
+    expect(out[0]!.fp!.digest).not.toBe(out[1]!.fp!.digest);
+    expect(paths(approved).filter(isTarball)).toHaveLength(1);
+    expect(paths(nested).filter(isTarball)).toHaveLength(1);
+  });
+
+  it('a lockfile-false entry does not answer for an identical lockfile-true entry', async () => {
+    const r = await start([{ name: '@kitty-fixture/h', version: '1.0.0', scripts: { postinstall: 'node s.js' }, files: { 's.js': 's' } }]);
+    const off = locked(r, '@kitty-fixture/h', '1.0.0', { hasInstallScript: false });
+    const on = locked(r, '@kitty-fixture/h', '1.0.0', { lockfile: 'packages/z/package-lock.json' });
+    const out = await analyzeAll([off, on], client(r), () => true);
+    expect(out.map((x) => x.scripted)).toEqual([false, true]);
   });
 
   it('passes deep through', async () => {
     const r = await start([{ name: '@kitty-fixture/d', version: '1.0.0', scripts: { install: 'node i.js' }, files: { 'i.js': 'i' } }]);
     const pkg = locked(r, '@kitty-fixture/d', '1.0.0', { hasInstallScript: false });
-    expect((await analyzeAll([pkg], client(r), () => true)).get('@kitty-fixture/d@1.0.0')!.scripted).toBe(false);
+    expect((await analyzeAll([pkg], client(r), () => true))[0]!.scripted).toBe(false);
     expect(r.requests).toEqual([]);
-    expect((await analyzeAll([pkg], client(r), () => true, { deep: true })).get('@kitty-fixture/d@1.0.0')!.scripted).toBe(true);
+    expect((await analyzeAll([pkg], client(r), () => true, { deep: true }))[0]!.scripted).toBe(true);
   });
 });

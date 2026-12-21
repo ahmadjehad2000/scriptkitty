@@ -4,8 +4,10 @@
  * Controller rulings (binding; they supersede the plan's Task 7 "Rules" where they differ):
  * - Non-registry source → `{scripted: 'unknown'}`, no network (also when `deep`).
  * - Gate (R23), `deep` false: lockfile `hasInstallScript === false` → `{scripted: false}`, no network.
- *   `'unknown'` → fetch the manifest; no install scripts in it → `{scripted: false}` (the manifest is
- *   only a hint: a tarball whose package.json disagrees slips through here; `deep` closes that gap).
+ *   `'unknown'` → fetch the manifest; download if it has install scripts or `gypfile: true` (R28),
+ *   else `{scripted: false}`. Lockfile hasInstallScript:false and script-less manifests are trusted
+ *   unless --deep; npm runs node-gyp for an on-disk binding.gyp regardless (the manifest is only a
+ *   hint: a tarball whose package.json disagrees slips through here; `deep` closes that gap).
  *   `true` → straight to the tarball (manifest fetched only if the lockfile lacks a URL or SRI).
  *   `deep` true: every registry package's tarball is downloaded regardless of the lockfile flag.
  * - Download: URL = `pkg.resolved` if http(s), else `manifest.dist.tarball`; integrity = lockfile SRI,
@@ -19,13 +21,19 @@
  *   `{}`) when: any TarError in either pass (R16), package.json missing/unparseable/non-object (R16),
  *   or any launched path absent from the tarball (R20). `<` cannot be a real launched path, because
  *   launchTargets treats it as a redirect (opaque).
- * - `manifestMismatch`: the manifest was fetched AND its install scripts differ (canonical JSON) from
- *   the tarball package.json's. Not set when the tarball package.json could not be parsed.
+ * - R26/R27: when the fingerprint is opaque, or the scripts invoke node-gyp (a launched
+ *   `binding.gyp`: implicit or explicit `node-gyp rebuild`, `node-gyp-build`), `'<tarball>'` is also
+ *   hashed: we cannot tell what an opaque script runs, and C/C++ sources and gyp includes or
+ *   `<!(...)` commands are install-time code. Such packages are pinned to the exact tarball.
+ * - `manifestMismatch`: the manifest was fetched AND its install scripts differ (EOL-normalised,
+ *   canonical JSON) from the tarball package.json's. Not set when that package.json was unparseable.
  * - RegistryError → `{scripted: pkg.hasInstallScript, incomplete: '<code>: <message>'}`.
- * - `analyzeAll` dedupes by `name@version` (the first entry wins; duplicates share one Analyzed) and
- *   runs concurrently (the client caps concurrency).
+ * - R25: `analyzeAll` returns one Analyzed per entry passing `filter`, in input order, each with its
+ *   own `pkg` (lockfile/line attribution per entry). Work is shared only between entries with the same
+ *   identity `${source}|${name}@${version}|${integrity ?? resolved ?? ''}`, plus `hasInstallScript`
+ *   (it drives the gate); runs concurrently (the client caps concurrency).
  */
-import { canonicalJson } from './canonical.js';
+import { canonicalJson, normalizeEol } from './canonical.js';
 import { computeFingerprint, extractInstallScripts } from './hash.js';
 import { launchTargets } from './launch.js';
 import type { Analyzed, ResolvedPackage, ScriptName } from './model.js';
@@ -45,6 +53,8 @@ const decoder = new TextDecoder();
 const isHttpUrl = (s: string | undefined): s is string => s !== undefined && /^https?:\/\//i.test(s);
 const nonEmpty = (s: string | undefined): string | undefined => (s === undefined || s === '' ? undefined : s);
 const hasScripts = (s: Scripts): boolean => Object.keys(s).length > 0;
+const scriptsKey = (s: Scripts): string =>
+  canonicalJson(Object.fromEntries(Object.entries(s).map(([k, v]) => [k, normalizeEol(v)])));
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -92,7 +102,7 @@ function fingerprintTarball(pkg: ResolvedPackage, tgz: Uint8Array, manifest: Man
   const parsed = tarballScripts(pass1.get('package.json'), pass1.has('binding.gyp'));
   if ('reason' in parsed) return fallback(pkg, tgz, {}, parsed.reason, false);
   const { scripts } = parsed;
-  const mismatch = manifest !== undefined && canonicalJson(extractInstallScripts(manifest)) !== canonicalJson(scripts);
+  const mismatch = manifest !== undefined && scriptsKey(extractInstallScripts(manifest)) !== scriptsKey(scripts);
   if (!hasScripts(scripts)) return { pkg, scripted: false, ...(mismatch ? { manifestMismatch: true } : {}) };
 
   const targets = launchTargets(scripts);
@@ -109,7 +119,11 @@ function fingerprintTarball(pkg: ResolvedPackage, tgz: Uint8Array, manifest: Man
   if (absent.length > 0) return fallback(pkg, tgz, scripts, `launched file not in tarball: ${absent.join(', ')}`, mismatch);
 
   // fromEntries defines own properties, so a launched path like `__proto__` is hashed, not swallowed.
-  const launched = Object.fromEntries(targets.paths.map((p) => [p, files.get(p)!]));
+  const launched: Record<string, Uint8Array> = Object.fromEntries(targets.paths.map((p) => [p, files.get(p)!]));
+  // R26/R27: opaque scripts and node-gyp builds can run anything in the tarball → pin all of it.
+  if (targets.opaque || targets.paths.includes('binding.gyp')) {
+    launched[TARBALL_KEY] = tgz;
+  }
   return {
     pkg,
     scripted: true,
@@ -128,7 +142,7 @@ export async function analyzePackage(pkg: ResolvedPackage, client: RegistryClien
     let manifest: Manifest | undefined;
     if (!deep && pkg.hasInstallScript === 'unknown') {
       manifest = await client.manifest(pkg.name, pkg.version);
-      if (!hasScripts(extractInstallScripts(manifest))) return { pkg, scripted: false };
+      if (!hasScripts(extractInstallScripts(manifest)) && manifest.gypfile !== true) return { pkg, scripted: false };
     } else if (lockUrl === undefined || lockIntegrity === undefined) {
       manifest = await client.manifest(pkg.name, pkg.version);
     }
@@ -144,20 +158,29 @@ export async function analyzePackage(pkg: ResolvedPackage, client: RegistryClien
   }
 }
 
-/** Analyze the packages that pass `filter`, keyed and deduped by `name@version` (first entry wins). */
+/**
+ * Analyze the packages that pass `filter`: one result per kept entry, in input order, each carrying
+ * its own `pkg`. Entries with the same source, name@version, integrity (or URL) and hasInstallScript
+ * share one analysis.
+ */
 export async function analyzeAll(
   pkgs: readonly ResolvedPackage[],
   client: RegistryClient,
   filter: (p: ResolvedPackage) => boolean,
   opts: AnalyzeOptions = {},
-): Promise<Map<string, Analyzed>> {
+): Promise<Analyzed[]> {
   const jobs = new Map<string, Promise<Analyzed>>();
-  for (const p of pkgs) {
-    if (!filter(p)) continue;
-    const key = `${p.name}@${p.version}`;
-    if (!jobs.has(key)) jobs.set(key, analyzePackage(p, client, opts));
-  }
-  const keys = [...jobs.keys()];
-  const results = await Promise.all(jobs.values());
-  return new Map(keys.map((k, i) => [k, results[i]!]));
+  const kept = pkgs.filter(filter);
+  const work = kept.map((p) => {
+    // hasInstallScript is part of the key: it drives the gate, so a `false` entry must not answer for a `true` one.
+    const key = `${p.source}|${p.name}@${p.version}|${nonEmpty(p.integrity) ?? nonEmpty(p.resolved) ?? ''}|${String(p.hasInstallScript)}`;
+    let job = jobs.get(key);
+    if (job === undefined) {
+      job = analyzePackage(p, client, opts);
+      jobs.set(key, job);
+    }
+    return job;
+  });
+  const results = await Promise.all(work);
+  return results.map((a, i) => (a.pkg === kept[i] ? a : { ...a, pkg: kept[i]! }));
 }

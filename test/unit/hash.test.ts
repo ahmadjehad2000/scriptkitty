@@ -21,6 +21,13 @@ describe('extractInstallScripts', () => {
     expect(extractInstallScripts({ gypfile: true, scripts: { install: 'a' } })).toEqual({ install: 'a' });
     expect(extractInstallScripts({ gypfile: true, scripts: { preinstall: 'b' } })).toEqual({ preinstall: 'b' });
   });
+
+  it('treats empty-string scripts as absent, as npm does (falsy check)', () => {
+    expect(extractInstallScripts({ scripts: { postinstall: '' } })).toEqual({});
+    expect(extractInstallScripts({ scripts: { install: '' } }, true)).toEqual({ install: 'node-gyp rebuild' });
+    expect(extractInstallScripts({ gypfile: true, scripts: { preinstall: '', install: '' } })).toEqual({ install: 'node-gyp rebuild' });
+    expect(extractInstallScripts({ scripts: { install: ' ' } }, true)).toEqual({ install: ' ' });
+  });
 });
 
 describe('canonical', () => {

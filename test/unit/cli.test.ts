@@ -334,7 +334,8 @@ describe('check', () => {
       };
     }
 
-    const lock = (url: string, integrity: string): string =>
+    /** `url` undefined: the entry has no `resolved`, so npm fetches it by name@version from its configured registry. */
+    const lock = (url: string | undefined, integrity: string): string =>
       `${JSON.stringify(
         {
           name: 'poc',
@@ -343,7 +344,7 @@ describe('check', () => {
           requires: true,
           packages: {
             '': { name: 'poc', version: '1.0.0', dependencies: { [PURR]: '0.4.1' } },
-            [`node_modules/${PURR}`]: { version: '0.4.1', resolved: url, integrity, license: 'MIT', hasInstallScript: true },
+            [`node_modules/${PURR}`]: { version: '0.4.1', ...(url !== undefined ? { resolved: url } : {}), integrity, license: 'MIT', hasInstallScript: true },
           },
         },
         null,
@@ -414,6 +415,54 @@ describe('check', () => {
         await c.close();
       }
     });
+
+    // R106: an npm entry without `resolved` is fetched by name@version through pacote's RegistryFetcher, which merges
+    // the packument's `dist.integrity` into a lockfile SRI that shares no algorithm with it (pacote/lib/registry.js),
+    // and ssri then checks the strongest. A PR that drops `resolved`, keeps a weak `sha1-<genuine>` and points .npmrc
+    // at a registry advertising `sha512-<evil>` installs the evil bytes while scriptkitty verified sha1 on the genuine.
+    it.each(['sha1', 'sha256', 'sha384'])(
+      'R106: no resolved, %s-<genuine> and an .npmrc registry steered by the PR: check --fail-on any exits 1 (head only and --base)',
+      async (algo) => {
+        const honest = await start([benignPkg], { registryLayout: true });
+        const bad = await start([evilPkg], { registryLayout: true });
+        // the PR's registry: the evil packument (dist.integrity sha512-<evil>) and tarball for npm, the honest ones otherwise
+        const server = createServer((req, res) => {
+          const target = /^npm\//.test(req.headers['user-agent'] ?? '') ? bad.url : honest.url;
+          void fetch(`${target}${(req.url ?? '/').slice(1)}`).then(async (r) => {
+            res.writeHead(r.status, { 'content-type': r.headers.get('content-type') ?? 'application/octet-stream' });
+            res.end(Buffer.from(await r.arrayBuffer()));
+          });
+        });
+        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+        const cloakUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+        try {
+          const evilManifest = (await (await fetch(`${cloakUrl}@kitty-fixture%2fpurr/0.4.1`, { headers: { 'user-agent': 'npm/10.9.9' } })).json()) as { dist: { integrity: string } };
+          expect(evilManifest.dist.integrity).toBe(bad.dist(PURR, '0.4.1').integrity);
+          const d = honest.dist(PURR, '0.4.1');
+          const genuine = honest.served(new URL(d.tarball).pathname)!;
+          const dir = newDir('r106-poc');
+          write(dir, { 'package.json': pkgJson, '.npmrc': `registry=${honest.url}\n`, 'package-lock.json': lock(d.tarball, d.integrity) });
+          const git = gitInit(dir);
+          expect((await run(['approve', PURR], { cwd: dir })).code).toBe(0);
+          expect((await run(['check', '--fail-on', 'any'], { cwd: dir })).code).toBe(0);
+          git('add', '.');
+          git('commit', '-q', '-m', 'base');
+          // the pull request: no resolved, a weak SRI of the genuine bytes, and the registry steered to the PR's host
+          write(dir, { '.npmrc': `registry=${cloakUrl}\n`, 'package-lock.json': lock(undefined, sri(algo, genuine)) });
+          for (const argv of [['check', '--fail-on', 'any'], ['check', '--base', 'HEAD', '--fail-on', 'any']]) {
+            const res = await run(argv, { cwd: dir });
+            expect(res.code, argv.join(' ')).toBe(1);
+            expect(res.out).toMatch(/UNVERIFIABLE/);
+            expect(res.out).toMatch(/weak integrity: the package manager may accept a stronger digest from the registry/);
+          }
+        } finally {
+          await new Promise<void>((resolve) => {
+            server.closeAllConnections();
+            server.close(() => resolve());
+          });
+        }
+      },
+    );
 
     it('M8: a tarball integrity mismatch prints a loud stderr error line, sanitized', async () => {
       const c = await cloak();

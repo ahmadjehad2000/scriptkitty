@@ -235,7 +235,9 @@ async function resolveLocalShadows(pkgs: ResolvedPackage[], read: ReadFile): Pro
 /**
  * R57/R59: what the package manager fetches for a registry entry, against what scriptkitty fetches. Head entries
  * only, with the head tree's config (the install under review runs with it):
- * - an SRI `integrity`: unchanged (both sides check the same bytes, whichever registry serves them);
+ * - an SRI `integrity`: unchanged (both sides check the same bytes, whichever registry serves them), except (R106)
+ *   one without a sha512 token on an entry without a lockfile URL: `tarball` ("weak integrity"), since the package
+ *   manager may merge a stronger digest from the registry its config names;
  * - npm, pnpm, Yarn classic without one: `tarball`, unconditionally (R59: npm's replace-registry-host and Yarn 1's
  *   host rewrites move even a lockfile URL to whatever registry the config names);
  * - otherwise (Yarn Berry, Bun, Deno), no lockfile URL: the package manager's registry for the name
@@ -275,6 +277,10 @@ function noteForeignNpmHost(pkg: ResolvedPackage, npmRegistry: RegistryOf, ours:
       : `its lockfile URL is on ${quoteClip(at)}, not the registry npm is configured with (${quoteClip(theirs)})`;
   return { ...pkg, registryNote: pkg.registryNote === undefined ? note : `${pkg.registryNote}; ${note}` };
 }
+
+/** R106: the note on a registry entry whose SRI has no sha512 token and whose URL comes from config. */
+const WEAK_INTEGRITY = 'weak integrity: the package manager may accept a stronger digest from the registry';
+const hasSha512 = (sri: string): boolean => sri.split(/[ \t\n\r\f\v]+/).some((t) => t.startsWith('sha512-'));
 
 /** R59: package managers whose registry entries scriptkitty trusts only with an SRI integrity. */
 const SRI_ONLY: ReadonlySet<PmId> = new Set(['npm', 'pnpm', 'yarn-classic']);
@@ -318,6 +324,14 @@ export async function resolveEffectiveRegistries(
           source: 'tarball',
           registryNote: `its integrity has ${sriProblem(pkg.integrity) ?? 'no SRI'}: the package manager may check a digest scriptkitty does not, so it pins no bytes`,
         } satisfies ResolvedPackage;
+      }
+      // R106: a weak SRI pins bytes only where the lockfile fixes the URL. Without one (npm without `resolved`;
+      // pnpm, Yarn 1, Bun and Deno registry entries fetched through registry config) the package manager may take a
+      // stronger digest from the registry it is configured with: npm's pacote merges the packument's
+      // `dist.integrity` into a lockfile SRI that shares no algorithm with it, and ssri checks the strongest. Only a
+      // sha512 token (the strongest ssri parses and Node hashes) makes such a merge an EINTEGRITY instead.
+      if (pm !== undefined && hasSri(pkg.integrity) && pkg.resolved === undefined && !hasSha512(pkg.integrity!)) {
+        return { ...pkg, source: 'tarball', registryNote: WEAK_INTEGRITY } satisfies ResolvedPackage;
       }
       // R59: an SRI integrity pins the bytes for both the package manager and scriptkitty
       if (pm === 'npm' && hasSri(pkg.integrity)) return noteForeignNpmHost(pkg, await lookup(pm), client.registryFor(pkg.name));

@@ -897,6 +897,26 @@ describe('R59: a registry entry without an SRI integrity', () => {
     }
   });
 
+  it('R106: an SRI without sha512 on an entry whose URL the lockfile does not fix is UNVERIFIABLE, for every PM that resolves it through config', async () => {
+    const weak = { sha1: `sha1-${'A'.repeat(27)}=`, sha256: `sha256-${'A'.repeat(43)}=`, sha384: `sha384-${'A'.repeat(64)}` };
+    const strong = `sha512-${'A'.repeat(86)}==`;
+    for (const [pm, lockfile] of [['npm', 'package-lock.json'], ['pnpm', 'pnpm-lock.yaml'], ['yarn-classic', 'yarn.lock'], ['bun', 'bun.lock'], ['deno', 'deno.lock']] as const) {
+      for (const [algo, integrity] of Object.entries(weak)) {
+        const [out] = await run(reg({ lockfile, integrity }), pm);
+        expect(out!.source, `${pm} ${algo}`).toBe('tarball');
+        expect(out!.registryNote, `${pm} ${algo}`).toBe('weak integrity: the package manager may accept a stronger digest from the registry');
+        // a URL the lockfile fixes keeps the R105 rules: no registry packument is merged into its integrity
+        const fixed = reg({ lockfile, integrity, resolved: `${NPMJS}${S}x/-/x-1.0.0.tgz` });
+        expect((await run(fixed, pm))[0]!.source, `${pm} ${algo} with a URL`).toBe('registry');
+      }
+      // a sha512 token anywhere makes it location-independent (pacote throws EINTEGRITY instead of merging)
+      for (const integrity of [strong, `${weak.sha1} ${strong}`]) {
+        const pkg = reg({ lockfile, integrity });
+        expect((await run(pkg, pm))[0]!.registryNote ?? '', `${pm} ${integrity}`).not.toMatch(/weak integrity/);
+      }
+    }
+  });
+
   it('C1 defence in depth: an npm registry entry on a host other than the effective registry carries a registryNote', async () => {
     const integrity = `sha512-${'A'.repeat(86)}==`;
     const [off] = await run(reg({ lockfile: 'package-lock.json', integrity, resolved: `http://127.0.0.1:14999/${S}x/-/x-1.0.0.tgz` }), 'npm');

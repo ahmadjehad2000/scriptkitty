@@ -10326,7 +10326,7 @@ function noteForeignNpmHost(pkg, npmRegistry, ours) {
   let note = theirs === void 0 ? `its lockfile URL is on ${quoteClip(at)}; cannot tell which registry npm is configured with` : `its lockfile URL is on ${quoteClip(at)}, not the registry npm is configured with (${quoteClip(theirs)})`;
   return { ...pkg, registryNote: pkg.registryNote === void 0 ? note : `${pkg.registryNote}; ${note}` };
 }
-var SRI_ONLY = /* @__PURE__ */ new Set(["npm", "pnpm", "yarn-classic"]);
+var WEAK_INTEGRITY = "weak integrity: the package manager may accept a stronger digest from the registry", hasSha512 = (sri) => sri.split(/[ \t\n\r\f\v]+/).some((t) => t.startsWith("sha512-")), SRI_ONLY = /* @__PURE__ */ new Set(["npm", "pnpm", "yarn-classic"]);
 async function resolveEffectiveRegistries(pkgs, lockfiles, read, client, machine) {
   let pmOf = new Map(lockfiles.map((l) => [l.path, l.adapter.pm])), lookups = /* @__PURE__ */ new Map, lookup = (pm) => {
     let l = lookups.get(pm);
@@ -10350,6 +10350,8 @@ async function resolveEffectiveRegistries(pkgs, lockfiles, read, client, machine
         source: "tarball",
         registryNote: `its integrity has ${sriProblem(pkg.integrity) ?? "no SRI"}: the package manager may check a digest scriptkitty does not, so it pins no bytes`
       };
+    if (pm !== void 0 && hasSri(pkg.integrity) && pkg.resolved === void 0 && !hasSha512(pkg.integrity))
+      return { ...pkg, source: "tarball", registryNote: WEAK_INTEGRITY };
     if (pm === "npm" && hasSri(pkg.integrity))
       return noteForeignNpmHost(pkg, await lookup(pm), client.registryFor(pkg.name));
     if (pm === void 0 || hasSri(pkg.integrity))

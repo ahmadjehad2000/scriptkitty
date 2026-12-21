@@ -11,6 +11,11 @@ const text = (m: Map<string, Uint8Array>, k: string): string | undefined => {
   return v === undefined ? undefined : dec.decode(v);
 };
 const gz = (...parts: Uint8Array[]): Uint8Array => new Uint8Array(gzipSync(concat([...parts, new Uint8Array(1024)])));
+const f = (name: string, data = 'x', extra: Partial<RawEntry> = {}): Uint8Array => tarEntry({ name, data, ...extra });
+const W = new Set(['install.js', 'a', 'b']);
+const rejects = (...parts: Uint8Array[]): void => {
+  expect(() => readTarGz(gz(...parts), W)).toThrow(TarError);
+};
 
 describe('verifySri', () => {
   const data = new TextEncoder().encode('hello');
@@ -52,95 +57,117 @@ describe('readTarGz', () => {
     const m = readTarGz(writeTarGz({ 'i.js': 'x' }, { prefix: 'foo-1.0/' }), new Set(['i.js']));
     expect(text(m, 'i.js')).toBe('x');
   });
-  it('normalizes ./ prefixes', () => {
-    const m = readTarGz(writeTarGz({ 'i.js': 'x' }, { prefix: './package/' }), new Set(['i.js']));
-    expect(text(m, 'i.js')).toBe('x');
+  it('accepts typeflag 7, directories (with or without slash), and ustar prefix', () => {
+    const m = readTarGz(
+      gz(f('package/', '', { typeflag: '5' }), f('package/d', '', { typeflag: '5' }), f('package/install.js', 'EVIL', { typeflag: '7' }), f('b', 'p', { prefix: 'package/d' })),
+      new Set(['install.js', 'd/b']),
+    );
+    expect(text(m, 'install.js')).toBe('EVIL');
+    expect(text(m, 'd/b')).toBe('p');
   });
-  it('supports GNU longname (L)', () => {
+  it('supports GNU longname (L) and pax path, later meta wins', () => {
     const long = 'package/' + 'd/'.repeat(80) + 'f.js';
-    const m = readTarGz(
-      gz(tarEntry({ name: '././@LongLink', typeflag: 'L', data: long + '\0' }), tarEntry({ name: 'package/short', data: 'L!' })),
-      new Set(['d/'.repeat(80) + 'f.js']),
-    );
-    expect(m.size).toBe(1);
+    const lp = 'd/'.repeat(80) + 'f.js';
+    const L = tarEntry({ name: '././@LongLink', typeflag: 'L', data: long + '\0' });
+    const X = tarEntry({ name: 'P', typeflag: 'x', data: paxRecord('path', long) });
+    expect(readTarGz(gz(L, f('package/s')), new Set([lp])).size).toBe(1);
+    expect(readTarGz(gz(X, f('package/s')), new Set([lp])).size).toBe(1);
+    const other = tarEntry({ name: 'P', typeflag: 'x', data: paxRecord('path', 'package/o') });
+    expect([...readTarGz(gz(other, L, f('package/s')), new Set([lp, 'o'])).keys()]).toEqual([lp]);
+    expect([...readTarGz(gz(L, other, f('package/s')), new Set([lp, 'o'])).keys()]).toEqual(['o']);
   });
-  it('supports pax path override and ignores pax global headers', () => {
-    const long = 'package/' + 'e/'.repeat(80) + 'g.js';
+  it('applies pax size to the next entry and ignores allowed pax keys', () => {
     const m = readTarGz(
       gz(
-        tarEntry({ name: 'pax_global_header', typeflag: 'g', data: paxRecord('path', 'package/evil.js') }),
-        tarEntry({ name: 'PaxHeader/x', typeflag: 'x', data: paxRecord('path', long) }),
-        tarEntry({ name: 'package/trunc', data: 'P' }),
-        tarEntry({ name: 'package/evil.js', data: 'real' }),
+        tarEntry({ name: 'P', typeflag: 'x', data: paxRecord('size', '3') + paxRecord('mtime', '1.5') + paxRecord('SCHILY.x', 'y') + paxRecord('comment', 'hi') }),
+        f('package/a', 'abc', { declaredSize: 0 }),
+        f('package/b', 'z'),
       ),
-      new Set(['e/'.repeat(80) + 'g.js', 'evil.js', 'trunc']),
-    );
-    expect([...m.keys()].sort()).toEqual(['e/'.repeat(80) + 'g.js', 'evil.js']);
-    expect(text(m, 'evil.js')).toBe('real');
-  });
-  it('skips GNU longlink (K) and applies pax size to the next entry', () => {
-    const m = readTarGz(
-      gz(
-        tarEntry({ name: '././@LongLink', typeflag: 'K', data: 'target\0' }),
-        tarEntry({ name: 'PaxHeader/x', typeflag: 'x', data: paxRecord('size', '3') }),
-        tarEntry({ name: 'package/a', data: 'abc', declaredSize: 0 }),
-        tarEntry({ name: 'package/b', data: 'z' }),
-      ),
-      new Set(['a', 'b']),
+      W,
     );
     expect(text(m, 'a')).toBe('abc');
     expect(text(m, 'b')).toBe('z');
   });
-  it('never returns unsafe paths even when wanted', () => {
-    const extra: RawEntry[] = [
-      { name: 'package/../x', data: '1' },
-      { name: '/abs', data: '2' },
-      { name: 'package/../../y', data: '3' },
-      { name: 'package/s', typeflag: '2', linkname: '/etc/passwd' },
-      { name: 'package/h', typeflag: '1', linkname: 'package/ok' },
-      { name: 'package/dev', typeflag: '3' },
-      { name: 'package/dir/', typeflag: '5' },
-      { name: 'package/sp\u00e9cial', data: '4' },
-      { name: 'package/ctl\x01', data: '5' },
-      { name: 'package/back\\slash', data: '6' },
-      { name: 'package', data: '7' },
-      { name: 'package/', data: '8' },
-    ];
-    const wanted = new Set(['x', '/abs', 'y', 's', 'h', 'dev', 'dir', 'dir/', 'ok', '../x', '../../y', 'sp\u00e9cial', 'ctl\x01', 'back\\slash', '', 'abs']);
-    const m = readTarGz(writeTarGz({ ok: 'fine' }, { extraEntries: extra }), wanted);
-    expect([...m.keys()]).toEqual(['ok']);
+
+  describe('strict canonical rejection (differential-harness cases)', () => {
+    const benign = f('package/install.js', 'BENIGN');
+    const evil = f('package/install.js', 'EVIL');
+    const px = (k: string, v: string): Uint8Array => tarEntry({ name: 'P', typeflag: 'x', data: paxRecord(k, v) });
+    it.each<[string, () => Uint8Array[]]>([
+      ['symlink after file', () => [benign, f('package/install.js', '', { typeflag: '2', linkname: 'x' })]],
+      ['hardlink', () => [f('package/a', '', { typeflag: '1', linkname: 'package/install.js' })]],
+      ['char device', () => [f('package/a', '', { typeflag: '3' })]],
+      ['dir after file at same path', () => [benign, f('package/install.js', '', { typeflag: '5' })]],
+      ['absolute path', () => [benign, f('/install.js', 'EVIL')]],
+      ['./package prefix', () => [f('./package/install.js')]],
+      ['./install.js', () => [f('./install.js')]],
+      ['dot segment inside', () => [f('package/./install.js')]],
+      ['dotdot inside', () => [evil, f('package/a/../install.js', 'BENIGN')]],
+      ['dotdot escape', () => [f('package/../x')]],
+      ['double slash', () => [benign, f('package//install.js', 'EVIL')]],
+      ['exact duplicate', () => [evil, benign]],
+      ['pax path with NUL', () => [benign, px('path', 'package/install.js\0junk'), f('package/zzz')]],
+      ['pax path with newline', () => [benign, px('path', 'package/x\ny'), evil]],
+      ['pax linkpath', () => [px('linkpath', 'x'), f('package/a')]],
+      ['pax unknown key', () => [px('weird', 'x'), f('package/a')]],
+      ['malformed pax length', () => [tarEntry({ name: 'P', typeflag: 'x', data: '99 path=package/a\n' }), f('package/zzz')]],
+      ['pax record without newline', () => [tarEntry({ name: 'P', typeflag: 'x', data: '15 path=package/a' }), f('package/zzz')]],
+      ['pax g global header', () => [tarEntry({ name: 'g', typeflag: 'g', data: paxRecord('path', 'package/a') }), benign]],
+      ['pax g global size', () => [tarEntry({ name: 'g', typeflag: 'g', data: paxRecord('size', '512') }), benign]],
+      ['GNU K longlink', () => [tarEntry({ name: 'K', typeflag: 'K', data: 'target\0' }), benign]],
+      ['old GNU N', () => [benign, tarEntry({ name: 'N', typeflag: 'N', data: 'package/install.js\0' }), f('package/zzz')]],
+      ['old X extended', () => [benign, tarEntry({ name: 'P', typeflag: 'X', data: paxRecord('path', 'package/install.js') }), f('package/zzz')]],
+      ['unknown typeflag', () => [benign, f('package/install.js', 'EVIL', { typeflag: 'Z' })]],
+      ['empty L', () => [benign, tarEntry({ name: 'L', typeflag: 'L', data: '' }), evil]],
+      ['L with only NUL', () => [tarEntry({ name: 'L', typeflag: 'L', data: '\0' }), evil]],
+      ['L over 1 MiB', () => [benign, tarEntry({ name: 'L', typeflag: 'L', data: 'package/' + 'a'.repeat(1100000) + '\0' }), evil]],
+      ['meta with no following entry', () => [benign, px('path', 'package/x')]],
+      ['meta followed by symlink', () => [px('path', 'package/x'), f('package/s', '', { typeflag: '2', linkname: 'y' })]],
+      ['dir with non-zero size hides header', () => [benign, f('package/d/', '', { typeflag: '5', declaredSize: 1024, data: evil })]],
+      ['file ending in slash hides header', () => [benign, f('package/d/', '', { data: evil })]],
+      ['linkname on file hides header', () => [benign, f('package/README', '', { linkname: 'x', data: evil })]],
+      ['empty name hides header', () => [benign, f('', '', { data: evil })]],
+      ['GNU magic with prefix bytes', () => [benign, f('q/install.js', 'EVIL', { magic: 'ustar  \0', prefix: 'a' })]],
+      ['v7 empty magic', () => [f('package/a', 'x', { magic: '\0\0\0\0\0\0\0\0' })]],
+      ['case variant', () => [benign, f('package/INSTALL.js', 'EVIL')]],
+      ['trailing dot variant', () => [benign, f('package/install.js.', 'EVIL')]],
+      ['trailing space variant', () => [benign, f('package/install.js ', 'EVIL')]],
+      ['backslash', () => [benign, f('package\\install.js', 'EVIL')]],
+      ['non-ASCII', () => [f('package/sp\u00e9cial')]],
+      ['control char', () => [f('package/ctl\x01')]],
+      ['no path below top segment', () => [f('package')]],
+      ['file and directory collide', () => [f('package/d', 'x'), f('package/d/e', 'y')]],
+      ['dir and file collide', () => [f('package/d/', '', { typeflag: '5' }), f('package/d', 'y')]],
+      ['bad checksum', () => [f('package/a', 'x', { badChecksum: true })]],
+    ])('%s', (_n, mk) => rejects(...mk()));
+
+    it('rejects data after the end blocks, accepts zero padding', () => {
+      const body = f('package/a', 'x');
+      const junk = new Uint8Array(512).fill(1);
+      expect(() => readTarGz(new Uint8Array(gzipSync(concat([body, new Uint8Array(1024), junk]))), W)).toThrow(TarError);
+      expect(() => readTarGz(new Uint8Array(gzipSync(concat([body, new Uint8Array(512), f('package/b')]))), W)).toThrow(TarError);
+      expect(text(readTarGz(new Uint8Array(gzipSync(concat([body, new Uint8Array(4096)]))), W), 'a')).toBe('x');
+    });
+    it('enforces maxEntries', () => {
+      const g = writeTarGz({ a: '1', b: '2', c: '3' });
+      expect(() => readTarGz(g, W, { maxEntryBytes: 99, maxTotalBytes: 1e6, maxEntries: 2 })).toThrow(TarError);
+      expect(readTarGz(g, W, { maxEntryBytes: 99, maxTotalBytes: 1e6, maxEntries: 3 }).size).toBe(2);
+    });
   });
-  it('drops a pax path containing NUL', () => {
-    const m = readTarGz(
-      gz(tarEntry({ name: 'x', typeflag: 'x', data: paxRecord('path', 'package/a\0b') }), tarEntry({ name: 'package/q', data: 'v' })),
-      new Set(['a', 'a\0b', 'q']),
-    );
-    expect(m.size).toBe(0);
-  });
-  it('last duplicate wins; a later non-file entry removes the file', () => {
-    const dup = readTarGz(writeTarGz({}, { extraEntries: [{ name: 'package/a', data: 'one' }, { name: 'package/a', data: 'two' }] }), new Set(['a']));
-    expect(text(dup, 'a')).toBe('two');
-    const sym = readTarGz(
-      writeTarGz({}, { extraEntries: [{ name: 'package/a', data: 'one' }, { name: 'package/a', typeflag: '2', linkname: 'b' }] }),
-      new Set(['a']),
-    );
-    expect(sym.size).toBe(0);
-  });
+
   it('rejects a declared 2 GiB entry before reading it', () => {
-    const gzb = gz(tarEntry({ name: 'package/big', declaredSize: 2 * 1024 ** 3, data: 'x' }));
-    expect(() => readTarGz(gzb, new Set(['big']))).toThrow(TarError);
+    expect(() => readTarGz(gz(tarEntry({ name: 'package/big', declaredSize: 2 * 1024 ** 3, data: 'x' })), new Set(['big']))).toThrow(TarError);
   });
-  it('rejects a GNU base-256 size over the limit', () => {
-    const f = new Uint8Array(12);
-    f[0] = 0x80;
-    f[7] = 0x7f; // huge
-    f[11] = 0xff;
-    expect(() => readTarGz(gz(tarEntry({ name: 'package/big', rawSizeField: f })), new Set(['big']))).toThrow(TarError);
+  it('rejects a GNU base-256 size over the limit, accepts a small one', () => {
+    const big = new Uint8Array(12);
+    big[0] = 0x80;
+    big[7] = 0x7f;
+    big[11] = 0xff;
+    expect(() => readTarGz(gz(tarEntry({ name: 'package/big', rawSizeField: big })), new Set(['big']))).toThrow(TarError);
     const small = new Uint8Array(12);
     small[0] = 0x80;
     small[11] = 3;
-    const m = readTarGz(gz(tarEntry({ name: 'package/s', rawSizeField: small, data: 'abc' })), new Set(['s']));
-    expect(text(m, 's')).toBe('abc');
+    expect(text(readTarGz(gz(tarEntry({ name: 'package/s', rawSizeField: small, data: 'abc' })), new Set(['s'])), 's')).toBe('abc');
   });
   it('enforces maxEntryBytes and maxTotalBytes across wanted and unwanted entries', () => {
     const g = writeTarGz({ a: 'x'.repeat(100), b: 'y'.repeat(100), c: 'z'.repeat(100) });
@@ -152,24 +179,19 @@ describe('readTarGz', () => {
     const g = writeTarGz({ a: 'x'.repeat(5_000_000) });
     expect(() => readTarGz(g, new Set(['a']), { maxEntryBytes: 10_000_000, maxTotalBytes: 1_000_000 })).toThrow(TarError);
   });
-  it('rejects truncated gzip, non-gzip, bad checksum and truncated entry data', () => {
+  it('rejects truncated gzip, non-gzip and truncated entry data', () => {
     const g = writeTarGz({ a: 'x'.repeat(2000) });
     expect(() => readTarGz(g.subarray(0, g.length - 20), new Set(['a']))).toThrow(TarError);
     expect(() => readTarGz(new TextEncoder().encode('not gzip'), new Set(['a']))).toThrow(TarError);
-    expect(() => readTarGz(gz(tarEntry({ name: 'package/a', data: 'x', badChecksum: true })), new Set(['a']))).toThrow(TarError);
     const cut = tarEntry({ name: 'package/a', data: 'x'.repeat(2000) }).subarray(0, 1000);
     expect(() => readTarGz(new Uint8Array(gzipSync(cut)), new Set(['a']))).toThrow(TarError);
   });
   it('rejects a non-octal size field', () => {
-    const f = new TextEncoder().encode('zzzzzzzzzzz\0');
-    expect(() => readTarGz(gz(tarEntry({ name: 'package/a', rawSizeField: f })), new Set(['a']))).toThrow(TarError);
+    const bad = new TextEncoder().encode('zzzzzzzzzzz\0');
+    expect(() => readTarGz(gz(tarEntry({ name: 'package/a', rawSizeField: bad })), new Set(['a']))).toThrow(TarError);
   });
-  it('stops at two zero blocks and accepts missing terminator; empty archive is empty', () => {
-    const body = tarEntry({ name: 'package/a', data: 'x' });
-    const noEnd = new Uint8Array(gzipSync(body));
-    expect(text(readTarGz(noEnd, new Set(['a'])), 'a')).toBe('x');
-    const trailing = new Uint8Array(gzipSync(concat([body, new Uint8Array(1024), tarEntry({ name: 'package/b', data: 'y' })])));
-    expect([...readTarGz(trailing, new Set(['a', 'b'])).keys()]).toEqual(['a']);
-    expect(readTarGz(new Uint8Array(gzipSync(new Uint8Array(0))), new Set(['a'])).size).toBe(0);
+  it('accepts a missing terminator and an empty archive', () => {
+    expect(text(readTarGz(new Uint8Array(gzipSync(f('package/a', 'x'))), W), 'a')).toBe('x');
+    expect(readTarGz(new Uint8Array(gzipSync(new Uint8Array(0))), W).size).toBe(0);
   });
 });

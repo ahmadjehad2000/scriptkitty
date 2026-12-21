@@ -10,6 +10,10 @@ export interface RawEntry {
   /** Raw 12-byte size field (overrides declaredSize), e.g. GNU base-256. */
   rawSizeField?: Uint8Array;
   linkname?: string;
+  /** Raw 8-byte magic+version at offset 257 (default `ustar\0` + `00`). */
+  magic?: string;
+  /** ustar prefix field (offset 345). */
+  prefix?: string;
   /** Write a wrong checksum. */
   badChecksum?: boolean;
 }
@@ -36,8 +40,8 @@ export function tarEntry(e: RawEntry): Uint8Array {
   h.fill(0x20, 148, 156);
   h[156] = (e.typeflag ?? '0').charCodeAt(0);
   if (e.linkname !== undefined) put(h, 157, e.linkname, 100);
-  put(h, 257, 'ustar\0', 6);
-  put(h, 263, '00', 2);
+  put(h, 257, e.magic ?? 'ustar\x0000', 8);
+  if (e.prefix !== undefined) put(h, 345, e.prefix, 155);
   let sum = 0;
   for (const b of h) sum += b;
   if (e.badChecksum === true) sum += 1;

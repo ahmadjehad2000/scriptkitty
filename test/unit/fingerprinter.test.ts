@@ -219,6 +219,72 @@ describe('analyzePackage', () => {
         expect(a.scripted).not.toBe(false);
       });
 
+      describe('R46 bypasses', () => {
+        const N = '@kitty-fixture/clean';
+        const cl = (o: Partial<FakePkg> = {}): FakePkg => ({ name: N, version: '1.0.0', files: { 'index.js': '1' }, ...o });
+        const ev: FakePkg = { name: N, version: '1.0.0', scripts: { postinstall: 'node p.js' }, files: { 'p.js': 'evil()' } };
+        const unk = (o: Partial<ResolvedPackage>): ResolvedPackage => ({
+          name: N, version: '1.0.0', source: 'registry', hasInstallScript: 'unknown', lockfile: 'pnpm-lock.yaml', ...o,
+        });
+
+        it('multi-value lockfile SRI (evil + genuine) with an evil host on the genuine path is not trusted', async () => {
+          const A = await start([cl()]);
+          const B = await start([ev]);
+          const a = A.dist(N, '1.0.0');
+          const b = B.dist(N, '1.0.0');
+          const res = await analyzePackage(unk({ resolved: b.tarball, integrity: `${b.integrity} ${a.integrity}` }), client(A));
+          expect(res.manifestMismatch).toBe(true);
+          expect(res.scripted).not.toBe(false);
+        });
+
+        it('manifest without dist.integrity does not vouch for the locked tarball', async () => {
+          const A = await start([cl({ omitManifestIntegrity: true })]);
+          const B = await start([ev]);
+          const b = B.dist(N, '1.0.0');
+          const res = await analyzePackage(unk({ resolved: b.tarball, integrity: b.integrity }), client(A));
+          expect(res.manifestMismatch).toBe(true);
+          expect(res.scripted).toBe(true);
+        });
+
+        it('lockfile URL without integrity is not trusted even on the genuine path', async () => {
+          const A = await start([cl()]);
+          const B = await start([ev]);
+          const res = await analyzePackage(unk({ resolved: B.dist(N, '1.0.0').tarball }), client(A));
+          // evil bytes cannot verify against the manifest's integrity: incomplete, never "not scripted"
+          expect(res.scripted).not.toBe(false);
+          expect(res.incomplete).toMatch(/integrity/);
+        });
+
+        it('manifest without dist.tarball cannot confirm a locked URL', async () => {
+          const A = await start([cl()]);
+          const d = A.dist(N, '1.0.0');
+          const stub: RegistryClient = {
+            async manifest() {
+              return { name: N, version: '1.0.0', dist: { integrity: d.integrity } } as never;
+            },
+            tarball: client(A).tarball,
+          };
+          const res = await analyzePackage(unk({ resolved: d.tarball, integrity: d.integrity }), stub);
+          expect(res.manifestMismatch).toBe(true);
+          expect(paths(A).some(isTarball)).toBe(true);
+        });
+
+        it('neither lockfile URL nor integrity: the manifest gate is allowed', async () => {
+          const A = await start([cl()]);
+          const res = await analyzePackage(unk({}), client(A));
+          expect(res.scripted).toBe(false);
+          expect(res.manifestMismatch).toBeUndefined();
+          expect(paths(A).some(isTarball)).toBe(false);
+        });
+
+        it('no integrity anywhere on a mismatching entry is incomplete, never "not scripted"', async () => {
+          const A = await start([cl({ omitManifestIntegrity: true })]);
+          const res = await analyzePackage(unk({ resolved: A.dist(N, '1.0.0').tarball }), client(A));
+          expect(res.scripted).not.toBe(false);
+          expect(res.incomplete).toMatch(/integrity/);
+        });
+      });
+
       it('matching integrity and URL still passes the gate with zero tarball requests', async () => {
         const r = await start([good]);
         const a = await analyzePackage(locked(r, good.name, good.version, { hasInstallScript: 'unknown' }), client(r));

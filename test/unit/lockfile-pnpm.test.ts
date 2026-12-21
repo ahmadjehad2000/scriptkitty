@@ -79,7 +79,7 @@ describe('pnpm adapter', () => {
     expect(() => parse("lockfileVersion: '9.0'\npackages: []\n")).toThrow(/"packages"/);
     expect(() => parse("lockfileVersion: '9.0'\nsnapshots: 3\n")).toThrow(/"snapshots"/);
     expect(() => parse("lockfileVersion: '9.0'\nimporters: 3\n")).toThrow(/"importers"/);
-    expect(() => parse("lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      a:\n        version: 5\n")).toThrow(/"a"/);
+    expect(() => parse("lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      '@kitty-fixture/a':\n        version: 5\n")).toThrow(/"@kitty-fixture\/a"/);
   });
 
   it('rejects entries with no resolution or an unusable key', () => {
@@ -140,12 +140,12 @@ describe('pnpm adapter', () => {
   });
 
   it('I5: registry only when the tarball URL has the registry layout for name and version', () => {
-    const t = (u: string) => `lockfileVersion: '9.0'\npackages:\n  lodash@4.17.21:\n    resolution: {integrity: sha512-evil, tarball: ${u}}\n`;
-    expect(parse(t('https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz'))[0]!.source).toBe('registry');
-    expect(parse(t('https://registry.npmjs.org/evil/-/evil-6.6.6.tgz'))[0]!.source).toBe('tarball');
-    expect(parse(t('https://registry.npmjs.org/lodash/-/lodash-9.9.9.tgz'))[0]!.source).toBe('tarball');
-    expect(parse(t('https://registry.npmjs.org/evil/-/lodash-4.17.21.tgz'))[0]!.source).toBe('tarball');
-    expect(parse(t('https://h/dl/x.tgz?/lodash/-/lodash-4.17.21.tgz'))[0]!.source).toBe('tarball');
+    const t = (u: string) => `lockfileVersion: '9.0'\npackages:\n  '@kitty-fixture/l@4.17.21':\n    resolution: {integrity: sha512-evil, tarball: ${u}}\n`;
+    expect(parse(t('https://r/@kitty-fixture/l/-/l-4.17.21.tgz'))[0]!.source).toBe('registry');
+    expect(parse(t('https://r/@kitty-fixture/evil/-/evil-6.6.6.tgz'))[0]!.source).toBe('tarball');
+    expect(parse(t('https://r/@kitty-fixture/l/-/l-9.9.9.tgz'))[0]!.source).toBe('tarball');
+    expect(parse(t('https://r/@kitty-fixture/evil/-/l-4.17.21.tgz'))[0]!.source).toBe('tarball');
+    expect(parse(t('https://h/dl/x.tgz?/@kitty-fixture/l/-/l-4.17.21.tgz'))[0]!.source).toBe('tarball');
     const scoped = `lockfileVersion: '9.0'\npackages:\n  '@kitty-fixture/s@1.0.0':\n    resolution: {integrity: sha512-x, tarball: https://r/@kitty-fixture/s/-/s-1.0.0.tgz}\n`;
     expect(parse(scoped)[0]!.source).toBe('registry');
   });
@@ -157,8 +157,8 @@ describe('pnpm adapter', () => {
   });
 
   it('M1: snapshot keys naming Object.prototype members are not matched', () => {
-    expect(() => parse("lockfileVersion: '9.0'\nsnapshots:\n  constructor@1.0.0: {}\n")).toThrow(/no matching/);
-    expect(() => parse("lockfileVersion: '9.0'\nsnapshots:\n  toString@1.0.0: {}\n")).toThrow(/no matching/);
+    expect(() => parse("lockfileVersion: '9.0'\nsnapshots:\n  constructor: {}\n")).toThrow(/no matching/);
+    expect(() => parse("lockfileVersion: '9.0'\nsnapshots:\n  toString: {}\n")).toThrow(/no matching/);
   });
 
   it('C2/I1: YAML constructs that other parsers read differently are rejected', () => {
@@ -186,7 +186,7 @@ describe('pnpm adapter', () => {
       "lockfileVersion: '9.0'\n~: a\n'': b\n",
       "lockfileVersion: '9.0'\nnull: a\n'': b\n",
       "lockfileVersion: '9.0'\npackages: {}\npackages: {}\n",
-      "lockfileVersion: '9.0'\npackages:\n  a@1.0.0: {}\n  'a@1.0.0': {}\n",
+      `lockfileVersion: '9.0'\npackages:\n  '@kitty-fixture/a@1.0.0': {}\n  "@kitty-fixture/a@1.0.0": {}\n`,
     ];
     for (const d of dups) expect(() => parse(d), d).toThrow(/DUPLICATE_KEY|invalid YAML/);
   });

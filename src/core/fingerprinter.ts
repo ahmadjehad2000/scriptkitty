@@ -132,11 +132,33 @@ function fingerprintTarball(pkg: ResolvedPackage, tgz: Uint8Array, manifest: Man
   };
 }
 
-/** SRI strings are space-separated `algo-digest` tokens; they agree only if some algorithm's digest is equal. */
-function integritiesAgree(a: string, b: string): boolean {
-  const toks = (x: string): string[] => x.split(/\s+/).filter((t) => t !== '');
-  const bt = new Set(toks(b));
-  return toks(a).some((t) => bt.has(t));
+/** algorithm -> digest for an SRI string; undefined when any algorithm has more than one value (or a malformed token). */
+function sriMap(sri: string): Map<string, string> | undefined {
+  const out = new Map<string, string>();
+  for (const t of sri.split(/\s+/).filter((x) => x !== '')) {
+    const dash = t.indexOf('-');
+    if (dash < 1) return undefined;
+    const algo = t.slice(0, dash).toLowerCase();
+    const digest = t.slice(dash + 1).split('?')[0]!;
+    if (digest === '' || out.has(algo)) return undefined;
+    out.set(algo, digest);
+  }
+  return out.size === 0 ? undefined : out;
+}
+
+/** R46: the lockfile SRI and the manifest's agree on every shared algorithm, with at least one shared. */
+function integritiesAgree(lock: string, manifest: string): boolean {
+  const l = sriMap(lock);
+  const m = sriMap(manifest);
+  if (l === undefined || m === undefined) return false;
+  let shared = 0;
+  for (const [algo, digest] of l) {
+    const other = m.get(algo);
+    if (other === undefined) continue;
+    if (other !== digest) return false;
+    shared++;
+  }
+  return shared > 0;
 }
 
 function urlPath(u: string | undefined): string | undefined {
@@ -161,12 +183,17 @@ export async function analyzePackage(pkg: ResolvedPackage, client: RegistryClien
       manifest = await client.manifest(pkg.name, pkg.version);
       // R44: the manifest describes name@version on the registry; it speaks for the locked tarball only if
       // that tarball is the one the manifest advertises. Otherwise the gate is untrusted: fingerprint the locked tarball.
+      // R46: trust the manifest only when it provably describes the locked tarball. A lockfile entry with neither
+      // URL nor integrity is fetched by name@version from the registry the manifest came from, so it is trusted.
       const mi = nonEmpty(manifest.dist?.integrity);
-      const mp = urlPath(manifest.dist?.tarball);
-      const lp = urlPath(lockUrl);
-      forcedMismatch =
-        (lockIntegrity !== undefined && mi !== undefined && !integritiesAgree(lockIntegrity, mi)) ||
-        (lockUrl !== undefined && manifest.dist?.tarball !== undefined && (lp === undefined || mp === undefined || lp !== mp));
+      if (lockUrl === undefined && lockIntegrity === undefined) forcedMismatch = false;
+      else {
+        const mp = urlPath(manifest.dist?.tarball);
+        const lp = urlPath(lockUrl);
+        const integrityOk = lockIntegrity !== undefined && mi !== undefined && integritiesAgree(lockIntegrity, mi);
+        const urlOk = lockUrl === undefined || (lp !== undefined && mp !== undefined && lp === mp);
+        forcedMismatch = !(integrityOk && urlOk);
+      }
       if (!forcedMismatch && !hasScripts(extractInstallScripts(manifest)) && manifest.gypfile !== true) return { pkg, scripted: false };
     } else if (lockUrl === undefined || lockIntegrity === undefined) {
       manifest = await client.manifest(pkg.name, pkg.version);

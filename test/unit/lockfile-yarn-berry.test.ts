@@ -324,45 +324,36 @@ describe('yarn berry adapter', () => {
       const v6 = entry(`${S}x@^1.0.0`, `${S}x@npm:1.0.0`).replace('version: 8', 'version: 6');
       expect(parse(v6)[0]!.source).toBe('registry');
     });
-    // Node-only (R108): this checks the algorithmic complexity of our own parser code, which does not depend on the
-    // runtime. Bun's GC timing on shared CI runners makes a wall-clock growth exponent unreliable, and ci.yml enforces
-    // the same code path on Node.
-    it.skipIf(typeof process.versions.bun === 'string')('linear time on adversarial input (Yarn\'s own isGitUrl and key-split regexes are quadratic)', () => {
-      // Scaling check, not an absolute budget: time sizes n, 4n and 16n (best of 3 after an untimed warm-up) and fit
-      // the exponent k = log(t(16n)/t(n)) / log(16): linear is ~1, quadratic ~2. A single ratio of two timings is too
-      // noisy under Bun's GC; the fit over a 16x span with a 1.5 bound is not. Times are floored at 5ms.
-      const cases: Array<[(n: number) => string, number]> = [
-        [(n) => entry(`${S}x@npm:^1.0.0`, `${S}x@https:${'/'.repeat(n)}x`), 300_000],
-        [(n) => entry(`${S}x@npm:^1.0.0`, `${S}x@git@${'/'.repeat(n)}x`), 300_000],
-        [(n) => entry(`${S}x@npm:^1.0.0${' '.repeat(n)}x`, `${S}x@npm:1.0.0`), 1_500_000],
-        [(n) => entry(`${S}x@npm:${'1 '.repeat(n / 2)}!`, `${S}x@npm:1.0.0`), 300_000],
-        [(n) => `__metadata${' '.repeat(n)}x\n`, 800_000],
-        [(n) => `${'#\n'.repeat(n / 2)}${META}`, 20_000],
+    // Absolute ceiling at a quadratic-catastrophic size (R109). Wall-clock ratio and exponent checks (R108 and before)
+    // failed four times on shared CI runners under both Node and Bun, although the parser is linear: runner noise moves
+    // a ratio of two small timings by far more than the margin between linear and quadratic. So build ONE large input
+    // per case and assert only that it finishes under a generous absolute ceiling. Linear parsing of these inputs takes
+    // well under 2 s locally (typically tens of milliseconds); Yarn's quadratic regexes at this size take minutes. With a
+    // margin of 10x or more on both sides, neither a slow runner (linear side) nor a rounding error in the estimate
+    // (quadratic side) can flip the result. This runs on both Node and Bun: it checks our own parser code.
+    it('linear time on adversarial input (Yarn\'s own isGitUrl and key-split regexes are quadratic)', () => {
+      const CEILING_MS = 10_000;
+      const cases: Array<[string, string]> = [
+        ['https url with many slashes', entry(`${S}x@npm:^1.0.0`, `${S}x@https:${'/'.repeat(1_000_000)}x`)],
+        ['git@ url with many slashes', entry(`${S}x@npm:^1.0.0`, `${S}x@git@${'/'.repeat(1_000_000)}x`)],
+        ['key with long whitespace run', entry(`${S}x@npm:^1.0.0${' '.repeat(1_000_000)}x`, `${S}x@npm:1.0.0`)],
+        ['key with repeated "1 " ranges', entry(`${S}x@npm:${'1 '.repeat(250_000)}!`, `${S}x@npm:1.0.0`)],
+        ['__metadata with long whitespace run', `__metadata${' '.repeat(1_000_000)}x\n`],
+        ['200k comment lines', `${'#\n'.repeat(200_000)}${META}`],
       ];
-      const time = (c: string): number => {
-        let best = Infinity;
-        for (let i = 0; i < 3; i++) {
-          const t = performance.now();
-          try {
-            yarnBerryAdapter.accepts!(c);
-            parse(c);
-          } catch (e) {
-            expect(e).toBeInstanceOf(LockfileError);
-          }
-          best = Math.min(best, performance.now() - t);
+      for (const [name, c] of cases) {
+        const t = performance.now();
+        try {
+          yarnBerryAdapter.accepts!(c);
+          parse(c);
+        } catch (e) {
+          expect(e, name).toBeInstanceOf(LockfileError);
         }
-        return best;
-      };
-      const FLOOR = 5;
-      for (const [make, n] of cases) {
-        const inputs = [n, 4 * n, 16 * n].map(make);
-        time(inputs[0]!); // untimed warm-up (JIT/GC)
-        const [t1, t4, t16] = inputs.map((c) => Math.max(time(c), FLOOR)) as [number, number, number];
-        const k = Math.log(t16 / t1) / Math.log(16);
-        expect(k, `${inputs[0]!.slice(0, 40)}: n=${n} t=${t1.toFixed(1)}/${t4.toFixed(1)}/${t16.toFixed(1)}ms k=${k.toFixed(2)}`).toBeLessThan(1.5);
-        if (process.env.KITTY_SCALING_LOG) process.stderr.write(`k=${k.toFixed(2)} n=${n} t=${t1.toFixed(1)}/${t4.toFixed(1)}/${t16.toFixed(1)} ${JSON.stringify(inputs[0]!.slice(0, 30))}\n`);
+        const ms = performance.now() - t;
+        if (process.env.KITTY_SCALING_LOG) process.stderr.write(`${name}: ${c.length} chars ${ms.toFixed(1)}ms\n`);
+        expect(ms, `${name}: ${c.length} chars took ${ms.toFixed(0)}ms`).toBeLessThan(CEILING_MS);
       }
-    }, 30_000);
+    }, 90_000);
     it('R29: attacker strings in errors are quoted and clipped; no line starts with "::"', () => {
       err(entry(`::error::${'x'.repeat(200)}@npm:^1`, `${S}x@npm:1.0.0`), /entry "::error::x+…"/);
     });

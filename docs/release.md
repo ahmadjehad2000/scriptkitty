@@ -47,7 +47,8 @@ verify need anyway.
 In GitHub, open **Settings → Environments → New environment** and name it `release`:
 
 - **Required reviewers:** the maintainers who approve npm publishes. Turn on **Prevent self-review**, so the person
-  who pushed the tag cannot approve it alone.
+  who pushed the tag cannot approve it alone. With a single maintainer, leave **Prevent self-review** off: it
+  would block the only person who can approve. The approval is then a deliberate second look, not a second person.
 - **Deployment branches and tags:** choose **Selected branches and tags**, and add a rule of type **Tag** with the
   pattern `v*`. Only tag runs can then deploy to the environment.
 - **Secrets:** do not add any. The publish uses no npm token.

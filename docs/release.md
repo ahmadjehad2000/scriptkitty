@@ -54,7 +54,8 @@ In GitHub, open **Settings → Environments → New environment** and name it `r
 
 ### 3. npm trusted publisher
 
-On npmjs.com, open the package **scriptkitty → Settings → Trusted publishing**, and add a GitHub Actions publisher:
+On npmjs.com, open the package **@ahmadjehad2000/scriptkitty → Settings → Trusted publishing**, and add a GitHub
+Actions publisher:
 
 | Field | Value |
 |---|---|
@@ -82,16 +83,17 @@ tarball the workflow built:
 
    ```sh
    gh run download <run-id> --repo ahmadjehad2000/scriptkitty --name release --dir out
-   sha256sum out/scriptkitty-<version>.tgz
+   sha256sum out/ahmadjehad2000-scriptkitty-<version>.tgz
    ```
 
    Compare that digest with the `npm tarball … sha256 …` line in the log of the `build` job's **npm tarball** step.
+   The package is scoped, so `npm pack` names the tarball `ahmadjehad2000-scriptkitty-<version>.tgz`.
 
 5. Log in with `npm login`, using an account with 2FA. Do not create an automation token. Then publish without
    running any script:
 
    ```sh
-   npm publish ./out/scriptkitty-<version>.tgz --access public --ignore-scripts
+   npm publish ./out/ahmadjehad2000-scriptkitty-<version>.tgz --access public --ignore-scripts
    ```
 
    This first version has no npm provenance, because provenance can only be produced in CI. Its GitHub release

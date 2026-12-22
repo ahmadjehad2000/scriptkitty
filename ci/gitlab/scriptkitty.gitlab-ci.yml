@@ -4,7 +4,7 @@
 #     - remote: https://raw.githubusercontent.com/ahmadjehad2000/scriptkitty/<commit-sha>/ci/gitlab/scriptkitty.gitlab-ci.yml
 #   scriptkitty:
 #     variables:
-#       SCRIPTKITTY_VERSION: "0.1.1"
+#       SCRIPTKITTY_VERSION: "0.1.2"
 #       SCRIPTKITTY_SHA256: "<sha256 of scriptkitty-linux-x64 for that version>"
 #
 # Required: SCRIPTKITTY_SHA256. Optional: SCRIPTKITTY_FAIL_ON (a --fail-on list; makes the job blocking),
@@ -28,7 +28,7 @@ scriptkitty:
   image: buildpack-deps:bookworm-scm@sha256:f72a59dae9cb6862c944362ab93ec2d99cda8d2b8dbbabfb4b0b8a2ae832ebae
   variables:
     GIT_DEPTH: "0"
-    SCRIPTKITTY_VERSION: "0.1.1"
+    SCRIPTKITTY_VERSION: "0.1.2"
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $SCRIPTKITTY_FAIL_ON
       allow_failure: false
@@ -52,7 +52,7 @@ scriptkitty:
         exit 2
       fi
       case "$SCRIPTKITTY_VERSION" in
-        "" | *[!0-9A-Za-z.+-]*) echo "scriptkitty: SCRIPTKITTY_VERSION must be a version such as 0.1.1." >&2; exit 2 ;;
+        "" | *[!0-9A-Za-z.+-]*) echo "scriptkitty: SCRIPTKITTY_VERSION must be a version such as 0.1.2." >&2; exit 2 ;;
       esac
       SK_DEEP=""
       case "${SCRIPTKITTY_DEEP:-}" in

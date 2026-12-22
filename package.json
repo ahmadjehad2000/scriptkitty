@@ -1,6 +1,6 @@
 {
-  "name": "scriptkitty",
-  "version": "0.1.1",
+  "name": "@ahmadjehad2000/scriptkitty",
+  "version": "0.1.2",
   "description": "Guards against new or changed npm install scripts by pinning approvals to a content digest.",
   "type": "module",
   "license": "MIT",
@@ -8,11 +8,18 @@
     "type": "git",
     "url": "git+https://github.com/ahmadjehad2000/scriptkitty.git"
   },
+  "homepage": "https://github.com/ahmadjehad2000/scriptkitty#readme",
+  "bugs": {
+    "url": "https://github.com/ahmadjehad2000/scriptkitty/issues"
+  },
   "engines": {
     "node": ">=20"
   },
   "bin": {
     "scriptkitty": "bin/scriptkitty.js"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "files": [
     "bin",

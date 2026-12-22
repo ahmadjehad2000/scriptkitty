@@ -9245,7 +9245,7 @@ function pmTarballUrl(pm, registry, name, version) {
 }
 
 // src/version.ts
-var VERSION = "0.1.1";
+var VERSION = "0.1.2";
 
 // src/core/pins.ts
 var PIN_FILENAME = "scriptkitty.lock.json";

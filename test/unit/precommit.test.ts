@@ -16,6 +16,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 import { startFakeRegistry, type FakePkg, type FakeRegistry } from '../fake-registry/server.js';
 import { npmProject, type Files } from '../helpers/npm-project.js';
+import { VERSION } from '../../src/version.js';
 import { findPinnedBun } from '../helpers/bun-env.js';
 import type { Dep } from '../scenarios.js';
 
@@ -163,7 +164,7 @@ describe('docs/pre-commit.md', () => {
     const npx = [...blocks.matchAll(/\bnpx\b.*/g)].map((m) => m[0]);
     expect(npx).toHaveLength(3);
     for (const line of npx) expect(line, line).toMatch(/^npx --no(-install)? (-- )?scriptkitty /);
-    expect(doc).toContain('npm install --save-dev --save-exact scriptkitty');
+    expect(doc).toContain('npm install --save-dev --save-exact --ignore-scripts @ahmadjehad2000/scriptkitty@' + VERSION);
     expect(doc).not.toMatch(/scriptkitty@(latest|\^|~)/);
   });
 });
@@ -254,12 +255,12 @@ describe('the bundle run on its own (copied alone, no node_modules)', () => {
 
   it.skipIf(process.platform === 'win32')('runs through its own shebang, as pre-commit starts it', () => {
     const out = execFileSync(join(root, BUNDLE), ['--version'], { encoding: 'utf8', env: { PATH: process.env['PATH'] ?? '' } });
-    expect(out).toBe('0.1.1\n');
+    expect(out).toBe('0.1.2\n');
   });
 
   it('prints the version', async () => {
     const res = await runBundle(['--version'], newDir('v'), newDir('cache'));
-    expect(res).toMatchObject({ code: 0, out: '0.1.1\n' });
+    expect(res).toMatchObject({ code: 0, out: '0.1.2\n' });
   });
 
   it('exits 0 on a clean lockfile (the hook arguments, offline, cold cache)', async () => {

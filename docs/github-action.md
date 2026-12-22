@@ -8,7 +8,8 @@ Neither stage installs packages or runs package code. scriptkitty reads lockfile
 tarballs to fingerprint their install scripts.
 
 > **Released on GitHub.** Pin the Action to the full commit SHA of a release tag. The npm package is not published
-> yet, so the recipes below use the Action and the release binaries only.
+> yet (it will be published as `@ahmadjehad2000/scriptkitty`), so the recipes below use the Action and the release
+> binaries only.
 
 ## Quick start
 
@@ -105,13 +106,13 @@ deliberately not a valid SHA, so a workflow you forgot to edit fails instead of 
 find the SHA of a release (an annotated tag peels to its commit with `^{}`):
 
 ```sh
-git ls-remote https://github.com/ahmadjehad2000/scriptkitty 'refs/tags/v0.1.1^{}' 'refs/tags/v0.1.0'
+git ls-remote https://github.com/ahmadjehad2000/scriptkitty 'refs/tags/v0.1.2^{}' 'refs/tags/v0.1.2'
 ```
 
 Use the `^{}` line if there is one, otherwise the plain tag line:
 
 ```yaml
-uses: ahmadjehad2000/scriptkitty/action@<40-hex commit sha> # v0.1.1
+uses: ahmadjehad2000/scriptkitty/action@<40-hex commit sha> # v0.1.2
 ```
 
 ## Recipes
@@ -147,7 +148,7 @@ jobs:
           persist-credentials: false
       # Before any install step: scriptkitty reads lockfiles and git only, and an install could change what it reads.
       - id: sk
-        uses: ahmadjehad2000/scriptkitty/action@<pin-a-release-sha> # v0.1.1
+        uses: ahmadjehad2000/scriptkitty/action@<pin-a-release-sha> # v0.1.2
         with:
           mode: analyze
       - if: always() && steps.sk.outputs.findings != '' && github.event.pull_request.head.repo.full_name == github.repository
@@ -201,7 +202,7 @@ jobs:
           persist-credentials: false
       # Verifies the pull request still has this head (otherwise skips), runs `check --base <PR base sha>`,
       # upserts the comment and posts the status.
-      - uses: ahmadjehad2000/scriptkitty/action@<pin-a-release-sha> # v0.1.1
+      - uses: ahmadjehad2000/scriptkitty/action@<pin-a-release-sha> # v0.1.2
         with:
           mode: comment
           fail-on: changed,new,unverifiable

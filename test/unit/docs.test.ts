@@ -7,6 +7,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { VERSION } from '../../src/version.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const read = (rel: string): string => readFileSync(join(root, rel), 'utf8');
@@ -76,7 +77,12 @@ describe('README', () => {
   it('offers no install command for the unpublished package, and says so', () => {
     expect(prose(readme)).not.toMatch(/\b(npm|pnpm|yarn|bun) (i|install|add)\b[^\n]*\bscriptkitty\b/);
     expect(readme).not.toMatch(/\bnpx (--yes )?scriptkitty\b/);
+    // nor the scoped name it will be published under: no npx, no deno npm: specifier, no version-pinned spec
+    expect(readme).not.toMatch(/\b(npm|pnpm|yarn|bun) (i|install|add)\b[^\n]*@ahmadjehad2000\/scriptkitty/);
+    expect(readme).not.toMatch(/\bnpx\b[^\n]*@ahmadjehad2000\/scriptkitty/);
+    expect(readme).not.toMatch(/npm:@ahmadjehad2000\/scriptkitty|@ahmadjehad2000\/scriptkitty@/);
     expect(readme).toMatch(/not published yet/i);
+    expect(readme).toContain('will be published as `@ahmadjehad2000/scriptkitty`');
   });
 
   it('embeds the demo GIF, which exists and stays small', () => {
@@ -84,6 +90,31 @@ describe('README', () => {
     const size = statSync(join(root, 'demo', 'scriptkitty.gif')).size;
     expect(size).toBeGreaterThan(10_000);
     expect(size).toBeLessThan(2 * 1024 * 1024);
+  });
+});
+
+describe('docs/runtimes.md', () => {
+  const doc = read('docs/runtimes.md');
+  const pkg = JSON.parse(read('package.json')) as { name: string; bin: Record<string, string> };
+
+  it('names the published (scoped) package, pinned to this version, and runs its unchanged scriptkitty command', () => {
+    expect(pkg.name).toBe('@ahmadjehad2000/scriptkitty');
+    expect(Object.keys(pkg.bin)).toEqual(['scriptkitty']);
+    expect(doc).toContain('will be published as `@ahmadjehad2000/scriptkitty`');
+    expect(doc).toContain(`npm install --save-dev --save-exact --ignore-scripts @ahmadjehad2000/scriptkitty@${VERSION}\nnpx --no -- scriptkitty check\n`);
+    expect(doc).toContain(`npx --yes @ahmadjehad2000/scriptkitty@${VERSION} check`);
+    expect(doc).toContain(`bun add --dev --exact @ahmadjehad2000/scriptkitty@${VERSION}\n`);
+    expect(doc).toContain('node_modules/@ahmadjehad2000/scriptkitty/bin/scriptkitty.js');
+    // Deno: the explicit <package>@<version>/<bin> form, with every least-privilege flag
+    expect(doc).toContain(
+      'deno run --no-config --no-prompt \\\n' +
+        '  --allow-read --allow-env --allow-sys=homedir --allow-run=git --allow-net=registry.npmjs.org \\\n' +
+        `  npm:@ahmadjehad2000/scriptkitty@${VERSION}/scriptkitty check\n`,
+    );
+    // never the unscoped name npm refused, never a floating version
+    expect(doc).not.toMatch(/(npm:|install[^\n]*\s|add[^\n]*\s|npx[^\n]*\s)scriptkitty@/);
+    expect(doc).not.toMatch(/@ahmadjehad2000\/scriptkitty@(latest|\^|~)/);
+    for (const m of doc.matchAll(/@ahmadjehad2000\/scriptkitty@([^\s/]+)/g)) expect(m[1]).toBe(VERSION);
   });
 });
 

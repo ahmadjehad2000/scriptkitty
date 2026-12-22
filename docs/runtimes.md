@@ -4,9 +4,10 @@ scriptkitty runs on Node.js 20 or newer, on Bun 1.x and on Deno 2.x, and as a st
 them. Every way runs the same CLI with the same arguments and exit codes. Whichever you use, run scriptkitty
 **before** any install: it reads the lockfile and the registry, and it never installs packages or runs their code.
 
-> **The npm package is not published yet.** The release binaries are on GitHub Releases, so the download commands
-> below work. The `npm`/`npx`-style commands work only after the npm package is published. Until then, use a binary
-> or run from source as the [README](../README.md#quickstart) shows.
+> **The npm package is not published yet.** It will be published as `@ahmadjehad2000/scriptkitty`; the command it
+> installs is still `scriptkitty`. The release binaries are on GitHub Releases, so the download commands below work.
+> The `npm`/`npx`/`bun`/`deno` commands that fetch the package work only after it is published. Until then, use a
+> binary or run from source as the [README](../README.md#quickstart) shows.
 
 | Way | Needs | Use it for |
 |---|---|---|
@@ -28,11 +29,19 @@ install first, so the pull request would pick its checker: use the [Action](gith
 [GitLab template](gitlab.md) or a [verified binary](#verifying-a-binary).
 
 ```sh
-npm install --save-dev --save-exact scriptkitty
+npm install --save-dev --save-exact --ignore-scripts @ahmadjehad2000/scriptkitty@0.1.2
 npx --no -- scriptkitty check
 ```
 
-`npx --no` runs the installed copy and never downloads one.
+The package is scoped, but its command is `scriptkitty`. `npx --no` runs the installed copy and never downloads one.
+
+For a one-off run without installing, pin the exact version:
+
+```sh
+npx --yes @ahmadjehad2000/scriptkitty@0.1.2 check
+```
+
+Never leave the version out: a floating `npx` downloads and runs whatever version is latest.
 
 ## Bun
 
@@ -41,8 +50,8 @@ script, so in a checkout you are reviewing, plain `bun`, `bun run` or `bunx` wou
 before scriptkitty starts. Turn both off:
 
 ```sh
-bun add --dev --exact scriptkitty
-bun --no-env-file --config=/dev/null node_modules/scriptkitty/bin/scriptkitty.js check
+bun add --dev --exact @ahmadjehad2000/scriptkitty@0.1.2
+bun --no-env-file --config=/dev/null node_modules/@ahmadjehad2000/scriptkitty/bin/scriptkitty.js check
 ```
 
 `--config=/dev/null` replaces the checkout's `bunfig.toml` with an empty configuration. On Windows, point
@@ -56,12 +65,14 @@ Deno runs scriptkitty from npm with only the permissions it needs. Never use `-A
 ```sh
 deno run --no-config --no-prompt \
   --allow-read --allow-env --allow-sys=homedir --allow-run=git --allow-net=registry.npmjs.org \
-  npm:scriptkitty@0.1.1 check
+  npm:@ahmadjehad2000/scriptkitty@0.1.2/scriptkitty check
 ```
+
+The `/scriptkitty` after the version names the package's command explicitly (`npm:<package>@<version>/<command>`).
 
 | Flag | Why scriptkitty needs it | Without it |
 |---|---|---|
-| `--no-config` | Deno ignores the checkout's `deno.json`, `deno.lock` and project `.npmrc`. Without it, the checkout's `.npmrc` decides which registry Deno downloads scriptkitty itself from, and a checkout `deno.json` with `"nodeModulesDir": "manual"` makes `deno run npm:scriptkitty` run the checkout's `node_modules` copy: code the pull request controls (verified with Deno 2.9.9). It does not change what scriptkitty reads: scriptkitty still reads the project's `.npmrc` itself. | Deno takes its own settings, and possibly scriptkitty itself, from the checkout. |
+| `--no-config` | Deno ignores the checkout's `deno.json`, `deno.lock` and project `.npmrc`. Without it, the checkout's `.npmrc` decides which registry Deno downloads scriptkitty itself from, and a checkout `deno.json` with `"nodeModulesDir": "manual"` makes `deno run npm:@ahmadjehad2000/scriptkitty` run the checkout's `node_modules` copy: code the pull request controls (verified with Deno 2.9.9). It does not change what scriptkitty reads: scriptkitty still reads the project's `.npmrc` itself. | Deno takes its own settings, and possibly scriptkitty itself, from the checkout. |
 | `--no-prompt` | A missing permission fails at once instead of asking. | Deno asks on a terminal. |
 | `--allow-read` | Lockfiles, `package.json`, `.npmrc`, approvals, `~/.npmrc`, the cache. | Exit 2: "cannot read the user npm config". |
 | `--allow-env` | `.npmrc` names the variables that hold registry tokens, and the npm, Yarn and Bun environment settings change the registry. | Exit 1, Deno's `NotCapable` error. |
@@ -105,7 +116,7 @@ SHA-256.
 Verify a binary before you run it. You need the [GitHub CLI](https://cli.github.com/):
 
 ```sh
-v=0.1.1
+v=0.1.2
 gh release download "v$v" --repo ahmadjehad2000/scriptkitty --pattern scriptkitty-linux-x64 --pattern SHA256SUMS
 gh attestation verify scriptkitty-linux-x64 --repo ahmadjehad2000/scriptkitty \
   --signer-workflow ahmadjehad2000/scriptkitty/.github/workflows/release.yml --source-ref "refs/tags/v$v"

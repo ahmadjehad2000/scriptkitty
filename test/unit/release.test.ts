@@ -18,7 +18,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const read = (rel: string): string => readFileSync(join(root, rel), 'utf8');
 const pkg = JSON.parse(read('package.json')) as { scripts: Record<string, string>; repository?: { type: string; url: string } };
 
-type Step = { name?: string; uses?: string; run?: string; with?: Record<string, unknown>; env?: Record<string, string> };
+type Step = { id?: string; name?: string; uses?: string; run?: string; with?: Record<string, unknown>; env?: Record<string, string> };
 type Job = {
   permissions?: Record<string, string>;
   needs?: string | string[];
@@ -177,7 +177,18 @@ describe('release.yml', () => {
     for (const t of TARGETS) expect(r).toMatch(new RegExp(`(^|\\s)${t}:bun-`));
     expect(r).toContain('out/scriptkitty-linux-x64 --version');
     expect(r).toContain(`sha256sum ${BINARIES.join(' ')} > SHA256SUMS`);
-    expect(r).toContain('npm pack --ignore-scripts');
+    expect(r).toContain('npm pack --json --ignore-scripts --pack-destination out');
+  });
+
+  it('build: the npm tarball name comes from npm pack --json, never a hard-coded name (a scoped package packs to <scope>-<name>-<version>.tgz)', () => {
+    const step = build!.steps.find((s) => s.id === 'pack');
+    expect(step?.name).toBe('npm tarball');
+    const r = step!.run!;
+    expect(r).toContain('npm pack --json --ignore-scripts --pack-destination out > "$RUNNER_TEMP/pack.json"');
+    expect(r).toContain('r[0].filename');
+    expect(r).not.toMatch(/scriptkitty-\$\(|\.tgz"/);
+    expect(r).toContain('test -f "out/$f"');
+    expect(r).toContain('echo "tarball=$f" >> "$GITHUB_OUTPUT"');
   });
 
   it('attest: every binary and SHA256SUMS get a build provenance attestation', () => {

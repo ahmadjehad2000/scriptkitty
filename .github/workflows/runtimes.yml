@@ -113,7 +113,7 @@ jobs:
       # The permissions of docs/runtimes.md: read files, read env (.npmrc names the token variables), the home
       # directory path (cache), spawn git only, the registry host only. No write: check writes nothing but its cache,
       # which it skips when it cannot write, so the report goes to stdout. docs/runtimes.md adds --no-config for
-      # npm:scriptkitty in a checkout; this run is the repository's own build, whose `yaml` import Deno resolves
+      # npm:@ahmadjehad2000/scriptkitty in a checkout; this run is the repository's own build, whose `yaml` import Deno resolves
       # through the repository's package.json and node_modules.
       - name: CLI on Deno (least privilege) reports what Node reports
         run: |

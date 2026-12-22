@@ -101,8 +101,16 @@ jobs:
         id: pack
         run: |
           set -euo pipefail
-          npm pack --ignore-scripts --pack-destination out
-          f="scriptkitty-$(node -p 'require("./package.json").version').tgz"
+          # The file name comes from npm itself: a scoped package packs to <scope>-<name>-<version>.tgz.
+          npm pack --json --ignore-scripts --pack-destination out > "$RUNNER_TEMP/pack.json"
+          f="$(node -e '
+            const r = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+            const pkg = require("./package.json");
+            if (!Array.isArray(r) || r.length !== 1 || r[0].name !== pkg.name || r[0].version !== pkg.version) process.exit(1);
+            const f = r[0].filename;
+            if (typeof f !== "string" || !/^[A-Za-z0-9._-]+\.tgz$/.test(f)) process.exit(1);
+            console.log(f);
+          ' "$RUNNER_TEMP/pack.json")"
           test -f "out/$f"
           echo "tarball=$f" >> "$GITHUB_OUTPUT"
           sum="$(sha256sum "out/$f" | cut -d ' ' -f 1)"

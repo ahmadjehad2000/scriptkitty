@@ -67,7 +67,7 @@ All seven finding kinds, the options and the output formats are in [docs/usage.m
 
 ## Quickstart
 
-> ⚠️ **The npm package is not published yet.** Release binaries are on [GitHub Releases](https://github.com/ahmadjehad2000/scriptkitty/releases). Or run it from source:
+> ⚠️ **The npm package is not published yet.** It will be published as `@ahmadjehad2000/scriptkitty`; the command stays `scriptkitty`. Release binaries are on [GitHub Releases](https://github.com/ahmadjehad2000/scriptkitty/releases). Or run it from source:
 
 ```bash
 git clone https://github.com/ahmadjehad2000/scriptkitty && cd scriptkitty
@@ -152,7 +152,7 @@ Run it **before** any install step.
 ## Status
 
 Released on GitHub (binaries, `SHA256SUMS`, attestations): all six package managers, the GitHub Action, the GitLab template, the pre-commit hook, SARIF and Code Quality output, standalone binaries and the release workflow.
-Next is the npm package with provenance; it is not published yet. See [docs/release.md](docs/release.md).
+Next is the npm package with provenance; it is not published yet, and will be published as `@ahmadjehad2000/scriptkitty`. See [docs/release.md](docs/release.md).
 
 ---
 

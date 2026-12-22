@@ -2,7 +2,7 @@ name: dogfood
 
 # scriptkitty on its own lockfile. Every package in package-lock.json that runs install scripts must be pinned in
 # scriptkitty.lock.json with the same install-time code (check --fail-on any: pending, new, changed, unverifiable or
-# incomplete all fail), and the runtime dependencies (what `npm install scriptkitty` brings) must run none at all.
+# incomplete all fail), and the runtime dependencies (what `npm install @ahmadjehad2000/scriptkitty` brings) must run none at all.
 on:
   push:
   pull_request:

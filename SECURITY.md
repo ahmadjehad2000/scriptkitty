@@ -31,7 +31,7 @@ In scope:
   the runner's egress to your registries.
 - **`scriptkitty.lock.json` is the trust anchor.** A pull request that edits it can approve its own install
   scripts. Require a code owner review for it. A pin file with a duplicate key is refused.
-- The [README threat model](README.md#threat_model) lists what scriptkitty does not catch.
+- The [threat model](docs/threat-model.md) lists what scriptkitty does not catch.
 
 ## Verifying releases
 

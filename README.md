@@ -4,22 +4,34 @@
 
 **Your allowlist trusts the name. scriptkitty checks the code.**
 
-A lockfile-only drift guard for install scripts.<br>
-It never installs anything and never runs package code.
+Catch a hijacked dependency the moment its install script changes, before `npm install` runs it.
 
-`npm` · `pnpm` · `Yarn 1` · `Yarn Berry` · `Bun` · `Deno` &nbsp;—&nbsp; MIT · one runtime dependency
+[![ci](https://github.com/ahmadjehad2000/scriptkitty/actions/workflows/ci.yml/badge.svg)](https://github.com/ahmadjehad2000/scriptkitty/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/@ahmadjehad2000/scriptkitty)](https://www.npmjs.com/package/@ahmadjehad2000/scriptkitty)
+[![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+npm · pnpm · Yarn 1 · Yarn Berry · Bun · Deno
 
 </div>
 
----
+<p align="center">
+  <img src="demo/scriptkitty.gif" width="840" alt="scriptkitty check is clean; after a bump of @kitty-fixture/fluffy from 1.0.0 to 1.0.1, which gains postinstall: node setup.js, scriptkitty check --base main reports HIGH CHANGED_APPROVED, and explain shows the script and the digest of setup.js">
+</p>
 
-## The gap
+## Try it
 
-npm 12 and pnpm finally block dependency install scripts by default. 🎉
-But an approval names a package, at most a version: `"esbuild": true`, or `"esbuild@0.25.1": true`.
-It never says what the code is.
+```bash
+npx --yes @ahmadjehad2000/scriptkitty@0.1.2 check --base origin/main
+```
 
-So when a package you already approved gets hijacked and ships this in a patch release:
+It reads your lockfile, never installs anything and never runs package code.
+
+## The problem
+
+npm 12 and pnpm now block install scripts unless you approve them. But an approval is a name, at best a version:
+`"esbuild": true`. Nothing in it says *what the script does*.
+
+So when a package you trust is hijacked and a patch release adds this:
 
 ```diff
   "scripts": {
@@ -28,133 +40,87 @@ So when a package you already approved gets hijacked and ships this in a patch r
   }
 ```
 
-…a name-only approval runs it. A version-pinned one asks you again, and all your review shows is a version string,
-`@1.0.0` → `@1.0.1`.
+a name-only approval runs it, and a version-pinned one shows you `1.0.0 → 1.0.1` and nothing else.
+That is how Shai-Hulud 2.0 spread, and the payload was in `setup_bun.js`, not the script line. [More →](docs/why.md)
 
-That's the Shai-Hulud 2.0 playbook: backdoor a **legitimate** package, add a preinstall script, bump the patch
-version. The real payload lived in the file the script launched, not in the script line.
-[Sources and how other tools compare →](docs/why.md)
+## What scriptkitty does
 
-## The fix
+It pins each approval to a SHA-256 of the install scripts **and the files they launch**, read from the
+integrity-checked tarball. Change one byte of `setup_bun.js` and the pin breaks. Bump a version without touching
+install code and nothing happens.
 
-scriptkitty pins every approval to a **SHA-256 of the install scripts *and* the files they launch**, read from the integrity-verified tarball.
-
-Change one byte of `setup_bun.js` and the approval is void. A version bump with identical install code passes silently.
-
-```text
-🐱 412 deps · 6 run install scripts · 1 changed since approval (@kitty-fixture/hairball 1.0.0→1.0.1) · 0 new · 0 unverifiable
-```
-
-One line when all is well, loud when it isn't:
-
-<p align="center">
-  <img src="demo/scriptkitty.gif" width="840" alt="scriptkitty check is clean; after a bump of @kitty-fixture/fluffy from 1.0.0 to 1.0.1, which gains postinstall: node setup.js, scriptkitty check --base main reports HIGH CHANGED_APPROVED, and explain shows the script and the digest of setup.js">
-</p>
-
-<sub>A real run against a local fake registry, with synthetic packages. Nothing is installed. Reproduce it with [`demo/`](demo/demo.tape).</sub>
-
-## What it flags on every PR
+On every pull request it reports:
 
 | Finding | Meaning |
 |---|---|
-| `CHANGED_APPROVED` | An approved package's install-time code changed |
+| `CHANGED_APPROVED` | Install code of an approved package changed |
 | `NEW_SCRIPTED` | A new dependency brings an install script |
-| `UNVERIFIABLE` | git / tarball / file / patched source, or a fetch scriptkitty can't vouch for |
-| `PENDING` | Scripted package that nobody has reviewed yet |
+| `UNVERIFIABLE` | A git, tarball or file source, or bytes scriptkitty can't verify |
+| `PENDING` | A scripted package nobody has reviewed yet |
 
-It is **report-only by default**. Failing the build is opt-in with `--fail-on`.
-All seven finding kinds, the options and the output formats are in [docs/usage.md](docs/usage.md).
+Healthy runs are one line:
 
-## Quickstart
-
-In your project, with Node.js 20+:
-
-```bash
-npx --yes @ahmadjehad2000/scriptkitty@0.1.2 check --base origin/main
+```text
+🐱 412 deps · 6 run install scripts · 0 changed since approval · 0 new · 0 unverifiable
 ```
 
-Or pin it as a dev dependency. The command is `scriptkitty`:
+Report-only by default. Add `--fail-on` to block the merge. Exit codes: `0` ok · `1` policy failure · `2` usage error · `3` incomplete analysis under `--fail-on`.
+
+## Set it up
+
+Pin it as a dev dependency (the command is `scriptkitty`):
 
 ```bash
 npm install --save-dev --save-exact --ignore-scripts @ahmadjehad2000/scriptkitty@0.1.2
-npx --no -- scriptkitty init        # adopt your existing approvals as pins
+npx --no -- scriptkitty init        # turn your existing approvals into pins
 npx --no -- scriptkitty check --base origin/main --fail-on
 npx --no -- scriptkitty approve @kitty-fixture/hairball --note "reviewed setup.js"
 ```
 
-No Node.js? Download a binary from [GitHub Releases](https://github.com/ahmadjehad2000/scriptkitty/releases) and [verify it](docs/runtimes.md#verifying-a-binary). Bun and Deno are in [docs/runtimes.md](docs/runtimes.md).
+Pins live in `scriptkitty.lock.json`. Put it under CODEOWNERS. Always pass `--base`.
 
-It finds `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock` and `deno.lock` by itself. `init` imports
-each package manager's own approvals ([which ones](docs/usage.md#package-managers)).
-
-Pins live in one reviewable file, `scriptkitty.lock.json`. Guard it with CODEOWNERS.
-Always pass `--base`. Without it, only pinned packages are checked for changes ([why](#threat_model)).
-
-Other commands: `revoke`, `explain <pkg>` (shows the scripts, the launched files, and the digest vs the pin) and `--format json|sarif|gitlab`.
-
-**Exit codes:** `0` ok · `1` policy failure · `2` usage/config error · `3` analysis incomplete under `--fail-on`
+No Node.js? Grab an [attested binary](https://github.com/ahmadjehad2000/scriptkitty/releases) ([verify it](docs/runtimes.md#verifying-a-binary)). Bun and Deno: [docs/runtimes.md](docs/runtimes.md). All commands and formats (JSON, SARIF, GitLab): [docs/usage.md](docs/usage.md).
 
 ## In CI
 
-- **GitHub:** a fork-safe [two-stage Action](docs/github-action.md). Require the `scriptkitty` status it posts.
-- **GitLab:** an includable [CI template](docs/gitlab.md) with a Code Quality report.
+- **GitHub Actions:** a [fork-safe two-stage Action](docs/github-action.md). Require the `scriptkitty` status.
+- **GitLab CI:** an [includable template](docs/gitlab.md) with a Code Quality report.
 - **Locally:** a [pre-commit hook](docs/pre-commit.md), plus husky and lefthook snippets.
-- **Runtimes:** Node.js 20+, Bun, Deno with least privilege, or a standalone binary. See [docs/runtimes.md](docs/runtimes.md).
 
-Run it **before** any install step.
+Run it before any install step.
 
-## Built paranoid
+## Why trust it
 
-- **Lockfiles are hostile input.** Every parser is strict and linear-time, and is differential-tested against the real package manager: Yarn 1.22, Yarn 4.19 and Bun 1.4 run in the test suite. When the two disagree, scriptkitty refuses instead of guessing.
-- **It verifies what actually gets installed.** It checks the registry your package manager really uses and the lockfile integrity, and flags committed caches and redirected stores.
-- **Minimal footprint.** One runtime dependency (`yaml`), no CLI framework, and a hand-written tar reader fuzzed against node-tar.
+- **Lockfiles are treated as hostile.** Every parser is strict, linear-time and differential-tested against the real package manager. When they disagree, scriptkitty refuses instead of guessing.
+- **It checks what actually gets installed:** the registry your package manager really uses, the lockfile integrity, and the URLs npm would really fetch.
+- **Small.** One runtime dependency (`yaml`). Releases ship with SHA-256 sums and build provenance attestations.
 
 ## THREAT_MODEL
 
 **It catches**
 
-> Changed or new install-time code is detected against a **pin** in `scriptkitty.lock.json` or against a **base** (`--base <ref>`, which every CI integration passes). Without either, only pinned digests are enforced. A package that only your package manager approves is then just info, and a new scripted dependency is just `PENDING`, so `--fail-on` still exits 0.
+> Changes are detected against a **pin** in `scriptkitty.lock.json` or against a **base** (`--base <ref>`, which every CI integration passes). Without either, only pinned digests are enforced. A new scripted dependency is then just `PENDING`, so `--fail-on` still exits 0.
 
-- A pinned package whose scripts or launched files changed, on every run.
-- With `--base`: a new scripted dependency (even one your package manager's allowlist already names), or a package that your package manager approves whose install code differs from the base's.
-- Tarballs that don't match the lockfile integrity. Those come out `INCOMPLETE` with a loud `error:` line, never trusted. An integrity counts only if every token in it is a plain lower-case `sha512`, `sha384`, `sha256` or `sha1` digest, at most one per algorithm, and every one of them must match. Anything else (another algorithm such as `sha224`, `?options`, an upper-case name, two digests for one algorithm) makes the entry `UNVERIFIABLE`, because the package manager may check a digest scriptkitty does not. So does an integrity without a `sha512` digest on an entry whose tarball URL the lockfile does not record (npm without `resolved`, and pnpm, Bun and Deno entries fetched from the configured registry), and no pin can change that. npm merges a stronger digest from that registry into such an integrity and checks that one, so pinning the weak integrity would bind nothing. For pnpm, Bun and Deno the rule is a precaution; Yarn 1 always records `resolved`, so it is not affected. The remedies are a version published with a `sha512` integrity, or a lockfile that records the tarball URL (npm: drop `omit-lockfile-registry-resolved`). Very old sha1-only packages come out `UNVERIFIABLE` that way.
-- npm lockfile URLs npm would not fetch from the registry. npm installs a registry-shaped `resolved` on a git host (bitbucket.org, github.com `/tree/<ref>/…`, git.sr.ht, gist.github.com) as a git dependency and skips the integrity check, so scriptkitty reads it as git, like npm does. Any other `resolved` outside the registry npm is configured with (registry.npmjs.org, the configured registry for the package, or scriptkitty's `--registry`) is an `UNVERIFIABLE` tarball, and so is every npm lockfile URL when scriptkitty cannot read which registry npm rewrites it to (an `.npmrc` it cannot parse). Under `--base`, the base's npm config decides which registry counts, so a PR cannot add its own host. Likewise a pnpm `tarball` URL that pnpm fetches as a git-hosted package (and prepares by running its scripts) is never a registry entry.
-- git, tarball, file and patched sources. They are `UNVERIFIABLE` until you pin the exact commit or integrity. An entry that cannot be pinned, such as the weak-integrity entries above, stays `UNVERIFIABLE`.
-- Scripts too complex to map to the files they launch (`opaque`). These are flagged as "launched files unknown" and pinned to the whole tarball. They are never passed silently.
-- With `--base`: committed caches, `node_modules` and Yarn unplugged files that the PR adds, changes or removes. These checks are drift-only: what the base already had is trusted. npm is exempt, because `npm ci` deletes `node_modules`.
-- With `--base`: a PR that approves its own scripts in the package manager's allowlist. Only the base's approvals count.
+- A pinned package whose scripts or launched files changed.
+- With `--base`: a new scripted dependency, even one your package manager's allowlist already names.
+- With `--base`: committed caches, `node_modules` and unplugged files the PR changes, and a PR that approves its own scripts.
+- Tarballs that don't match the lockfile, integrity values the package manager could read differently, and lockfile URLs npm would fetch from somewhere else. All `UNVERIFIABLE` or `INCOMPLETE`, never trusted.
 
 **It does *not* catch**
 
-- Code loaded *by* the launched file (`require('./lib/x')`) is not hashed. Neither is runtime code, or bundler and test plugins. This is not malware analysis.
-- Install-time code the lockfile and the registry manifest don't mention, in an entry the base already had. npm's `hasInstallScript: false` and a manifest without scripts are trusted there, so a tarball whose own `package.json` disagrees slips through. With `--base`, entries the PR adds or changes are always downloaded. `--deep` downloads every tarball and closes this gap (Action input `deep`, GitLab `SCRIPTKITTY_DEEP`).
-- Compromises that already existed when you ran `init`, because it inherits trust from your current approvals.
-- Install steps that run *before* scriptkitty in your pipeline, and installs that are not frozen. Use `npm ci`, `--frozen-lockfile` or `--immutable`. Otherwise the package manager may re-resolve past the lockfile.
-- A PR that edits both the lockfile **and** `scriptkitty.lock.json`. Use CODEOWNERS on the pin file. The PR comment, the MR note and the `scriptkitty` status say when the pin file changed, and a pin file with a duplicate key is refused.
-- Your own project's and workspace members' lifecycle scripts (`postinstall` in your `package.json`). They are your code, in the PR diff.
-- Yarn Berry's `yarnPath` release and plugins: vendored `.cjs` files that every `yarn` command runs. A PR can swap them. Put `.yarn/releases` and `.yarn/plugins` under CODEOWNERS.
-- Lockfiles outside the root. Only the root's lockfiles are read, so a nested project installed by a later CI step passes. With `--base`, the CLI notes tracked lockfiles it skipped; run it once per project (`working-directory`).
-
-**Trusting the result**
-
-- **GitHub:** for fork PRs, only the stage 2 `scriptkitty` status is trustworthy. Stage 1 runs the PR's own copy of the workflow. [Why](docs/github-action.md#why-two-stages)
-- **GitLab:** an MR pipeline runs the MR's own `.gitlab-ci.yml`, so the job result is not a tamper-proof gate. Enforce it with a pipeline execution policy. [Details](docs/gitlab.md#trust-model)
-- **Bun and Deno:** they read config from the checkout at startup. The release binaries are built with all config autoloading off. Run Bun with `--no-env-file --config=/dev/null` and Deno with `--no-config`. [Details](docs/runtimes.md)
+- Code loaded *by* the launched file (`require('./lib/x')`), runtime code, or bundler plugins. It is not malware analysis.
+- Compromises that already existed when you ran `init`.
+- Install steps that run before scriptkitty, or installs that aren't frozen (`npm ci`, `--frozen-lockfile`).
+- A PR that edits the lockfile and `scriptkitty.lock.json` together. That's what CODEOWNERS is for.
 
 **Network use**
 
-- It fetches package manifests from the registry your config names, and tarballs from the lockfile's URL (or the manifest's `dist.tarball` when the lockfile has none), following redirects. The CI integrations also call the GitHub or GitLab API to comment.
-- The tarball URL comes from the lockfile, so a PR chooses which URL gets fetched. That request carries no credentials unless it goes to your registry. On a self-hosted runner that can reach internal hosts, that makes it a probe, and the error details land in the PR comment. See [SECURITY.md](SECURITY.md#known-limitations).
-- It sends auth tokens only to the registry host they are configured for. It follows redirects by hand, so tokens never leave that origin.
-- The only process it spawns is `git`, by absolute path from a `PATH` entry outside the checkout, never a `git` the checkout ships. `--offline` uses the local cache only and never touches the network.
+Registry manifests and tarballs only. Auth tokens go only to the registry they belong to. `--offline` never touches the network.
 
-## Status
-
-Released on GitHub (binaries, `SHA256SUMS`, attestations): all six package managers, the GitHub Action, the GitLab template, the pre-commit hook, SARIF and Code Quality output, standalone binaries and the release workflow.
-Published to npm as `@ahmadjehad2000/scriptkitty`. Version 0.1.2 has no npm provenance, because it was published by hand; later releases publish with provenance through trusted publishing. See [docs/release.md](docs/release.md).
+The complete list, including the GitHub and GitLab trust model, is in [docs/threat-model.md](docs/threat-model.md).
 
 ---
 
 <div align="center">
-<sub>MIT · <a href="SECURITY.md">Security policy</a> · made by a cat who reads lockfiles so you don't have to 🐾</sub>
+<sub>MIT · <a href="SECURITY.md">Security policy</a> · <a href="CHANGELOG.md">Changelog</a> · made by a cat who reads lockfiles so you don't have to 🐾</sub>
 </div>

@@ -47,7 +47,7 @@ from running. scriptkitty is the reviewer's check on top. It tells you, in the p
 an approval changed. It reads npm, pnpm, Yarn, Bun and Deno lockfiles, so one check covers a mixed repository.
 
 It is not malware analysis. It does not read the code it hashes, or the files that code loads in turn. See the
-[threat model](../README.md#threat_model).
+[threat model](threat-model.md).
 
 ## Sources
 

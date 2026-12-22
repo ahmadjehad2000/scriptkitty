@@ -27,7 +27,7 @@ scriptkitty approve <pkg> --note "reviewed install.js"
 ```
 
 `init` trusts what your package manager already approves. If one of those packages is already compromised,
-`init` pins the compromise. Read the [threat model](../README.md#threat_model).
+`init` pins the compromise. Read the [threat model](threat-model.md).
 
 ## `check`
 

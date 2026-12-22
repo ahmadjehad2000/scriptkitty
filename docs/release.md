@@ -63,6 +63,13 @@ Actions publisher:
 | Repository | `scriptkitty` |
 | Workflow filename | `release.yml` |
 | Environment | `release` |
+| Allowed actions | **Allow npm publish** checked; **Allow npm dist-tag** unchecked |
+
+Every field is case-sensitive and npm does not check them when you save. **Allow npm publish** is off by default:
+without it the publisher may only stage a publish, and `npm publish` in the workflow fails with `ENEEDAUTH`
+(this is what failed the first two attempts at v0.1.3). A new publisher shows "Pending validation" until its first
+publish, which must happen within two days. To retry after a fix, re-run the failed `npm-publish` job; no new tag is
+needed.
 
 Then, under **Publishing access**, choose **Require two-factor authentication and disallow tokens**. After that, only
 the trusted publisher, or a maintainer using 2FA, can publish.

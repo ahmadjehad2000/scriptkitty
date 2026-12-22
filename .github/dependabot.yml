@@ -39,3 +39,6 @@ updates:
         update-types: [version-update:semver-major]
       - dependency-name: yarn
         update-types: [version-update:semver-major]
+      # The tar differential test models npm's extraction: npm 12 / pacote 22 still use tar 7. Move with npm.
+      - dependency-name: tar
+        update-types: [version-update:semver-major]

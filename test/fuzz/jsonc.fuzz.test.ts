@@ -129,6 +129,7 @@ describe('parseJsonc properties', () => {
     ];
     const t0 = performance.now();
     for (const c of cases) mustBeLockfileError(c);
-    expect(performance.now() - t0).toBeLessThan(3000);
-  });
+    // R110: local max 309 ms (Node) / 145 ms (Bun); ceiling 4000 ms = 13x. A quadratic scan of 1e6 chars is 1e12 steps, 500 s+.
+    expect(performance.now() - t0).toBeLessThan(4000);
+  }, 60_000);
 });

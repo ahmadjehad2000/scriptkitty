@@ -565,9 +565,10 @@ describe('runCheck: yarn classic local shadows are found as macOS and Windows fi
     const head = project({ 'package.json': ROOT_PKG, 'yarn.lock': yarnLock(r, range) });
     const t = performance.now();
     const report = await runCheck({ head: head.read, headExists: head.exists, client: client(r) });
-    expect(performance.now() - t).toBeLessThan(1500);
+    // R110: local max 39 ms (Node) / 24 ms (Bun); ceiling 500 ms = 12x. A quadratic fold of 120k chars is ~1.4e10 steps, 7 s+.
+    expect(performance.now() - t).toBeLessThan(500);
     expect(brief(report.findings)).toEqual([{ kind: 'UNVERIFIABLE', name: `${S}sh`, version: '1.0.0' }]);
-  });
+  }, 30_000);
 
   it('B1: a huge ". . . x" entry name in a listing is folded in linear time', async () => {
     const r = await start(reg);
@@ -575,13 +576,14 @@ describe('runCheck: yarn classic local shadows are found as macOS and Windows fi
     const head = project({ 'package.json': ROOT_PKG, 'yarn.lock': yarnLock(r, 'latest'), [`${huge}/f`]: 'x' });
     const t = performance.now();
     const report = await runCheck({ head: head.read, headExists: head.exists, client: client(r) });
-    expect(performance.now() - t).toBeLessThan(1500);
+    // R110: local max 4.4 ms (Node) / 24 ms (Bun); ceiling 250 ms = 10x. A quadratic fold of 120k chars is ~1.4e10 steps, 7 s+.
+    expect(performance.now() - t).toBeLessThan(250);
     expect(brief(report.findings)).toEqual([{ kind: 'PENDING', name: `${S}sh`, version: '1.0.0' }]);
-  });
+  }, 30_000);
 
   it('m1: k shadow candidates against an n-entry listing fold each entry once, not k·n times', async () => {
     const r = await start(reg);
-    const n = 4000;
+    const n = 8000; // R110: doubled from 4000 so that k·n folds (6.4e7, ~1 µs each, ~60 s) exceed the 5 s ceiling by 10x+
     const one = yarnLock(r, 'tag0');
     const block = one.slice(one.indexOf('"'));
     let lock = one.slice(0, one.indexOf('"'));
@@ -594,9 +596,10 @@ describe('runCheck: yarn classic local shadows are found as macOS and Windows fi
     const head = project(files);
     const t = performance.now();
     const report = await runCheck({ head: head.read, headExists: head.exists, client: client(r) });
-    expect(performance.now() - t).toBeLessThan(1500);
+    // R110: local max (n=4000) 234 ms Node / 145 ms Bun, so ~470 ms at n=8000; ceiling 5000 ms = 10x.
+    expect(performance.now() - t).toBeLessThan(5000);
     expect(new Set(report.findings.map((f) => f.kind))).toEqual(new Set(['PENDING']));
-  }, 30_000);
+  }, 120_000);
 
   it('real readers: head on disk (fsReader) and base at a git ref (gitReader) find `Latest/` for range "latest"', async () => {
     const r = await start(reg);

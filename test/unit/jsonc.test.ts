@@ -145,12 +145,14 @@ describe('parseJsonc', () => {
     const t0 = performance.now();
     const v = parseJsonc(doc) as Record<string, unknown>;
     expect(Object.keys(v)).toHaveLength(40_000);
+    // R110: local max 150 ms (Node) / 81 ms (Bun); ceiling 2000 ms = 13x. A quadratic scan of 4e6 chars is 1.6e13 steps.
     expect(performance.now() - t0).toBeLessThan(2000);
     const t1 = performance.now();
     bad(`"${'\\u0041'.repeat(500_000)}`);
     bad(`/*${'*'.repeat(1_000_000)}`);
-    expect(performance.now() - t1).toBeLessThan(2000);
-  });
+    // R110: local max 200 ms (Node) / 119 ms (Bun); ceiling 3000 ms = 15x. A quadratic scan of 1e6 chars is 1e12 steps.
+    expect(performance.now() - t1).toBeLessThan(3000);
+  }, 60_000);
 });
 
 describe('parseJsonc { json: true } (serde_json, Deno deno.lock)', () => {

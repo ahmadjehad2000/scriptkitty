@@ -53,10 +53,14 @@ describe('yarn classic fuzz', () => {
       H + ' '.repeat(2_000_000) + 'a\n',
       H + ':'.repeat(2_000_000) + '\n',
     ];
-    for (const c of cases) {
+    // R110: per-case ceilings, 10x the slower of the Node/Bun local max with a 1000 ms floor (cases 0-2, 8 take 0-18 ms).
+    // Local max ms (Node/Bun): 0-2: 1/1, 3: 22/7, 4: 15/8, 5: 46/32, 6: 172/179, 7: 429/516, 8: 18/18, 9: 295/126.
+    // A quadratic scan of any case's 5e5-3e6 chars is >=2.5e11 steps, 100 s+.
+    const CEILINGS_MS = [1000, 1000, 1000, 1000, 1000, 1000, 2000, 6000, 1000, 3000];
+    cases.forEach((c, i) => {
       const t = performance.now();
       attempt(c);
-      expect(performance.now() - t).toBeLessThan(5000);
-    }
-  });
+      expect(performance.now() - t, `case ${i}`).toBeLessThan(CEILINGS_MS[i]!);
+    });
+  }, 120_000);
 });

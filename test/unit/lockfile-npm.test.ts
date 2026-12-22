@@ -136,7 +136,8 @@ describe('npm adapter', () => {
     const text = JSON.stringify({ lockfileVersion: 3, packages }, null, 2);
     const t = Date.now();
     const got = npmAdapter.parse(text, 'package-lock.json');
-    expect(Date.now() - t).toBeLessThan(2000);
+    // R110: local max 222 ms (Node) / 141 ms (Bun); ceiling 2500 ms = 11x. A per-entry line rescan of ~3.4 MB is ~3e10 steps, 15 s+.
+    expect(Date.now() - t).toBeLessThan(2500);
     expect(got[19999]!.line).toBe(lineOf(text, '"node_modules/@kitty-fixture/p19999"'));
   });
 
@@ -144,9 +145,10 @@ describe('npm adapter', () => {
     const text = '{"lockfileVersion":3,"packages":{"node_modules/x":{"version":"1.0.0"}},"junk":"' + '\\"'.repeat(1_000_000) + '"}';
     const t = Date.now();
     const p = npmAdapter.parse(text, 'p');
+    // R110: local max 17 ms (Node) / 15 ms (Bun); ceiling 1000 ms = 59x. A quadratic scan of 2e6 chars is 4e12 steps.
     expect(Date.now() - t).toBeLessThan(1000);
     expect(p).toHaveLength(1);
-  });
+  }, 60_000);
 
   it('10 MiB line-leading string or key does not throw and is fast', () => {
     const big = 'a'.repeat(10 * 1024 * 1024);
@@ -156,9 +158,10 @@ describe('npm adapter', () => {
     ]) {
       const t = Date.now();
       expect(npmAdapter.parse(text, 'p')).toHaveLength(1);
-      expect(Date.now() - t).toBeLessThan(1000);
+      // R110: local max 107 ms (Node) / 86 ms (Bun); ceiling 2000 ms = 18x. A quadratic scan of 1e7 chars is 1e14 steps.
+      expect(Date.now() - t).toBeLessThan(2000);
     }
-  });
+  }, 60_000);
 
   it('quoteClip clips and quotes', () => {
     expect(quoteClip('a\nb')).toBe('"a\\nb"');

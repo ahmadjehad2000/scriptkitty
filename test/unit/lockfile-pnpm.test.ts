@@ -303,10 +303,11 @@ importers:
     for (let i = 0; i < 20000; i++) t += `  '@kitty-fixture/p${i}@1.0.0': {}\n\n`;
     const s = Date.now();
     const got = parse(t);
-    expect(Date.now() - s).toBeLessThan(3000);
+    // R110: local max 1861 ms (Node) / 1608 ms (Bun); ceiling 20000 ms = 10.7x. Catches only gross regressions: a per-entry rescan is ~12-20 s here.
+    expect(Date.now() - s).toBeLessThan(20_000);
     expect(got).toHaveLength(20000);
     expect(t.split('\n')[got[19999]!.line! - 1]).toBe("  '@kitty-fixture/p19999@1.0.0':");
-  });
+  }, 120_000);
 
   it('hostile 2 MB lines in the lockfile do not stall the line scanner', () => {
     const big = "'" + "''".repeat(1_000_000);
@@ -316,31 +317,35 @@ importers:
       const s = Date.now();
       // junk entry is a malformed package (yaml may accept or reject); we only require bounded time and no crash type other than LockfileError
       try { parse(base + junk + tail); } catch (e) { expect(e).toBeInstanceOf(LockfileError); }
+      // R110: local max 148 ms (Node) / 85 ms (Bun); ceiling 2000 ms = 13x. A quadratic scan of 2e6 chars is 4e12 steps.
       expect(Date.now() - s).toBeLessThan(2000);
     }
-  });
+  }, 60_000);
 
   it('I2: yamlSectionKeyLines is linear on many colon-less lines', () => {
     const many = 'packages:\n' + '  aaaaaaaaaaaaaaaa\n'.repeat(150_000) + '  ok:\n';
     const s = Date.now();
     const m = yamlSectionKeyLines(many, 'packages');
+    // R110: local max 47 ms (Node) / 20 ms (Bun); ceiling 1000 ms = 21x. A quadratic scan of 150k lines is >=2e10 steps.
     expect(Date.now() - s).toBeLessThan(1000);
     expect(m.get('ok')).toBe(150_002);
     const flow = 'packages:\n  {\n' + '  a b c d e f g h\n'.repeat(200_000) + '  }\n';
     const s2 = Date.now();
     yamlSectionKeyLines(flow, 'packages');
+    // R110: local max 60 ms (Node) / 28 ms (Bun); ceiling 1000 ms = 16x. A quadratic scan of 200k lines is >=4e10 steps.
     expect(Date.now() - s2).toBeLessThan(1000);
-  });
+  }, 60_000);
 
   it('yamlSectionKeyLines is linear on 2 MB hostile lines', () => {
     const body = (j: string) => `packages:\n  ${j}\n  '@kitty-fixture/ok@1.0.0':\n    a: 1\n`;
     for (const junk of ["'" + "''".repeat(1_000_000), '"' + '\\"'.repeat(1_000_000), ':'.repeat(2_000_000), 'a'.repeat(2_000_000), "'" + 'a'.repeat(2_000_000) + ' :']) {
       const s = Date.now();
       const m = yamlSectionKeyLines(body(junk), 'packages');
+      // R110: local max 46 ms (Node) / 31 ms (Bun); ceiling 1000 ms = 21x. A quadratic scan of 2e6 chars is 4e12 steps.
       expect(Date.now() - s).toBeLessThan(1000);
       expect(m.get('@kitty-fixture/ok@1.0.0')).toBe(3);
     }
-  });
+  }, 60_000);
 
   it('huge quoted key at 2 MB is quoted and clipped in errors', () => {
     const key = 'k'.repeat(2_000_000);

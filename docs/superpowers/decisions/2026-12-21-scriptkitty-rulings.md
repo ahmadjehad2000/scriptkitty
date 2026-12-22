@@ -193,3 +193,4 @@ Rulings:
 - npm: @ahmadjehad2000/scriptkitty@0.1.2 PUBLISHED by user. Controller verified: registry integrity sha512 == CI tarball (sha256 8f2dae40…272d), 103 files, bin scriptkitty, deps yaml 2.9.1, no install scripts, hasInstallScript false, no provenance (expected for manual first publish). Packument endpoint still 404 (CDN cache), version endpoint live. Next: docs follow-up (npm now published).
 - 0988223 docs: npm published (Quickstart, pinned commands, CHANGELOG). Pushed.
 - da23a17 README rewrite; full threat model moved to docs/threat-model.md. CI on da23a17: all 7 green.
+- R112: v0.1.3 abs README links for npmjs.com; npm-publish ENEEDAUTH x2 because the npm trusted publisher's 'Allow npm publish' was unchecked (only stage publish allowed). Fixed by user; attempt 3 published 0.1.3 with provenance (sigstore logIndex 4551404892); integrity == CI tarball; npm audit signatures: verified attestation. 0.1.4 diagnostics commit dropped unpushed.

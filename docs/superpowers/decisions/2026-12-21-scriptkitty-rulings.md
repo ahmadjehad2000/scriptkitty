@@ -168,3 +168,28 @@ Rulings:
 - Task 25: minor (deferred): README "In CI" links → github-action.md/gitlab.md assume a release exists without saying so.
 - Task 25: minor (deferred): README "every CI integration passes --base" vs GitLab default-branch job (no base, codequality baseline only).
 - Task 25: minor (deferred): "only pinned digests are enforced" ignores UNVERIFIABLE for unpinned non-registry sources without base.
+
+## After v0.1.0 (release hardening and npm)
+
+- USER created v0.1.0 via API: ref refs/tags/v0.1.0 → tag object aa1b035 → 63e5a56. Monitoring release.yml.
+- RELEASE v0.1.0 run 50925724924: build ✅ attest ✅ github-release ✅ (6 assets) npm-publish ❌. Controller verified: linux-x64 sha256 matches SHA256SUMS, `--version` → 0.1.0, attestation present (gh attestation verify exit 0; API 1 attestation for its digest).
+- npm-publish failure is a workflow bug, not auth: `npm publish "out/$TARBALL"` → npm-package-arg reads `out/scriptkitty-0.1.0.tgz` as GitHub shorthand → git ls-remote ssh://git@github.com/out/... (Permission denied). Fix: `./out/$TARBALL`. Re-running uses the tag's workflow → v0.1.0 npm publish needs a new tag (v0.1.1) after fix + user's npm trusted-publisher/bootstrap setup.
+- d1be99d: release.yml + docs/release.md use ./out/<tarball>; release.test.ts pins it. Pushed.
+- USER: 'tag v0.1.1 and release once CI is green'. Version is 0.1.0 everywhere → bump to 0.1.1 first (src/version.ts, package.json/lock, bundles, ci.yml smoke, GitLab template default, docs, version-asserting tests; not fixture package versions); update 'not released yet' notes (GitHub release exists since v0.1.0; npm not yet). Then push, CI green, user creates tag via gh api (session can't create tags).
+- 9823a86 chore: release 0.1.1 (27 files, CHANGELOG, docs now say binaries on GitHub Releases / npm not yet). Pushed.
+- CI f606c65: runtimes/bun red again on yarn-berry scaling test: comment case k=1.54 (t=10.3/53.7/745.9ms) under Bun on CI runner (GC). Ruling R108: algorithmic-complexity check is runtime-independent and enforced on Node in ci.yml (6 jobs); under Bun it is skipped with a stated reason (it.skipIf(process.versions.bun)). Cost: a Bun-only superlinear regression in JSC string handling would go unnoticed (not a correctness/security issue).
+- 3bcb7cc: scaling test skipped under Bun (R108). Pushed.
+- CI 3bcb7cc: ci ubuntu/24 red on same scaling test (k=1.52, t=5.0(floored)/34.3/336.2ms). Ruling R109: wall-clock ratio/exponent checks are inherently flaky on shared runners → replace with a generous absolute ceiling at a size where quadratic is catastrophic: each adversarial case at ~200k–1M chars must parse in < 10 s (linear measured ~0.1–1.4 s; Yarn's quadratic regexes at that size take minutes). Runs on Node and Bun again. Quadratic sanity: injected O(L²) must exceed the ceiling.
+- 866dbac (R109) verified by controller: Node max 0.80s, Bun max 0.56s vs 10s ceiling; full suite 1423 pass. Pushed.
+- CI 866dbac: ci windows/22 red: pnpm '20k-entry lockfile quickly' 3199ms vs 3000ms budget. Ruling R110: audit EVERY wall-clock assertion in test/ (engine, pnpm, npm, jsonc, jsonc fuzz, yarn-berry …): measure locally; each ceiling ≥10× local measured time and the input sized so the pathological (quadratic/exponential) case is ≥10× above the ceiling; document per assertion. No skips.
+- 63e462c (R110) pushed: all timing ceilings ≥10x local max (Node/Bun); pnpm 20k-entry ceiling only catches gross regressions (2MB hostile-line tests are the quadratic guards).
+- CI on main 63e462c: all 7 green. Gave user v0.1.1 tag commands (tag object + refs/tags/v0.1.1 → 63e462c).
+- v0.1.1 release verified by controller: linux-x64 checksum OK, --version 0.1.1, attestations verify for binary + SHA256SUMS (signer-workflow + source-ref), CI tarball sha256 66fe18cb…bafe1 matches build log. npm-publish failed ENEEDAUTH (expected). Guiding user through first manual publish.
+- npm refused unscoped 'scriptkitty' (too similar to existing 'script-kitty', 2022). USER chose scoped @ahmadjehad2000/scriptkitty (free). Ruling R111: rename npm package to @ahmadjehad2000/scriptkitty, bin stays 'scriptkitty', bump 0.1.2 (0.1.1 tarball has old name baked in); release.yml tarball filename from npm pack output (scoped → ahmadjehad2000-scriptkitty-<v>.tgz) not hard-coded; docs: npx @ahmadjehad2000/scriptkitty@0.1.2 / installed npx --no -- scriptkitty; Deno npm:@ahmadjehad2000/scriptkitty@0.1.2/scriptkitty. Then user tags v0.1.2 and does manual first publish of the CI tarball.
+- 95eee16 rename to @ahmadjehad2000/scriptkitty 0.1.2 (pack proof: ahmadjehad2000-scriptkitty-0.1.2.tgz; Deno npm:@…@0.1.2/scriptkitty verified with local registry). Pushed.
+- CI on main 95eee16: all 7 green. Gave user v0.1.2 tag commands.
+- USER created tag v0.1.2; release run 51163699219.
+- v0.1.2 release run 51163699219: build/attest/github-release ✅, npm-publish ENEEDAUTH (expected). Controller verified: checksum OK, --version 0.1.2, attestations verify, CI tarball ahmadjehad2000-scriptkitty-0.1.2.tgz sha256 8f2dae40…272d matches build log; scoped name, bin scriptkitty, access public, no install scripts. Artifact expires 2026-12-29T20:37Z.
+- npm: @ahmadjehad2000/scriptkitty@0.1.2 PUBLISHED by user. Controller verified: registry integrity sha512 == CI tarball (sha256 8f2dae40…272d), 103 files, bin scriptkitty, deps yaml 2.9.1, no install scripts, hasInstallScript false, no provenance (expected for manual first publish). Packument endpoint still 404 (CDN cache), version endpoint live. Next: docs follow-up (npm now published).
+- 0988223 docs: npm published (Quickstart, pinned commands, CHANGELOG). Pushed.
+- da23a17 README rewrite; full threat model moved to docs/threat-model.md. CI on da23a17: all 7 green.

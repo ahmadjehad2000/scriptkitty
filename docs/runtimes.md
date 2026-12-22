@@ -4,10 +4,9 @@ scriptkitty runs on Node.js 20 or newer, on Bun 1.x and on Deno 2.x, and as a st
 them. Every way runs the same CLI with the same arguments and exit codes. Whichever you use, run scriptkitty
 **before** any install: it reads the lockfile and the registry, and it never installs packages or runs their code.
 
-> **The npm package is not published yet.** It will be published as `@ahmadjehad2000/scriptkitty`; the command it
-> installs is still `scriptkitty`. The release binaries are on GitHub Releases, so the download commands below work.
-> The `npm`/`npx`/`bun`/`deno` commands that fetch the package work only after it is published. Until then, use a
-> binary or run from source as the [README](../README.md#quickstart) shows.
+> **The npm package is `@ahmadjehad2000/scriptkitty`**; the command it installs is `scriptkitty`. Version 0.1.2 has no
+> npm provenance, because it was published by hand. Later releases publish with provenance through trusted publishing.
+> The release binaries are on GitHub Releases, with build provenance attestations.
 
 | Way | Needs | Use it for |
 |---|---|---|

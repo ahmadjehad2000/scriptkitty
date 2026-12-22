@@ -1,6 +1,6 @@
 /**
- * Keeps the README and docs honest: the README keeps its hook and its THREAT_MODEL section, offers no install
- * command for a package that is not published yet, and every relative link or image in README.md, SECURITY.md
+ * Keeps the README and docs honest: the README keeps its hook and its THREAT_MODEL section, offers only
+ * version-pinned commands for the npm package, and every relative link or image in README.md, SECURITY.md
  * and docs/*.md points at a file that exists (and, for a link into a markdown file, at a heading it has).
  */
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
@@ -74,15 +74,28 @@ describe('README', () => {
     expect(read('docs/usage.md')).toContain('only pinned digests are enforced');
   });
 
-  it('offers no install command for the unpublished package, and says so', () => {
-    expect(prose(readme)).not.toMatch(/\b(npm|pnpm|yarn|bun) (i|install|add)\b[^\n]*\bscriptkitty\b/);
-    expect(readme).not.toMatch(/\bnpx (--yes )?scriptkitty\b/);
-    // nor the scoped name it will be published under: no npx, no deno npm: specifier, no version-pinned spec
-    expect(readme).not.toMatch(/\b(npm|pnpm|yarn|bun) (i|install|add)\b[^\n]*@ahmadjehad2000\/scriptkitty/);
-    expect(readme).not.toMatch(/\bnpx\b[^\n]*@ahmadjehad2000\/scriptkitty/);
-    expect(readme).not.toMatch(/npm:@ahmadjehad2000\/scriptkitty|@ahmadjehad2000\/scriptkitty@/);
-    expect(readme).toMatch(/not published yet/i);
-    expect(readme).toContain('will be published as `@ahmadjehad2000/scriptkitty`');
+  it('offers the published package only pinned to this version, never floating', () => {
+    const spec = `@ahmadjehad2000/scriptkitty@${VERSION}`;
+    expect(readme).toContain(`\nnpx --yes ${spec} check --base origin/main\n`);
+    expect(readme).toContain(`\nnpm install --save-dev --save-exact --ignore-scripts ${spec}\n`);
+    // every npx in a code block runs the installed copy (--no) or downloads exactly this version
+    const blocks = [...readme.matchAll(/```[a-z]*\n([\s\S]*?)```/g)].map((m) => m[1]!).join('\n');
+    const npx = [...blocks.matchAll(/\bnpx\b.*/g)].map((m) => m[0]);
+    expect(npx.length).toBeGreaterThan(0);
+    for (const line of npx) {
+      expect(line.startsWith('npx --no -- scriptkitty ') || line.startsWith(`npx --yes ${spec} `), line).toBe(true);
+    }
+    // any install command, npm: specifier or version spec names this version
+    for (const m of readme.matchAll(/\b(?:npm|pnpm|yarn|bun) (?:i|install|add)\b[^\n`]*scriptkitty[^\n`]*/g)) expect(m[0]).toContain(spec);
+    for (const m of readme.matchAll(/(?:\bnpx (?:--yes )?|npm:)@ahmadjehad2000\/scriptkitty[^\s`]*/g)) expect(m[0]).toContain(spec);
+    for (const m of readme.matchAll(/@ahmadjehad2000\/scriptkitty@([^\s/`]+)/g)) expect(m[1]).toBe(VERSION);
+    // never the unscoped name npm refused
+    expect(readme).not.toMatch(/\bnpx (--yes )?scriptkitty\b|\bscriptkitty@(latest|\^|~)/);
+    expect(prose(readme)).not.toMatch(/\b(npm|pnpm|yarn|bun) (i|install|add)\b[^\n]*\sscriptkitty\b/);
+  });
+
+  it('no doc still calls the npm package unpublished', () => {
+    for (const d of [...DOCS, 'CHANGELOG.md']) expect(read(d), d).not.toMatch(/not (yet )?published yet|will be\s+published as/i);
   });
 
   it('embeds the demo GIF, which exists and stays small', () => {
@@ -100,7 +113,7 @@ describe('docs/runtimes.md', () => {
   it('names the published (scoped) package, pinned to this version, and runs its unchanged scriptkitty command', () => {
     expect(pkg.name).toBe('@ahmadjehad2000/scriptkitty');
     expect(Object.keys(pkg.bin)).toEqual(['scriptkitty']);
-    expect(doc).toContain('will be published as `@ahmadjehad2000/scriptkitty`');
+    expect(doc).toContain('The npm package is `@ahmadjehad2000/scriptkitty`');
     expect(doc).toContain(`npm install --save-dev --save-exact --ignore-scripts @ahmadjehad2000/scriptkitty@${VERSION}\nnpx --no -- scriptkitty check\n`);
     expect(doc).toContain(`npx --yes @ahmadjehad2000/scriptkitty@${VERSION} check`);
     expect(doc).toContain(`bun add --dev --exact @ahmadjehad2000/scriptkitty@${VERSION}\n`);

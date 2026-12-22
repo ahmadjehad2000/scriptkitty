@@ -72,6 +72,8 @@ checks; Node 24 includes it.
 
 ## First publish: bootstrapping a package that does not exist yet
 
+`@ahmadjehad2000/scriptkitty@0.1.2` was published this way, so the package now exists.
+
 npm has let you add a trusted publisher only to a package that already exists. If npmjs.com now lets you add one
 before the first publish, do that and skip this section. Otherwise, publish the first version by hand, from the
 tarball the workflow built:
@@ -106,7 +108,8 @@ tarball the workflow built:
 
 1. Set the same version in `package.json`, in `package-lock.json` (run `npm install --ignore-scripts
    --package-lock-only`), in `src/version.ts`, and in `SCRIPTKITTY_VERSION` in
-   `ci/gitlab/scriptkitty.gitlab-ci.yml` (both the default and the example in the header comment). Merge to `main`.
+   `ci/gitlab/scriptkitty.gitlab-ci.yml` (both the default and the example in the header comment). Update the pinned version in `README.md` and `docs/`.
+   Merge to `main`.
 2. Check that `ci`, `dist-check`, `runtimes`, `conformance`, `dogfood` and `codeql` are green on that commit.
 3. Check that the settings above are still in place.
 4. Tag the merged commit and push the tag:

@@ -67,23 +67,22 @@ All seven finding kinds, the options and the output formats are in [docs/usage.m
 
 ## Quickstart
 
-> ⚠️ **The npm package is not published yet.** It will be published as `@ahmadjehad2000/scriptkitty`; the command stays `scriptkitty`. Release binaries are on [GitHub Releases](https://github.com/ahmadjehad2000/scriptkitty/releases). Or run it from source:
+In your project, with Node.js 20+:
 
 ```bash
-git clone https://github.com/ahmadjehad2000/scriptkitty && cd scriptkitty
-npm ci --ignore-scripts && npm run build
+npx --yes @ahmadjehad2000/scriptkitty@0.1.2 check --base origin/main
 ```
 
-Then, in your project:
+Or pin it as a dev dependency. The command is `scriptkitty`:
 
 ```bash
-node /path/to/scriptkitty/bin/scriptkitty.js init        # adopt your existing approvals as pins
-node /path/to/scriptkitty/bin/scriptkitty.js check --base origin/main --fail-on
-node /path/to/scriptkitty/bin/scriptkitty.js approve @kitty-fixture/hairball --note "reviewed setup.js"
+npm install --save-dev --save-exact --ignore-scripts @ahmadjehad2000/scriptkitty@0.1.2
+npx --no -- scriptkitty init        # adopt your existing approvals as pins
+npx --no -- scriptkitty check --base origin/main --fail-on
+npx --no -- scriptkitty approve @kitty-fixture/hairball --note "reviewed setup.js"
 ```
 
-Download a release binary from GitHub Releases and verify it. After the npm package is published you can also
-install it as an exact-pinned dev dependency. See [docs/runtimes.md](docs/runtimes.md).
+No Node.js? Download a binary from [GitHub Releases](https://github.com/ahmadjehad2000/scriptkitty/releases) and [verify it](docs/runtimes.md#verifying-a-binary). Bun and Deno are in [docs/runtimes.md](docs/runtimes.md).
 
 It finds `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock` and `deno.lock` by itself. `init` imports
 each package manager's own approvals ([which ones](docs/usage.md#package-managers)).
@@ -152,7 +151,7 @@ Run it **before** any install step.
 ## Status
 
 Released on GitHub (binaries, `SHA256SUMS`, attestations): all six package managers, the GitHub Action, the GitLab template, the pre-commit hook, SARIF and Code Quality output, standalone binaries and the release workflow.
-Next is the npm package with provenance; it is not published yet, and will be published as `@ahmadjehad2000/scriptkitty`. See [docs/release.md](docs/release.md).
+Published to npm as `@ahmadjehad2000/scriptkitty`. Version 0.1.2 has no npm provenance, because it was published by hand; later releases publish with provenance through trusted publishing. See [docs/release.md](docs/release.md).
 
 ---
 

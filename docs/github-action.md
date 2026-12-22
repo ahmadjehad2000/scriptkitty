@@ -7,9 +7,9 @@ Stage 2 runs it again where the pull request cannot reach, then comments on the 
 Neither stage installs packages or runs package code. scriptkitty reads lockfiles and git, and fetches registry
 tarballs to fingerprint their install scripts.
 
-> **Released on GitHub.** Pin the Action to the full commit SHA of a release tag. The npm package is not published
-> yet (it will be published as `@ahmadjehad2000/scriptkitty`), so the recipes below use the Action and the release
-> binaries only.
+> **Released on GitHub and npm.** Pin the Action to the full commit SHA of a release tag. The recipes below use the
+> Action and the release binaries only. For the npm package, `@ahmadjehad2000/scriptkitty`, see
+> [docs/runtimes.md](runtimes.md#nodejs).
 
 ## Quick start
 

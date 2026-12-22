@@ -1,0 +1,41 @@
+# Weekly update PRs for the SHA-pinned GitHub Actions and the npm dependencies.
+# Every PR runs the full CI before anything merges; nothing auto-merges.
+#
+# A `yaml` bump changes the bundled action and hook, so dist-check fails on that PR until the bundles are
+# rebuilt (`npm run bundle:action && npm run bundle:hook`) and committed to the PR branch.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # Let a new release age a week before proposing it: most hijacked releases are caught and pulled sooner.
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ci
+    groups:
+      actions:
+        patterns: ['*']
+
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: deps
+      prefix-development: deps-dev
+    versioning-strategy: increase
+    groups:
+      # Test tooling and the package-manager oracles, minor and patch, in one PR.
+      dev-tooling:
+        dependency-type: development
+        update-types: [minor, patch]
+    ignore:
+      # Differential-test oracles pinned to a major on purpose: node-tar 6 (beside tar 7) and Yarn 1.
+      - dependency-name: tar6
+        update-types: [version-update:semver-major]
+      - dependency-name: yarn
+        update-types: [version-update:semver-major]

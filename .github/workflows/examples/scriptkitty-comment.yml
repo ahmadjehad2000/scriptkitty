@@ -33,7 +33,7 @@ jobs:
           persist-credentials: false
       # Verifies the pull request still has this head (otherwise skips), runs `check --base <PR base sha>`,
       # upserts the comment and posts the status.
-      - uses: ahmadjehad2000/scriptkitty/action@<pin-a-release-sha> # v0.1.2
+      - uses: ahmadjehad2000/scriptkitty/action@<pin-a-release-sha> # v0.1.3
         with:
           mode: comment
           fail-on: changed,new,unverifiable

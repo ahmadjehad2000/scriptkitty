@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.3
+
+- The README renders correctly on npmjs.com: its links and the demo image are absolute GitHub URLs.
+- First release published to npm by the release workflow, through npm trusted publishing, with npm provenance.
+
 ## 0.1.2
 
 - The npm package is renamed to `@ahmadjehad2000/scriptkitty`. npm refused the unscoped name `scriptkitty` as too similar to the existing, unrelated package `script-kitty`. The CLI command is unchanged: it is still `scriptkitty`, and so are the release binaries and the GitHub Action.

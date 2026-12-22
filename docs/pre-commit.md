@@ -25,7 +25,7 @@ Add the hook to `.pre-commit-config.yaml`. Pin `rev` to a commit SHA, not a tag,
 ```yaml
 repos:
   - repo: https://github.com/ahmadjehad2000/scriptkitty
-    rev: <40-hex commit sha>  # frozen: v0.1.2
+    rev: <40-hex commit sha>  # frozen: v0.1.3
     hooks:
       - id: scriptkitty
       - id: scriptkitty-warm-cache
@@ -75,7 +75,7 @@ lockfile, so the pull request would pick its checker. CI uses the [Action](githu
 [GitLab template](gitlab.md) or a [verified binary](runtimes.md#verifying-a-binary).
 
 Install scriptkitty as an exact-pinned dev dependency, so the lockfile fixes the version the hook runs:
-`npm install --save-dev --save-exact --ignore-scripts @ahmadjehad2000/scriptkitty@0.1.2`. The package is scoped,
+`npm install --save-dev --save-exact --ignore-scripts @ahmadjehad2000/scriptkitty@0.1.3`. The package is scoped,
 but its command is `scriptkitty`. Then add this to `.husky/pre-commit`:
 
 ```sh

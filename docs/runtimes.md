@@ -28,7 +28,7 @@ install first, so the pull request would pick its checker: use the [Action](gith
 [GitLab template](gitlab.md) or a [verified binary](#verifying-a-binary).
 
 ```sh
-npm install --save-dev --save-exact --ignore-scripts @ahmadjehad2000/scriptkitty@0.1.2
+npm install --save-dev --save-exact --ignore-scripts @ahmadjehad2000/scriptkitty@0.1.3
 npx --no -- scriptkitty check
 ```
 
@@ -37,7 +37,7 @@ The package is scoped, but its command is `scriptkitty`. `npx --no` runs the ins
 For a one-off run without installing, pin the exact version:
 
 ```sh
-npx --yes @ahmadjehad2000/scriptkitty@0.1.2 check
+npx --yes @ahmadjehad2000/scriptkitty@0.1.3 check
 ```
 
 Never leave the version out: a floating `npx` downloads and runs whatever version is latest.
@@ -49,7 +49,7 @@ script, so in a checkout you are reviewing, plain `bun`, `bun run` or `bunx` wou
 before scriptkitty starts. Turn both off:
 
 ```sh
-bun add --dev --exact @ahmadjehad2000/scriptkitty@0.1.2
+bun add --dev --exact @ahmadjehad2000/scriptkitty@0.1.3
 bun --no-env-file --config=/dev/null node_modules/@ahmadjehad2000/scriptkitty/bin/scriptkitty.js check
 ```
 
@@ -64,7 +64,7 @@ Deno runs scriptkitty from npm with only the permissions it needs. Never use `-A
 ```sh
 deno run --no-config --no-prompt \
   --allow-read --allow-env --allow-sys=homedir --allow-run=git --allow-net=registry.npmjs.org \
-  npm:@ahmadjehad2000/scriptkitty@0.1.2/scriptkitty check
+  npm:@ahmadjehad2000/scriptkitty@0.1.3/scriptkitty check
 ```
 
 The `/scriptkitty` after the version names the package's command explicitly (`npm:<package>@<version>/<command>`).
@@ -115,7 +115,7 @@ SHA-256.
 Verify a binary before you run it. You need the [GitHub CLI](https://cli.github.com/):
 
 ```sh
-v=0.1.2
+v=0.1.3
 gh release download "v$v" --repo ahmadjehad2000/scriptkitty --pattern scriptkitty-linux-x64 --pattern SHA256SUMS
 gh attestation verify scriptkitty-linux-x64 --repo ahmadjehad2000/scriptkitty \
   --signer-workflow ahmadjehad2000/scriptkitty/.github/workflows/release.yml --source-ref "refs/tags/v$v"

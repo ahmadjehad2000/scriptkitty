@@ -1,6 +1,6 @@
 {
   "name": "@ahmadjehad2000/scriptkitty",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Guards against new or changed npm install scripts by pinning approvals to a content digest.",
   "type": "module",
   "license": "MIT",

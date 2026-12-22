@@ -26,7 +26,7 @@ function f(kind: FindingKind, extra: Partial<Finding> = {}): Finding {
 function report(findings: Finding[]): Report {
   return {
     schemaVersion: 1,
-    tool: { name: 'scriptkitty', version: '0.1.2' },
+    tool: { name: 'scriptkitty', version: '0.1.3' },
     lockfiles: [{ path: 'package-lock.json', pm: 'npm' }],
     summary: { deps: 1, scripted: 1, changed: 0, new: 0, unverifiable: 0, pending: 0, incomplete: 0 },
     findings,
@@ -49,7 +49,7 @@ describe('sarif', () => {
     expect(s.version).toBe('2.1.0');
     const run = s.runs[0];
     expect(run.tool.driver.name).toBe('scriptkitty');
-    expect(run.tool.driver.version).toBe('0.1.2');
+    expect(run.tool.driver.version).toBe('0.1.3');
     expect(run.tool.driver.rules.map((x: any) => x.id)).toEqual(KINDS);
     for (const rule of run.tool.driver.rules) {
       expect(rule.helpUri).toBe('https://github.com/ahmadjehad2000/scriptkitty#what-it-flags-on-every-pr');

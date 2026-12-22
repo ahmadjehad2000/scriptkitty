@@ -255,12 +255,12 @@ describe('the bundle run on its own (copied alone, no node_modules)', () => {
 
   it.skipIf(process.platform === 'win32')('runs through its own shebang, as pre-commit starts it', () => {
     const out = execFileSync(join(root, BUNDLE), ['--version'], { encoding: 'utf8', env: { PATH: process.env['PATH'] ?? '' } });
-    expect(out).toBe('0.1.2\n');
+    expect(out).toBe('0.1.3\n');
   });
 
   it('prints the version', async () => {
     const res = await runBundle(['--version'], newDir('v'), newDir('cache'));
-    expect(res).toMatchObject({ code: 0, out: '0.1.2\n' });
+    expect(res).toMatchObject({ code: 0, out: '0.1.3\n' });
   });
 
   it('exits 0 on a clean lockfile (the hook arguments, offline, cold cache)', async () => {

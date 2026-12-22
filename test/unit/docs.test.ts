@@ -41,12 +41,30 @@ function anchors(md: string): Set<string> {
   return out;
 }
 
-/** Relative link and image targets: markdown `[x](t)` / `![x](t)`, and HTML `src=` / `href=`. */
-function targets(md: string): string[] {
+const BLOB = 'https://github.com/ahmadjehad2000/scriptkitty/blob/main/';
+const RAW = 'https://raw.githubusercontent.com/ahmadjehad2000/scriptkitty/main/';
+
+/** Every link and image target: markdown `[x](t)` / `![x](t)`, and HTML `src=` / `href=`. */
+function allTargets(md: string): string[] {
   const p = prose(md).replace(/`[^`\n]*`/g, '');
   const out = [...p.matchAll(/\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)].map((m) => m[1]!);
   out.push(...[...p.matchAll(/\b(?:src|href)="([^"]+)"/g)].map((m) => m[1]!));
-  return out.filter((t) => !/^[a-z][a-z0-9+.-]*:/i.test(t));
+  return out;
+}
+
+/** The targets without a URL scheme. */
+function targets(md: string): string[] {
+  return allTargets(md).filter((t) => !/^[a-z][a-z0-9+.-]*:/i.test(t));
+}
+
+/** Why `path#hash`, resolved from `base`, does not point at a local file (and heading), or undefined if it does. */
+function problem(base: string, path: string, hash: string | undefined): string | undefined {
+  const file = join(base, decodeURIComponent(path));
+  if (!existsSync(file)) return `no file ${relative(root, file)}`;
+  if (hash !== undefined && hash !== '' && file.endsWith('.md') && !anchors(readFileSync(file, 'utf8')).has(hash)) {
+    return `no heading #${hash} in ${relative(root, file)}`;
+  }
+  return undefined;
 }
 
 describe('README', () => {
@@ -99,10 +117,28 @@ describe('README', () => {
   });
 
   it('embeds the demo GIF, which exists and stays small', () => {
-    expect(readme).toContain('src="demo/scriptkitty.gif"');
+    // absolute, because npmjs.com renders the README from the tarball, which has no demo/
+    expect(readme).toContain(`src="${RAW}demo/scriptkitty.gif"`);
     const size = statSync(join(root, 'demo', 'scriptkitty.gif')).size;
     expect(size).toBeGreaterThan(10_000);
     expect(size).toBeLessThan(2 * 1024 * 1024);
+  });
+
+  it('has no relative link or image, which would break on npmjs.com (same-page #anchors are fine)', () => {
+    expect(targets(readme).filter((t) => !t.startsWith('#'))).toEqual([]);
+  });
+
+  it('every absolute link into this repository points at a local file and heading', () => {
+    const own = allTargets(readme).filter((t) => t.startsWith(BLOB) || t.startsWith(RAW));
+    expect(own).toContain(`${BLOB}LICENSE`);
+    expect(own).toContain(`${RAW}demo/scriptkitty.gif`);
+    const broken: string[] = [];
+    for (const t of own) {
+      const [path, hash] = t.slice(t.startsWith(BLOB) ? BLOB.length : RAW.length).split('#') as [string, string | undefined];
+      const why = path === '' ? 'no path' : problem(root, path, hash);
+      if (why !== undefined) broken.push(`${t}: ${why}`);
+    }
+    expect(broken).toEqual([]);
   });
 });
 
@@ -159,14 +195,8 @@ describe('relative links', () => {
     const broken: string[] = [];
     for (const t of targets(read(doc))) {
       const [path, hash] = t.split('#') as [string, string | undefined];
-      const file = path === '' ? join(root, doc) : join(root, dirname(doc), decodeURIComponent(path));
-      if (!existsSync(file)) {
-        broken.push(`${t}: no file ${relative(root, file)}`);
-        continue;
-      }
-      if (hash !== undefined && hash !== '' && file.endsWith('.md') && !anchors(readFileSync(file, 'utf8')).has(hash)) {
-        broken.push(`${t}: no heading #${hash} in ${relative(root, file)}`);
-      }
+      const why = path === '' ? problem(root, doc, hash) : problem(join(root, dirname(doc)), path, hash);
+      if (why !== undefined) broken.push(`${t}: ${why}`);
     }
     expect(broken).toEqual([]);
   });

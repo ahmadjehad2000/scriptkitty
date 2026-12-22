@@ -106,13 +106,13 @@ deliberately not a valid SHA, so a workflow you forgot to edit fails instead of 
 find the SHA of a release (an annotated tag peels to its commit with `^{}`):
 
 ```sh
-git ls-remote https://github.com/ahmadjehad2000/scriptkitty 'refs/tags/v0.1.2^{}' 'refs/tags/v0.1.2'
+git ls-remote https://github.com/ahmadjehad2000/scriptkitty 'refs/tags/v0.1.3^{}' 'refs/tags/v0.1.3'
 ```
 
 Use the `^{}` line if there is one, otherwise the plain tag line:
 
 ```yaml
-uses: ahmadjehad2000/scriptkitty/action@<40-hex commit sha> # v0.1.2
+uses: ahmadjehad2000/scriptkitty/action@<40-hex commit sha> # v0.1.3
 ```
 
 ## Recipes
@@ -148,7 +148,7 @@ jobs:
           persist-credentials: false
       # Before any install step: scriptkitty reads lockfiles and git only, and an install could change what it reads.
       - id: sk
-        uses: ahmadjehad2000/scriptkitty/action@<pin-a-release-sha> # v0.1.2
+        uses: ahmadjehad2000/scriptkitty/action@<pin-a-release-sha> # v0.1.3
         with:
           mode: analyze
       - if: always() && steps.sk.outputs.findings != '' && github.event.pull_request.head.repo.full_name == github.repository
@@ -202,7 +202,7 @@ jobs:
           persist-credentials: false
       # Verifies the pull request still has this head (otherwise skips), runs `check --base <PR base sha>`,
       # upserts the comment and posts the status.
-      - uses: ahmadjehad2000/scriptkitty/action@<pin-a-release-sha> # v0.1.2
+      - uses: ahmadjehad2000/scriptkitty/action@<pin-a-release-sha> # v0.1.3
         with:
           mode: comment
           fail-on: changed,new,unverifiable

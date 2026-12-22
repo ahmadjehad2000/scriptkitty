@@ -8,20 +8,20 @@ Catch a hijacked dependency the moment its install script changes, before `npm i
 
 [![ci](https://github.com/ahmadjehad2000/scriptkitty/actions/workflows/ci.yml/badge.svg)](https://github.com/ahmadjehad2000/scriptkitty/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/@ahmadjehad2000/scriptkitty)](https://www.npmjs.com/package/@ahmadjehad2000/scriptkitty)
-[![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![license](https://img.shields.io/badge/license-MIT-blue)](https://github.com/ahmadjehad2000/scriptkitty/blob/main/LICENSE)
 
 npm · pnpm · Yarn 1 · Yarn Berry · Bun · Deno
 
 </div>
 
 <p align="center">
-  <img src="demo/scriptkitty.gif" width="840" alt="scriptkitty check is clean; after a bump of @kitty-fixture/fluffy from 1.0.0 to 1.0.1, which gains postinstall: node setup.js, scriptkitty check --base main reports HIGH CHANGED_APPROVED, and explain shows the script and the digest of setup.js">
+  <img src="https://raw.githubusercontent.com/ahmadjehad2000/scriptkitty/main/demo/scriptkitty.gif" width="840" alt="scriptkitty check is clean; after a bump of @kitty-fixture/fluffy from 1.0.0 to 1.0.1, which gains postinstall: node setup.js, scriptkitty check --base main reports HIGH CHANGED_APPROVED, and explain shows the script and the digest of setup.js">
 </p>
 
 ## Try it
 
 ```bash
-npx --yes @ahmadjehad2000/scriptkitty@0.1.2 check --base origin/main
+npx --yes @ahmadjehad2000/scriptkitty@0.1.3 check --base origin/main
 ```
 
 It reads your lockfile, never installs anything and never runs package code.
@@ -41,7 +41,7 @@ So when a package you trust is hijacked and a patch release adds this:
 ```
 
 a name-only approval runs it, and a version-pinned one shows you `1.0.0 → 1.0.1` and nothing else.
-That is how Shai-Hulud 2.0 spread, and the payload was in `setup_bun.js`, not the script line. [More →](docs/why.md)
+That is how Shai-Hulud 2.0 spread, and the payload was in `setup_bun.js`, not the script line. [More →](https://github.com/ahmadjehad2000/scriptkitty/blob/main/docs/why.md)
 
 ## What scriptkitty does
 
@@ -71,7 +71,7 @@ Report-only by default. Add `--fail-on` to block the merge. Exit codes: `0` ok �
 Pin it as a dev dependency (the command is `scriptkitty`):
 
 ```bash
-npm install --save-dev --save-exact --ignore-scripts @ahmadjehad2000/scriptkitty@0.1.2
+npm install --save-dev --save-exact --ignore-scripts @ahmadjehad2000/scriptkitty@0.1.3
 npx --no -- scriptkitty init        # turn your existing approvals into pins
 npx --no -- scriptkitty check --base origin/main --fail-on
 npx --no -- scriptkitty approve @kitty-fixture/hairball --note "reviewed setup.js"
@@ -79,13 +79,13 @@ npx --no -- scriptkitty approve @kitty-fixture/hairball --note "reviewed setup.j
 
 Pins live in `scriptkitty.lock.json`. Put it under CODEOWNERS. Always pass `--base`.
 
-No Node.js? Grab an [attested binary](https://github.com/ahmadjehad2000/scriptkitty/releases) ([verify it](docs/runtimes.md#verifying-a-binary)). Bun and Deno: [docs/runtimes.md](docs/runtimes.md). All commands and formats (JSON, SARIF, GitLab): [docs/usage.md](docs/usage.md).
+No Node.js? Grab an [attested binary](https://github.com/ahmadjehad2000/scriptkitty/releases) ([verify it](https://github.com/ahmadjehad2000/scriptkitty/blob/main/docs/runtimes.md#verifying-a-binary)). Bun and Deno: [docs/runtimes.md](https://github.com/ahmadjehad2000/scriptkitty/blob/main/docs/runtimes.md). All commands and formats (JSON, SARIF, GitLab): [docs/usage.md](https://github.com/ahmadjehad2000/scriptkitty/blob/main/docs/usage.md).
 
 ## In CI
 
-- **GitHub Actions:** a [fork-safe two-stage Action](docs/github-action.md). Require the `scriptkitty` status.
-- **GitLab CI:** an [includable template](docs/gitlab.md) with a Code Quality report.
-- **Locally:** a [pre-commit hook](docs/pre-commit.md), plus husky and lefthook snippets.
+- **GitHub Actions:** a [fork-safe two-stage Action](https://github.com/ahmadjehad2000/scriptkitty/blob/main/docs/github-action.md). Require the `scriptkitty` status.
+- **GitLab CI:** an [includable template](https://github.com/ahmadjehad2000/scriptkitty/blob/main/docs/gitlab.md) with a Code Quality report.
+- **Locally:** a [pre-commit hook](https://github.com/ahmadjehad2000/scriptkitty/blob/main/docs/pre-commit.md), plus husky and lefthook snippets.
 
 Run it before any install step.
 
@@ -117,10 +117,10 @@ Run it before any install step.
 
 Registry manifests and tarballs only. Auth tokens go only to the registry they belong to. `--offline` never touches the network.
 
-The complete list, including the GitHub and GitLab trust model, is in [docs/threat-model.md](docs/threat-model.md).
+The complete list, including the GitHub and GitLab trust model, is in [docs/threat-model.md](https://github.com/ahmadjehad2000/scriptkitty/blob/main/docs/threat-model.md).
 
 ---
 
 <div align="center">
-<sub>MIT · <a href="SECURITY.md">Security policy</a> · <a href="CHANGELOG.md">Changelog</a> · made by a cat who reads lockfiles so you don't have to 🐾</sub>
+<sub>MIT · <a href="https://github.com/ahmadjehad2000/scriptkitty/blob/main/SECURITY.md">Security policy</a> · <a href="https://github.com/ahmadjehad2000/scriptkitty/blob/main/CHANGELOG.md">Changelog</a> · made by a cat who reads lockfiles so you don't have to 🐾</sub>
 </div>
